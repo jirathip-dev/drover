@@ -2,6 +2,7 @@ mod apns;
 mod ask_images;
 mod batch;
 mod bundle;
+mod cloud;
 mod conflict;
 mod drive_wait;
 mod needs_you;
@@ -1385,18 +1386,6 @@ impl Store {
                 )?;
             }
             Ok(found)
-        })
-    }
-
-    pub fn queue_remember_cloud_left(&self, repo: &str, issue: Option<u64>, left: &str) -> Result<()> {
-        self.in_immediate_tx(|s| {
-            let entry = issue.map(|n| s.queue_get(repo, n)).transpose()?.flatten();
-            let Some(mut entry) = entry.filter(|e| !e.workflow.cloud_late) else {
-                return Ok(());
-            };
-            crate::records::cloud::remember_left(&mut entry, left);
-            entry.workflow.cloud_unclosed = None;
-            s.queue_upsert(&entry)
         })
     }
 

@@ -319,7 +319,8 @@ removes the lane:
   work is complete, so Drover opens no PR and asks you too.
 - **The agent was cut off in the middle of its turn**, for example by the VM's lifetime, a usage limit, an expired
   login, a crash or a kill: the commits that came back are unfinished work. Drover opens no PR for them and goes on
-  here, on the same branch.
+  here, on the same branch. A [`cloud-lane-seen` event](api.md#where-a-lane-runs) keeps what Drover saw of the lane
+  right before closing it, with the kinds of its last steps.
 - **Only uncommitted work was lost** after the agent ended its turn: the PR opens as usual, and the drive reports the
   loss.
 

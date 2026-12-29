@@ -1,10 +1,13 @@
-use super::on_cloud;
+pub(super) mod seen;
+
 use super::turn::{last_reply, ENDED};
 use crate::db::Store;
 use anyhow::{bail, Error, Result};
-use shed_client::proto::{ErrorCode, EventKind, ReadParams, TerminalInfo};
+use shed_client::proto::{CloudPlace, ErrorCode, EventKind, ReadParams, TerminalInfo};
 use shed_client::{Calls, Shed};
 use std::time::Duration;
+
+pub use seen::Seen;
 
 const TOLD: [&str; 2] = ["cloud: ", "cloud sync: "];
 const NOT_COPIED: &str = "stays up until its TTL";
@@ -68,6 +71,10 @@ enum Copy {
     Incomplete,
 }
 
+pub(super) fn on_cloud(t: &TerminalInfo) -> bool {
+    t.cloud.as_ref().is_some_and(|c| c.place == CloudPlace::Cloud)
+}
+
 fn told(term: &TerminalInfo) -> Option<&str> {
     let note = term.reported.as_ref()?.note.as_deref()?;
     let starts = TOLD.iter().flat_map(|mark| note.match_indices(mark));
@@ -99,14 +106,17 @@ pub(super) fn at_limit(term: &TerminalInfo) -> bool {
     term.reported.as_ref().is_some_and(|r| r.state == LIMITED)
 }
 
-fn turn_ended(client: &Shed, term: &TerminalInfo) -> Result<bool> {
+fn events(client: &Shed, name: &str) -> Result<Vec<EventKind>> {
     let read = client.read(&ReadParams {
-        name: term.name.clone(),
+        name: name.to_string(),
         events: true,
         ..ReadParams::default()
     })?;
-    let events: Vec<EventKind> = read.events.into_iter().map(|logged| logged.kind).collect();
-    let Some((reply, ENDED)) = last_reply(&events) else {
+    Ok(read.events.into_iter().map(|logged| logged.kind).collect())
+}
+
+fn turn_ended(client: &Shed, term: &TerminalInfo, events: &[EventKind]) -> Result<bool> {
+    let Some((reply, ENDED)) = last_reply(events) else {
         return Ok(false);
     };
     let agent = term.acp.as_deref().unwrap_or_default();
@@ -144,7 +154,7 @@ pub(super) fn close(client: &Shed, name: &str, ttl: Duration) -> Result<Closed> 
             }
         }
     };
-    closed.unfinished = cloud && !turn_ended(client, &term)?;
+    closed.unfinished = cloud && !turn_ended(client, &term, &events(client, &term.name)?)?;
     match client.rm(name) {
         Err(e) if !e.is(ErrorCode::NoSuchTerminal) => Err(e.into()),
         _ => Ok(closed),

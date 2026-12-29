@@ -137,10 +137,48 @@ A lane on a throwaway cloud VM has `"cloud": true` in `GET /api/v1/lanes`, `acti
 `cloud-fallback` (`lane`, `reason`) says why a lane that could have gone to a VM runs here. It has `waiting` too if the
 lane first waits for a heavy build slot of this host. An issue that waits because all VMs are in use gets no event, only
 the `waiting` text `cloud VMs and heavy build slots busy`. `cloud-unclosed` (`lane`,
-`note`) says that a cloud lane's commits are not confirmed to be back yet. `left_behind` in a `lane-ended` or `lane-killed`
+`note`) says that a cloud lane's commits are not confirmed to be back yet. For a lane that no
+queue entry has, in a paused repo, `note` holds none of Shed's words. `left_behind` in a `lane-ended` or `lane-killed`
 event is Shed's note on what a closed cloud lane left behind. `cloud-late-closed` (`lane`, `note`) says that a VM came up
 after Drover stopped waiting for it, and that its unused lane was closed. See
 [cloud lanes](configuration.md#cloud-lanes).
+
+`cloud-lane-seen` (`lane`, `stage`, `why`, `seen`) keeps what Drover saw of a cloud lane right before its first try to close
+it, if the lane's last turn had not ended by itself or the agent was at its usage limit. It does not say how the lane ended:
+
+- Drover looks once, before the first try, and writes the event right after that try, whatever came of it. Later tries
+  write nothing.
+- This also holds in a paused repo for a lane that no queue entry has any more, for example one that somebody stopped.
+  `stage` is then the stage of its issue, or `null` if the issue left the queue.
+- The look takes at most 10 seconds. If Drover could not see enough in that time, the event says so, and `seen` is `null`.
+  Then the lane can also have ended normally.
+- A lane that finishes between the look and the closing has an event too, though nothing was wrong. One that finished
+  before the look and then begins a new turn has none.
+- If the event cannot be saved, only the drive's report has the reason, and a paused repo shows no report. It is not
+  tried again.
+- If Drover stops while it closes the lane, or cannot save the queue entry, the event can be missing or be there twice.
+  It can also be there twice if the issue left the queue and came back between two tries.
+
+`why` is the reason in words. `seen` has:
+
+- `exit`: the exit code of the lane's process on this host, or `null` if it still ran or Shed lost it. The agent on
+  the VM can have ended another way.
+- `state` and `reported`: the states in Shed. `note`: known phrases in the note of an error, such as `timed out`.
+- `no_response`: whether Shed ended the turn because it heard nothing from the agent for too long.
+- `transcript_grew`: when Shed's transcript file last changed, in unix seconds, or `null` if Drover could not see it. The
+  agent can have been heard later, as its thoughts and its error output are not in the transcript. A message to the lane
+  changes the file too. Shed does not pass on when it last heard the agent, so `last_heard` is `not told by Shed`.
+- `open_calls`: the kinds of up to 12 tool calls of the last turn that never ended, the latest first. This is what the
+  transcript shows; Shed itself can see such a call as ended.
+- `commands`: always `not told by Shed`, as it does not see which commands still run on the VM.
+- `last`: the last 12 steps, each with the state its call ended in, for example `execute in_progress`, `said` or `turn ended cancelled`.
+
+The event holds no text of the agent, no command and no note of Shed, as those can hold a secret or a private name. A
+value that Drover does not know is `unknown`. A lane that was gone from Shed at the look has no such event, nor one that
+Drover could not look at and then found gone. So far neither has a lane that somebody kills by hand or removes with
+`drover clean`, or one that Drover throws away itself because its issue changed while the lane was starting, or because
+the lane started too late. If the first try to remove such a lane fails, a later one can still write the event. A lane
+whose turn ends in the moment before the next lane of its issue starts under the same name is removed without one too.
 
 ## A turn that did not finish
 

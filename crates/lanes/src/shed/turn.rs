@@ -4,7 +4,7 @@ use shed_client::proto::{EventKind, TerminalInfo};
 use std::collections::HashSet;
 
 pub(super) const ENDED: &str = "end_turn";
-const NO_END: &str = "the transcript does not show that the turn ended";
+pub(super) const NO_END: &str = "the transcript does not show that the turn ended";
 const EARLY_STOPS: [&str; 5] = ["auth_error", "cancelled", "max_tokens", "max_turn_requests", "refusal"];
 
 /// What an agent wrote, and the last of its turns that did not finish.

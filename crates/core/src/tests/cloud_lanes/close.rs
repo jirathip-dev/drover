@@ -41,7 +41,11 @@ impl Vm {
     }
 
     fn turn_ends(&self) -> Result<()> {
-        end_turn(&self.server, LANE, "", "end_turn")?;
+        self.turn_stops("end_turn")
+    }
+
+    fn turn_stops(&self, stop: &str) -> Result<()> {
+        end_turn(&self.server, LANE, "", stop)?;
         let state = "done".to_string();
         let done = Reported {
             state,
@@ -83,6 +87,16 @@ impl Vm {
     fn prompted(&self) -> Result<String> {
         let sent = self.server.seen().into_iter().rfind(|(m, _)| *m == Method::Send);
         Ok(sent.context("nothing sent")?.1.to_string())
+    }
+
+    fn seen_once(&self, why: &str) -> Result<()> {
+        let seen = self.rig.events("cloud-lane-seen")?;
+        let whys: Vec<_> = seen
+            .iter()
+            .map(|e| e.data.get("why").and_then(|w| w.as_str()))
+            .collect();
+        assert_eq!(whys, [Some(why)]);
+        Ok(())
     }
 
     fn goes_on_here(&self) -> Result<String> {
@@ -205,7 +219,21 @@ fn an_unclosed_lane_that_vanished_from_shed_goes_to_the_owner() -> Result<()> {
     assert!(acted(&vm.rig.tick()?, "left commits behind"));
     assert!(vm.prs()?.is_empty() && !vm.pushed());
     assert_eq!(vm.rig.svc.list_asks(Some("demo"), true)?.len(), 1);
+    assert_eq!(vm.rig.events("cloud-lane-seen")?.len(), 0, "its turn had ended");
     Ok(())
+}
+
+#[test]
+fn a_limited_lane_that_vanished_after_a_failed_close_keeps_its_reason() -> Result<()> {
+    let vm = Vm::start("limit-vanished")?;
+    vm.turn_ends()?;
+    at_limit(&vm.server, LANE)?;
+    vm.world(|w| w.exit(LANE, 143).map(drop))?;
+    vm.answers(NOT_COPIED)?;
+    assert!(acted(&vm.rig.tick()?, "could not be closed yet"));
+    vm.server.with(|w| w.terminals.remove(LANE));
+    assert!(acted(&vm.rig.tick()?, "left commits behind"));
+    vm.seen_once("the agent was at its usage limit")
 }
 
 #[test]
@@ -244,7 +272,32 @@ fn a_lane_cut_off_in_the_middle_of_a_turn_opens_no_pr_and_goes_on_here() -> Resu
         assert!(acted(&done, "was stopped before its work was done"), "{note}: {done:?}");
         assert_eq!(acted(&done, "had uncommitted changes"), note == UNSAVED);
         vm.goes_on_here()?;
+        vm.seen_once(
+            "the lane's process ended with exit code 143, and the transcript does not show the end of the last turn",
+        )?;
         assert_eq!(vm.rig.svc.list_asks(Some("demo"), true)?.len(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cut_off_lane_that_can_not_be_closed_at_once_leaves_one_event() -> Result<()> {
+    let ended =
+        "the lane's process ended with exit code 143, and the transcript does not show the end of the last turn";
+    for (deaf, why) in [(false, ended), (true, "Drover could not look at it")] {
+        let vm = Vm::start(&format!("cut-late-{deaf}"))?;
+        vm.world(|w| w.exit(LANE, 143).map(drop))?;
+        vm.answers(NOT_COPIED)?;
+        if deaf {
+            vm.server.fail(Method::Get, RpcError::new(ErrorCode::Io, "disk"));
+        }
+        for _ in 0..2 {
+            assert!(acted(&vm.rig.tick()?, "could not be closed yet"));
+            vm.seen_once(why)?;
+        }
+        vm.answers(UNSAVED)?;
+        assert!(acted(&vm.rig.tick()?, "was stopped before its work was done"));
+        vm.seen_once(why)?;
     }
     Ok(())
 }
@@ -295,6 +348,7 @@ fn a_limited_lane_that_ended_opens_no_pr_even_if_it_closes_late() -> Result<()> 
         let done = vm.rig.tick()?;
         assert!(acted(&done, "was stopped before its work was done"), "{late}: {done:?}");
         vm.goes_on_here()?;
+        vm.seen_once("the agent was at its usage limit")?;
     }
     Ok(())
 }
@@ -373,5 +427,115 @@ fn a_stopped_lane_is_closed_before_the_next_one_uses_its_worktree() -> Result<()
     vm.answers("end_turn")?;
     vm.rig.tick()?;
     vm.goes_on_here()?;
+    Ok(())
+}
+
+fn stopped(tag: &str) -> Result<Vm> {
+    let vm = Vm::start(tag)?;
+    vm.rig.svc.stop_lane(LANE, "owner")?;
+    vm.turn_stops("cancelled")?;
+    assert_eq!(entry(&vm.rig.svc, 1)?.lane, None);
+    Ok(vm)
+}
+
+const CANCELLED: &str = "the turn stopped early: cancelled";
+
+#[test]
+fn a_paused_repo_keeps_what_it_saw_of_a_stopped_lane_once_however_often_it_tries() -> Result<()> {
+    for (tag, tries, queued) in [("once", 0, true), ("retried", 3, true), ("left-queue", 3, false)] {
+        let vm = stopped(&format!("paused-stop-{tag}"))?;
+        if !queued {
+            assert!(vm.rig.svc.queue_remove("demo", 1, "owner")?);
+        }
+        vm.answers(if tries > 0 { NOT_COPIED } else { UNSAVED })?;
+        vm.rig.svc.set_repo_paused("demo", true, "test")?;
+        for _ in 0..tries {
+            vm.rig.tick()?;
+            assert!(vm.has_lane());
+            vm.seen_once(CANCELLED)?;
+            assert_eq!(vm.rig.events("cloud-unclosed")?.len(), 1);
+        }
+        vm.answers(UNSAVED)?;
+        vm.rig.tick()?;
+        vm.rig.tick()?;
+        assert!(!vm.has_lane());
+        vm.seen_once(CANCELLED)?;
+        assert_eq!(vm.rig.events("lane-ended")?.len(), 1);
+        assert_eq!(vm.rig.events("drive-error")?.len(), 0);
+        let stages: Vec<_> = vm
+            .rig
+            .events("cloud-lane-seen")?
+            .into_iter()
+            .map(|e| e.data.get("stage").cloned())
+            .collect();
+        assert_eq!(stages, [Some(serde_json::json!(queued.then_some("parked")))]);
+        if queued {
+            assert_eq!(entry(&vm.rig.svc, 1)?.workflow.cloud_unclosed, None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn what_drover_saw_is_kept_when_the_failed_close_can_not_be_saved() -> Result<()> {
+    for paused in [false, true] {
+        let vm = if paused {
+            stopped("paused-unsaved")?
+        } else {
+            let vm = Vm::start("unsaved-close")?;
+            vm.turn_stops("cancelled")?;
+            vm
+        };
+        vm.answers(NOT_COPIED)?;
+        vm.rig.svc.with_store(|s| s.refuse_events("cloud-unclosed"))?;
+        drop(vm.rig.svc.set_repo_paused("demo", paused, "test"));
+        drop(vm.rig.tick());
+        assert!(vm.has_lane() && vm.rig.events("cloud-unclosed")?.is_empty());
+        let seen = vm.rig.events("cloud-lane-seen")?;
+        let first = seen.first().context("the reason is lost")?;
+        assert_eq!(first.data.get("why"), Some(&serde_json::json!(CANCELLED)), "{paused}");
+    }
+    Ok(())
+}
+
+#[test]
+fn no_word_of_shed_is_kept_for_a_lane_that_only_a_paused_repo_knows() -> Result<()> {
+    let vm = stopped("paused-words")?;
+    assert!(vm.rig.svc.queue_remove("demo", 1, "owner")?);
+    vm.answers(&format!("{NOT_COPIED} password=hunter2"))?;
+    vm.rig.svc.set_repo_paused("demo", true, "test")?;
+    let report = vm.rig.tick()?;
+    let kept = format!("{report:?}{:?}", vm.rig.events("cloud-unclosed")?);
+    assert!(kept.contains("Shed did not confirm its end"), "{kept}");
+    assert!(!kept.contains("hunter2") && !kept.contains("network"), "{kept}");
+    Ok(())
+}
+
+#[test]
+fn a_lane_that_a_paused_repo_could_not_close_is_not_looked_at_again_after_the_pause() -> Result<()> {
+    let vm = stopped("paused-resumed")?;
+    vm.answers(NOT_COPIED)?;
+    vm.rig.svc.set_repo_paused("demo", true, "test")?;
+    for role in ["fix", "review", "review-2", "verify"] {
+        let labels = [("owner", "drover"), ("repo", "demo"), ("issue", "1"), ("role", role)];
+        let name = format!("drv-demo-1-{role}");
+        let here = RunParams {
+            name: Some(name.clone()),
+            labels: labels.map(|(k, v)| (k.to_string(), v.to_string())).into(),
+            ..RunParams::default()
+        };
+        vm.world(|w| w.run(here).and_then(|_| w.exit(&name, 0).map(drop)))?;
+    }
+    vm.rig.tick()?;
+    assert_eq!(vm.rig.events("lane-ended")?.len(), 4, "only the lanes on this host");
+    assert!(entry(&vm.rig.svc, 1)?.workflow.cloud_unclosed.is_some());
+    vm.rig.svc.set_repo_paused("demo", false, "test")?;
+    vm.rig.svc.queue_set_parked("demo", 1, false, "owner")?;
+    assert!(acted(&vm.rig.tick()?, "could not be closed yet"));
+    vm.answers(UNSAVED)?;
+    vm.rig.tick()?;
+    vm.goes_on_here()?;
+    vm.seen_once(CANCELLED)?;
+    assert_eq!(vm.rig.events("cloud-unclosed")?.len(), 1);
     Ok(())
 }

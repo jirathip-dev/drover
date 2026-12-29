@@ -504,6 +504,9 @@ Default: none, so the part applies its rules to no measured rows.
   refused, for example after a forced claim, the lane goes on and the next drive decides again.
 - `Closing::close` returns `None` while a lane may still run: Shed failed to close it. The entry keeps the lane. A lane Shed
   no longer knows counts as closed.
+- `Closing::close_untracked` does the same for an idle lane of a paused repo that no entry tracks. A failed close is kept
+  on the lane's issue if that has no other lane, and always as one `cloud-unclosed` event, so later tries do not look at
+  the lane again.
 - `Store::queue_end_lane` saves how a review or second review ended. In one transaction it takes over the claim the issue
   has at that moment, so a claim or an unclaim after the drive read the queue loses no round. If the issue was
   parked since, or its lane or PR head changed, nothing is saved or posted on the issue and the drive report says so.

@@ -1,15 +1,16 @@
 use crate::config::RepoConfig;
 use crate::db::{PendingDriveAsk, Store, StoreAccess};
 use crate::model::report::DriveReport;
-use crate::model::{AskRecord, CloudUnclosed, LaneInfo, QueueEntry, PARK_OPTION, RETRY_IMPL_OPTION};
+use crate::model::{AskRecord, CloudUnclosed, IssueStage, LaneInfo, QueueEntry, PARK_OPTION, RETRY_IMPL_OPTION};
 use crate::records::cloud::{mark_unclosed, remember_left, LEFT_NOTE};
 use crate::shed::cloud_close::AtLimit;
-use crate::shed::{close_paused_lane, default_lane_name, LaneRunner};
+use crate::shed::{close_paused_lane, default_lane_name, Closed, LaneRunner, Seen};
 use anyhow::Result;
 use serde_json::json;
 use std::collections::HashMap;
 
 const GONE: &str = "the lane is gone from Shed";
+const UNTRACKED: &str = "Shed did not confirm its end, and `shed ls` shows why";
 
 pub fn left_section(entry: &QueueEntry) -> String {
     entry.workflow.notes.get(LEFT_NOTE).map_or_default(|left| {
@@ -39,12 +40,20 @@ fn gone(before: Option<&CloudUnclosed>) -> String {
 pub struct Ended {
     left: Option<String>,
     stopped: bool,
+    gone: bool,
 }
 
 impl Ended {
     pub fn left_commits(&self) -> bool {
         self.left.is_some()
     }
+}
+
+struct Looked<'a> {
+    issue: Option<u64>,
+    stage: Option<IssueStage>,
+    lane: &'a str,
+    seen: Result<Option<Seen>>,
 }
 
 pub struct Closing<'a> {
@@ -57,11 +66,81 @@ pub struct Closing<'a> {
 
 impl Closing<'_> {
     fn say(&self, entry: &QueueEntry, report: &mut DriveReport, what: &str) {
-        let line = format!("{}#{}: {what}", self.repo_name, entry.issue);
-        report.actions.push(line);
+        self.tell(Some(entry.issue), report, what);
+    }
+
+    fn tell(&self, issue: Option<u64>, report: &mut DriveReport, what: &str) {
+        let issue = issue.map_or_default(|issue| format!("#{issue}"));
+        report.actions.push(format!("{}{issue}: {what}", self.repo_name));
     }
 
     pub fn close(
+        &self,
+        entry: &mut QueueEntry,
+        lane: &LaneInfo,
+        stopped: bool,
+        report: &mut DriveReport,
+    ) -> Result<Option<Ended>> {
+        let first = lane.cloud && entry.workflow.cloud_unclosed.is_none();
+        let seen = first.then(|| self.lanes.cloud_seen(&lane.name));
+        let ended = self.close_now(entry, lane, stopped, report);
+        let closed = ended.as_ref().ok().and_then(Option::as_ref);
+        let tried = closed.is_some() || entry.workflow.cloud_unclosed.is_some();
+        let gone = closed.is_some_and(|ended| ended.gone);
+        if let Some(seen) = seen.filter(|_| tried) {
+            let looked = Looked {
+                issue: Some(entry.issue),
+                stage: Some(entry.stage),
+                lane: &lane.name,
+                seen,
+            };
+            self.keep_seen(&looked, gone, report);
+        }
+        ended
+    }
+
+    /// Close an idle lane of a paused repo that no queue entry tracks. `None` means that the lane is still there.
+    pub fn close_untracked(&self, lane: &LaneInfo, report: &mut DriveReport) -> Result<Option<Closed>> {
+        if !lane.cloud {
+            return close_paused_lane(self.lanes, self.repo_name, lane);
+        }
+        let (stage, tried) = self.store.with(|s| {
+            let entry = lane.issue.map(|n| s.queue_get(self.repo_name, n)).transpose()?;
+            let stage = entry.flatten().map(|entry| entry.stage);
+            Ok((stage, s.cloud_close_tried(self.repo_name, &lane.name)?))
+        })?;
+        let seen = (!tried).then(|| self.lanes.cloud_seen(&lane.name));
+        let closed = match close_paused_lane(self.lanes, self.repo_name, lane) {
+            Ok(None) => return Ok(None),
+            Ok(closed) => Ok(closed),
+            Err(_) => {
+                let what = format!(
+                    "cloud lane {} could not be closed yet, trying again: {UNTRACKED}",
+                    lane.name
+                );
+                self.tell(lane.issue, report, &what);
+                let (repo, issue) = (self.repo_name, lane.issue);
+                self.store
+                    .with(|s| s.queue_untracked_unclosed(repo, issue, &lane.name, UNTRACKED, self.actor))
+                    .map(|()| None)
+            }
+        };
+        let gone = closed
+            .as_ref()
+            .is_ok_and(|closed| closed.as_ref().is_some_and(|closed| closed.gone));
+        if let Some(seen) = seen {
+            let looked = Looked {
+                issue: lane.issue,
+                stage,
+                lane: &lane.name,
+                seen,
+            };
+            self.keep_seen(&looked, gone, report);
+        }
+        closed
+    }
+
+    fn close_now(
         &self,
         entry: &mut QueueEntry,
         lane: &LaneInfo,
@@ -102,7 +181,25 @@ impl Closing<'_> {
         Ok(Some(Ended {
             left,
             stopped: closed.unfinished || before.is_some_and(|b| b.stopped),
+            gone: closed.gone,
         }))
+    }
+
+    fn keep_seen(&self, looked: &Looked<'_>, gone: bool, report: &mut DriveReport) {
+        let seen = match &looked.seen {
+            Ok(Some(seen)) => Some(seen),
+            Err(_) if !gone => None,
+            _ => return,
+        };
+        let (lane, stage) = (looked.lane, looked.stage.map(IssueStage::as_str));
+        let why = seen.map_or("Drover could not look at it", |seen| seen.why.as_str());
+        let data = json!({"lane": lane, "stage": stage, "why": why, "seen": seen});
+        let kept = self
+            .store
+            .with(|s| s.append_event(self.repo_name, looked.issue, "cloud-lane-seen", self.actor, &data));
+        let lost = if kept.is_ok() { "" } else { " (the event was not saved)" };
+        let what = format!("cloud lane {lane}, right before Drover first closed it: {why}{lost}");
+        self.tell(looked.issue, report, &what);
     }
 
     fn unclosed(
@@ -191,6 +288,7 @@ impl Closing<'_> {
         let ended = Ended {
             left: Some(gone(before.as_ref())),
             stopped: true,
+            ..Ended::default()
         };
         self.settle(entry, lane, &ended, report, opened_asks)
     }

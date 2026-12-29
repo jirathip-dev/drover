@@ -2,7 +2,7 @@ use crate::check_env::intercept_cache;
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::LaneInfo;
 use crate::scratch::{short_base, ScratchDir};
-use crate::shed::{HeldWorktree, PrunedLaneTmp};
+use crate::shed::HeldWorktree;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,6 +18,12 @@ const TMP: &str = "t";
 const TOOLS: &str = "tools";
 const HOST_TMP_ENV: &str = "DROVER_HOST_TMPDIR";
 const START_GRACE: Duration = Duration::from_mins(5);
+
+#[derive(Debug, Default)]
+pub struct PrunedLaneTmp {
+    pub removed: Vec<String>,
+    pub held: Vec<HeldWorktree>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Owner {

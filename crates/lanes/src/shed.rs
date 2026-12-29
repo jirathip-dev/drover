@@ -6,11 +6,13 @@ pub(crate) mod turn;
 use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, QuotaWindow};
 use anyhow::{anyhow, Context, Result};
 use background::{background_child, background_held, Processes};
-pub use cloud_close::{Closed, StillOpen};
+use cloud_close::on_cloud;
+pub use cloud_close::{Closed, Seen, StillOpen};
+pub use lane_tmp::PrunedLaneTmp;
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
-    CloudPlace, CloudRun, CloudWorkspace, ErrorCode, Event, EventKind, EventsParams, LsParams, Policy, ReadParams,
-    RunParams, TerminalInfo,
+    CloudRun, CloudWorkspace, ErrorCode, Event, EventKind, EventsParams, LsParams, Policy, ReadParams, RunParams,
+    TerminalInfo,
 };
 use shed_client::{Calls, Shed, Streamed};
 use std::collections::BTreeMap;
@@ -51,12 +53,6 @@ pub struct HeldWorktree {
     pub why: String,
 }
 
-#[derive(Debug, Default)]
-pub struct PrunedLaneTmp {
-    pub removed: Vec<String>,
-    pub held: Vec<HeldWorktree>,
-}
-
 pub trait LaneRunner: Send + Sync {
     fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>>;
     fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo>;
@@ -76,6 +72,10 @@ pub trait LaneRunner: Send + Sync {
     }
 
     fn close_lane(&self, name: &str) -> Result<Closed>;
+
+    fn cloud_seen(&self, _name: &str) -> Result<Option<Seen>> {
+        Ok(None)
+    }
 
     fn stop_lane(&self, name: &str) -> Result<()> {
         self.close_lane(name).map(|_| ())
@@ -306,10 +306,6 @@ impl ShedRunner {
             .run(params)
             .with_context(|| format!("spawning shed lane `{name}` after reaping stale session"))
     }
-}
-
-fn on_cloud(t: &TerminalInfo) -> bool {
-    t.cloud.as_ref().is_some_and(|c| c.place == CloudPlace::Cloud)
 }
 
 fn lane_params(spec: &SpawnSpec) -> RunParams {
@@ -715,6 +711,10 @@ impl LaneRunner for ShedRunner {
     fn close_lane(&self, name: &str) -> Result<Closed> {
         self.close_and_clean(name)
             .with_context(|| format!("closing shed lane `{name}`"))
+    }
+
+    fn cloud_seen(&self, name: &str) -> Result<Option<Seen>> {
+        cloud_close::seen::look(self.client(), name, cloud_close::seen::ASK_WAIT)
     }
 
     fn stop_lane(&self, name: &str) -> Result<()> {

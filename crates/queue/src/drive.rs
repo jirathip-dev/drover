@@ -2,7 +2,7 @@ use crate::ask_images::{self, DESIGN_IMAGES_DIR};
 use crate::check_runner::{Need, Offers, Pick, WORKER_WAIT};
 use crate::cloud::{self, CloudPrompt, Miss};
 use crate::config::{HostToolConfig, ProviderKind, RepoConfig};
-use crate::db::{ExpectedPrState, PendingDriveAsk, SpawnClaim, Store, StoreAccess};
+use crate::db::{ExpectedPrState, KeptLane, PendingDriveAsk, SpawnClaim, Store, StoreAccess};
 use crate::dispatch::{
     action_needs_slot, classify_heavy_action, is_fast_path_small_pr, order_heavy_dispatch, DispatchCandidate,
     DispatchClass,
@@ -24,7 +24,7 @@ use crate::model::{
 };
 use crate::records::pr_match::{default_impl_branch, match_pr_for_issue, pr_links_issue};
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
-use crate::shed::{close_paused_lane, default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
+use crate::shed::{default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::spike::{Fleet, SpikeCtx};
 pub use crate::worktree::manager::GitWorktreeManager;
 pub use crate::worktree::manager::WorktreeManager;
@@ -2109,42 +2109,42 @@ fn record_open_prs_snapshot(out: Option<&mut Option<Vec<HostPr>>>, prs: Vec<Host
 }
 
 fn paused_entries(
-    repo: &str,
-    cfg: &RepoConfig,
-    lanes: &dyn LaneRunner,
+    closing: &cloud::close::Closing<'_>,
     listed: &[LaneInfo],
+    kept: &[KeptLane],
     entries: &mut Vec<QueueEntry>,
-    store: StoreAccess<'_>,
-    actor: &str,
+    report: &mut DriveReport,
 ) -> Result<()> {
+    let (repo, cfg, store) = (closing.repo_name, closing.cfg, closing.store);
     let idle: HashMap<_, _> = listed
         .iter()
         .filter(|l| paused_candidate(l, repo))
         .map(|l| (l.name.as_str(), l))
         .collect();
-    let tracked: HashSet<_> = entries.iter().filter_map(|e| e.lane.as_deref()).collect();
+    let mut tracked: HashSet<_> = entries.iter().filter_map(|e| e.lane.as_deref()).collect();
+    tracked.extend(kept.iter().map(|k| k.lane.as_str()));
+    let late = |l: &LaneInfo| {
+        l.cloud
+            && entries
+                .iter()
+                .any(|e| e.workflow.cloud_late && Some(e.issue) == l.issue)
+    };
     for (&name, &lane) in &idle {
         if lane.issue == Some(0) {
-            crate::liveness::finish_job_lane(Some(cfg), lanes, store, lane, actor)?;
-        } else if !tracked.contains(name) {
-            let closed = match close_paused_lane(lanes, repo, lane) {
-                Err(_) if lane.cloud => None,
-                closed => closed?,
+            crate::liveness::finish_job_lane(Some(cfg), closing.lanes, store, lane, closing.actor)?;
+        } else if !tracked.contains(name) && !late(lane) {
+            let Some(closed) = closing.close_untracked(lane, report)? else {
+                continue;
             };
-            let Some(closed) = closed else { continue };
             let left = closed.note.map(|n| cfg.scrub(&n));
             store.with(|s| {
                 s.lane_watch_forget(name)?;
                 if let Some(left) = left.as_deref().filter(|_| closed.partial) {
                     s.queue_remember_cloud_left(repo, lane.issue, left)?;
                 }
-                s.append_event(
-                    repo,
-                    lane.issue,
-                    "lane-ended",
-                    actor,
-                    &json!({"lane": name, "state": lane.state, "reason": "paused", "left_behind": left}),
-                )
+                s.queue_untracked_closed(repo, lane.issue.filter(|_| lane.cloud))?;
+                let data = json!({"lane": name, "state": lane.state, "reason": "paused", "left_behind": left});
+                s.append_event(repo, lane.issue, "lane-ended", closing.actor, &data)
             })?;
         }
     }
@@ -2368,7 +2368,7 @@ pub fn drive_repo_with_context(
         let listed = lanes_known.then_some(&lane_by_name);
         let unclosed = ctx.close_kept(&kept, listed, heavy.as_deref_mut(), &mut report)?;
         if cfg.paused {
-            paused_entries(repo_name, cfg, lanes, &live_lanes, &mut entries, store, actor)?;
+            paused_entries(&ctx.closing(actor), &live_lanes, &kept, &mut entries, &mut report)?;
             if entries.is_empty() {
                 return Ok(Some(report));
             }
