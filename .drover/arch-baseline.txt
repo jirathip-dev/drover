@@ -29,7 +29,7 @@ crates/core/src/tests/update.rs 1976
 crates/har/src/scrub.rs 1952
 crates/hosts/src/azure.rs 1591
 crates/hosts/src/github.rs 1456
-crates/lanes/src/shed.rs 1726
+crates/lanes/src/shed.rs 1722
 crates/mirrors/src/features/mirror_watch/mod.rs 1004
 crates/mirrors/src/features/outbound/tests.rs 889
 crates/queue/src/drive.rs 3932

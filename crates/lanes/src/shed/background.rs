@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::process::Command;
 use std::time::Duration;
 
+pub(super) const RUNNING: &str = "running: ";
 const LIMIT_SECS: i64 = 60 * 60;
 const PS_TIMEOUT: Duration = Duration::from_secs(5);
 const FILE_WATCHER: &str = " fsmonitor--daemon run";
@@ -74,7 +75,7 @@ fn read_processes() -> Result<Vec<Process>> {
 
 pub(super) fn background_child(t: &TerminalInfo) -> Option<&str> {
     let reported = t.reported.as_ref().filter(|r| r.state == "running")?;
-    reported.note.as_deref()?.strip_prefix("running: ")
+    reported.note.as_deref()?.strip_prefix(RUNNING)
 }
 
 fn program_name(path: &str) -> &str {

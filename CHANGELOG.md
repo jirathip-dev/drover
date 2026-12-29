@@ -157,6 +157,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A lane whose turn has ended no longer counts as working when Shed still shows a step of the agent that was never closed. A
+  review with a hanging command kept its place, and its verdict waited, for up to `stuck_lane_secs`. Now the verdict counts
+  at once, and what an impl or fix lane left running gets the usual hour (#506).
 - On a busy Linux machine, Drover no longer waits up to 30 seconds after a command that it stopped has already ended. Any
   other process that ended during the look at `/proc` made that look count for nothing (#549).
 - `drover triage gather` no longer closes the follow-ups digest of a renamed repo or a task titled `Follow-up #12: …`. It

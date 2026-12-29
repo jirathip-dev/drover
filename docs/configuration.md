@@ -957,7 +957,8 @@ lanes, repos with `stall_timeout_secs = 0` and paused repos. Without drives, an 
 ### Lanes that wait for their own task
 
 An impl or fix lane whose turn ended while a task it started still runs stays open for up to an hour, without
-stall nudges. After that drive closes it like any finished lane.
+stall nudges. After that drive closes it like any finished lane. It makes no difference if Shed shows that task or still
+shows a step of the agent that was never closed. Any other lane, such as a review, is finished when its turn is.
 
 ## Jobs
 

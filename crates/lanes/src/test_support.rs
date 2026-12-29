@@ -188,7 +188,8 @@ pub fn say(said: &Said, note: &str, since: u64) {
 pub(crate) fn logs(server: &Server, events: Vec<EventKind>) {
     server.handle(Method::Read, move |world, value| {
         let asked: ReadParams = serde_json::from_value(value).unwrap_or_default();
-        let logged = events.iter().filter(|_| asked.events).cloned().zip(1..);
+        let skipped = events.len().saturating_sub(asked.n.unwrap_or(usize::MAX));
+        let logged = events.iter().cloned().zip(1..).skip(skipped).filter(|_| asked.events);
         Ok(json!(ReadResult {
             text: world.screen(&asked.name).to_owned(),
             events: logged.map(|(kind, seq)| Logged { seq, kind }).collect(),

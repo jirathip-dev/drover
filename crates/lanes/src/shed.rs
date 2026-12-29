@@ -1,6 +1,7 @@
 mod background;
 pub(crate) mod cloud_close;
 pub(crate) mod lane_tmp;
+mod open_call;
 mod refused;
 pub(crate) mod turn;
 
@@ -367,14 +368,9 @@ fn terminal_state_and_since(t: &TerminalInfo, background: bool) -> (String, Opti
         flow_state
     } else if turn_done {
         "done".into()
-    } else if let Some(rep) = t.reported.as_ref() {
-        if rep.state.is_empty() {
-            flow_state
-        } else {
-            rep.state.clone()
-        }
     } else {
-        flow_state
+        let reported = t.reported.as_ref().map(|r| r.state.clone());
+        reported.filter(|state| !state.is_empty()).unwrap_or(flow_state)
     };
     let flow_since = (t.flow.since > 0).then(|| i64::try_from(t.flow.since).ok()).flatten();
     let since = terminal_since(&state, flow_terminal, turn_done, flow_since, turn_ended);
@@ -613,7 +609,7 @@ impl LaneRunner for ShedRunner {
         let processes = Processes::default();
         Ok(terms
             .into_iter()
-            .map(|t| Self::map_terminal_among(t, &processes))
+            .map(|t| Self::map_terminal_among(self.without_open_call(t), &processes))
             .collect())
     }
 
