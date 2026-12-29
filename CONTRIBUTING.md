@@ -83,6 +83,10 @@ or the changelog has no section for it. The newest `v0.x.y` by version is marked
 
 `release.yml` runs `ci/release-sign.sh` on the macOS binary of `build-<sha7>` and `v0.x.y` releases. The script signs and
 notarizes it, checks the result and removes its temporary keychain. Prereleases from `staging` are not signed.
+This happens in the `sign` job, which only downloads the built file: it compiles nothing, installs no toolchain and never
+starts the file. The `verify` job after it, without secrets, starts the files that will be published.
+The signed file is uploaded as `signed-aarch64-apple-darwin` and the built one stays as it was, so "Re-run failed jobs"
+can repeat a failed signing.
 
 The script needs five Actions secrets, which the owner must make available to this repo:
 

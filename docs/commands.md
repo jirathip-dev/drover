@@ -157,8 +157,9 @@ After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-a
 files as a [milestone release](../CONTRIBUTING.md#milestone-releases), which `self-update` ignores.
 
 The macOS binary in `build-<sha7>` and `v0.x.y` releases is signed with the owner's Developer ID certificate (identifier
-`drover`, hardened runtime) and notarized by Apple before `SHA256SUMS` is made. If either step fails, nothing is
-published. Prereleases from `staging` are not signed this way: they carry only the linker's ad-hoc signature.
+`drover`, hardened runtime) and notarized by Apple before `SHA256SUMS` is made, in a job that does not build or start it.
+Both binaries must then start and name the release's commit. If any of this fails, nothing is published. Prereleases
+from `staging` are not signed this way: they carry only the linker's ad-hoc signature.
 [Contributing](../CONTRIBUTING.md#signing-the-macos-binary) lists the secrets and how to check a download.
 
 `drover self-update`:

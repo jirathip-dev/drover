@@ -479,6 +479,10 @@ All notable changes to this project are documented here. The format follows
   a web UI or phone app behind a reverse proxy or a private-network name gets `403`, and the answer names the setting. An
   older Drover ignores the key, so you can add it first. The CLI, webhooks and `/mcp` need nothing. A web page you visit
   could point its own name at your machine and read and change everything, or change things from another site; both are
+  now refused. See [host names](docs/configuration.md#host-names-of-the-server) (#140).
+- The release signs the macOS binary in a job of its own, which compiles nothing, installs no toolchain and never starts
+  the binary, so no build step shares a machine with the Apple secrets. A job after it starts both finished binaries and
+  checks that they name the commit, before anything is published (#309).
   now refused. The `--hooks-bind` listener follows the same rules, so a health probe that reaches it under a host name
   needs that name in the list. See [host names](docs/configuration.md#host-names-of-the-server) (#140).
 - Shed 0.5.0 is now the oldest supported version, so update Shed before Drover. A message sent into a running turn with

@@ -1,4 +1,6 @@
+import hashlib
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -49,6 +51,20 @@ SIGNATURE = (
     "Authority=Developer ID Application: Alice (ABCDE12345)",
     "Timestamp=1 Jan 2026 at 00:00:00",
 )
+MAC = "drover-aarch64-apple-darwin"
+LINUX = "drover-x86_64-unknown-linux-gnu"
+SIGNED = "signed-aarch64-apple-darwin"
+CHOSEN = "${{ needs.sign.outputs.macos }}"
+
+
+def read_jobs():
+    parts = re.split(r"\n  (\w+):\n", WORKFLOW.read_text().split("\njobs:", 1)[1])[1:]
+    return dict(zip(parts[::2], parts[1::2]))
+
+
+def artifacts(job, action):
+    steps = [step for step in job.split("\n      - ") if f"uses: actions/{action}-artifact@" in step]
+    return [name for step in steps for name in re.findall(r"^ +name: (.*)", step, re.MULTILINE) or ["every artifact"]]
 
 
 class Milestone(unittest.TestCase):
@@ -217,16 +233,112 @@ class Sign(unittest.TestCase):
             self.assertNotEqual(code, 0)
             self.assertEqual(calls, [])
 
-    def test_only_the_macos_signing_step_of_main_and_milestones_gets_the_secrets(self):
-        steps = WORKFLOW.read_text().split("\n      - ")
-        holders = [i for i, step in enumerate(steps) if "secrets." in step]
-        self.assertEqual(len(holders), 1)
-        sign = steps[holders[0]]
-        self.assertIn("matrix.target == 'aarch64-apple-darwin' && (env.TAG != '' || env.BRANCH == 'main')", sign)
-        self.assertTrue(all(f"{name}: ${{{{ secrets.{name} }}}}" in sign for name in SECRETS))
-        self.assertIn("ref: ${{ github.workflow_sha }}\n          path: signing\n", steps[holders[0] - 1])
-        self.assertTrue(steps[holders[0] + 1].startswith("name: version names the commit"))
+    def test_the_secrets_are_in_one_step_of_a_job_that_compiles_and_starts_nothing(self):
         self.assertNotIn("pull_request", WORKFLOW.read_text())
+        jobs = read_jobs()
+        order = {job: re.findall(r"^    needs: (.*)", text, re.MULTILINE) for job, text in jobs.items()}
+        after = {"check": [], "build": ["check"], "sign": ["build"], "verify": ["sign"], "publish": ["[sign, verify]"]}
+        self.assertEqual(order, after)
+        top, script, built, sign, digest, signed = jobs["sign"].split("\n      - ")
+        self.assertNotIn("env:", top)
+        for step in (script, built, sign, digest, signed):
+            self.assertIn("if: env.TAG != '' || env.BRANCH == 'main'\n", step)
+        self.assertIn("ref: ${{ github.workflow_sha }}\n          path: signing\n", script)
+        self.assertEqual(re.findall(r"(\w+): \$\{\{ secrets\.(\w+) \}\}", sign), [(name, name) for name in SECRETS])
+        elsewhere = re.sub(r"^#.*", "", WORKFLOW.read_text().replace(sign, ""), flags=re.MULTILINE)
+        for word in ("secrets", *SECRETS):
+            self.assertNotIn(word.lower(), elsewhere.lower())
+        self.assertEqual(re.findall(r"run: (.*)", sign), [f"sh signing/ci/release-sign.sh dist/{MAC}"])
+        said = f'echo "sha256=$(shasum -a 256 dist/{MAC} | cut -d \' \' -f 1)" >> "$GITHUB_OUTPUT"'
+        self.assertEqual(re.findall(r"run: (.*)", jobs["sign"].replace(sign, "")), [said])
+        self.assertIn("      sha256: ${{ steps.signed.outputs.sha256 }}\n", top)
+
+    def test_the_built_file_is_kept_and_the_signed_one_is_verified_and_published(self):
+        jobs = read_jobs()
+        self.assertEqual(
+            {job: artifacts(text, "upload") for job, text in jobs.items()},
+            {
+                "check": ["notes"],
+                "build": ["drover-${{ matrix.target }}"],
+                "sign": [SIGNED],
+                "verify": [],
+                "publish": [],
+            },
+        )
+        self.assertEqual(
+            {job: artifacts(text, "download") for job, text in jobs.items()},
+            {
+                "check": [],
+                "build": [],
+                "sign": [MAC],
+                "verify": ["${{ matrix.artifact }}"],
+                "publish": [CHOSEN, LINUX, "notes"],
+            },
+        )
+        self.assertIn(f"path: dist/{MAC}\n", jobs["sign"].split(f"name: {SIGNED}\n", 1)[1])
+        choice = f"macos: ${{{{ (env.TAG != '' || env.BRANCH == 'main') && '{SIGNED}' || '{MAC}' }}}}\n"
+        self.assertIn(f"    outputs:\n      {choice}", jobs["sign"])
+
+
+class Checksums(unittest.TestCase):
+    def checksums(self, digest, swapped=False, **where):
+        step = read_jobs()["publish"].split("- name: checksums\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("SIGNED: ${{ needs.sign.outputs.sha256 }}\n", step)
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder, file in (("macos", MAC), ("linux", LINUX), ("linux", MAC), ("notes", "notes.md")):
+                (root / folder).mkdir(exist_ok=True)
+                (root / folder / file).write_text(folder)
+            if swapped:
+                (root / "macos" / MAC).write_text("other")
+            env = {"PATH": os.environ["PATH"], "TAG": "", "BRANCH": "", "SIGNED": digest} | where
+            done = subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env, capture_output=True, check=False)
+            sums = root / "dist" / "SHA256SUMS"
+            return done.returncode, sums.read_text() if sums.exists() else ""
+
+    def test_only_the_file_that_was_signed_is_published(self):
+        signed, linux = (hashlib.sha256(text).hexdigest() for text in (b"macos", b"linux"))
+        sums = f"{signed}  {MAC}\n{linux}  {LINUX}\n"
+        for where in ({"TAG": "v0.2"}, {"BRANCH": "main"}):
+            self.assertEqual(self.checksums(signed, **where), (0, sums))
+            self.assertNotEqual(self.checksums(signed, swapped=True, **where)[0], 0)
+            self.assertNotEqual(self.checksums("", **where)[0], 0)
+        self.assertEqual(self.checksums("", BRANCH="staging"), (0, sums))
+
+
+class Verify(unittest.TestCase):
+    def verify(self, target, said):
+        step = read_jobs()["verify"].split("- name: version names the commit\n", 1)[1]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.2.0"\n')
+            (root / "dist").mkdir()
+            binary = root / "dist" / f"drover-{target}"
+            binary.write_text(f'#!/bin/sh\necho "$*" > "{root}/log"\necho "{said}"\n')
+            binary.chmod(0o644)
+            env = {"PATH": os.environ["PATH"], "TARGET": target, "SHA": SHA}
+            done = subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env, capture_output=True, check=False)
+            self.assertEqual((root / "log").read_text(), "--version\n")
+            return done.returncode
+
+    def test_both_published_files_are_started_on_their_own_system(self):
+        verify = read_jobs()["verify"]
+        self.assertEqual(
+            re.findall(r"- os: (\S+)\n +target: (\S+)\n +artifact: (.*)", verify),
+            [("macos-latest", "aarch64-apple-darwin", CHOSEN), ("ubuntu-22.04", "x86_64-unknown-linux-gnu", LINUX)],
+        )
+        self.assertIn("    runs-on: ${{ matrix.os }}\n", verify)
+        self.assertIn("      TARGET: ${{ matrix.target }}\n", verify)
+        self.assertNotRegex(verify, r"\bif:|continue-on-error")
+
+    def test_a_file_without_run_permission_must_start_and_name_the_version_and_commit(self):
+        for target in ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu"):
+            with self.subTest(target):
+                self.assertEqual(self.verify(target, f"drover 0.2.0 ({SHA})"), 0)
+                for said in (f"drover 0.1.0 ({SHA})", f"drover 0.2.0 ({SHA[::-1]})", "drover 0.2.0", ""):
+                    self.assertNotEqual(self.verify(target, said), 0, said)
 
 
 if __name__ == "__main__":
