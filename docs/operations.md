@@ -275,15 +275,18 @@ Issue verbs refuse, naming why, any issue with a live lane, an open PR, an open 
   have `## Amendments`) into a closed `<details>`.
 - `label <repo> <issue> <labels…>`: adds labels.
 
-Digest verbs edit the repo's open `follow-ups: <repo>` issue (the one `rethink` reads):
+Digest verbs edit the repo's open `follow-ups: <repo>` issue (the one `rethink` reads). If only a `follow-ups: …` issue
+under another name is open, such as after the repo was renamed, they stop and name it. Retitle it to
+`follow-ups: <repo>` to go on with it:
 
 - `dedupe <repo> --line <keep> --dup <gone>`: drops the duplicate line; each must match exactly one open line.
 - `age <repo> [--days 30]`: drops open lines whose trailing `, YYYY-MM-DD` is older, counting them in `Dropped: N`.
 - `promote <repo> --line <text>`: files a line tagged `[bug]`, `[safety]`, `[robustness]`, `[correctness]`,
   `[security]`, `[reliability]` or `[crash]` as its own issue, ticks it `(promoted: #N)` and queues it; at most 2
   per repo per day.
-- `gather <repo>`: folds every open issue titled `follow-up …` into the digest (made if missing) as a dated line,
-  closing it; protected ones are listed and left.
+- `gather <repo>`: folds every open issue titled `follow-up: …` into the digest (made if missing) as a dated line,
+  closing it. Protected ones, ones with a body over 2 KiB and digests under another name are listed and left. Other
+  titles, such as `Follow-up #12: …`, are not touched.
 
 ### Bundles
 

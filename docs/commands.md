@@ -83,7 +83,7 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover triage dedupe <repo> --line keep --dup drop` | Drops a duplicate follow-up digest line |
 | `drover triage age <repo> [--days n]` | Drops follow-up digest lines older than `n` days |
 | `drover triage promote <repo> --line l` | Files a bug-tagged digest line as its own issue and queues it |
-| `drover triage gather <repo>` | Gathers stray `follow-up …` issues into the follow-ups digest |
+| `drover triage gather <repo>` | Gathers stray `follow-up: …` issues into the follow-ups digest |
 | `drover triage bundle <repo> <n> <n>... --title t --spec <file> [--keep-open]` | Files one issue for 2 to 6 small open ones, so they are built, checked, reviewed and merged once ([bundles](operations.md#bundles)) |
 | `drover triage unbundle <repo> <bundle> [<n>...] [--why reason]` | Puts issues of a bundle back in the queue alone; with no issue, undoes the whole bundle |
 | `drover lessons check [--root dir] [--run]` | Lints `.drover/rules.md` and `.drover/lessons/*.md`; `--run` also runs their check commands (trusted repos only) |

@@ -449,7 +449,7 @@ enum TriageCmd {
         #[arg(long)]
         line: String,
     },
-    #[command(about = "Gather stray `follow-up …` issues into the follow-ups digest")]
+    #[command(about = "Gather stray `follow-up: …` issues into the follow-ups digest")]
     Gather { repo: String },
     #[command(
         about = "File one issue for 2 to 6 small open issues, so they are built, checked, reviewed and merged once"

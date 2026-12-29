@@ -151,6 +151,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `drover triage gather` no longer closes the follow-ups digest of a renamed repo or a task titled `Follow-up #12: …`. It
+  gathers only issues titled `follow-up: …`, and leaves one with a body over 2 KiB. While the only open digest has another
+  repo name, `gather`, `age`, `dedupe` and `promote` stop and name it, and no second digest is made. See
+  [`drover triage`](docs/operations.md#drover-triage-verb) (#235).
 - Drover's own conflict tests follow the `.gitattributes` of a repo, as the real merge does. Before, a file set to
   `merge=union` still counted as a conflict there. This needs Git 2.41 or newer; an older Git tests as before. This repo
   now sets it for `CHANGELOG.md`, so two PRs that each add an entry no longer cost a fix round (#486).
