@@ -27,7 +27,7 @@ effort = "high"                     # optional reasoning effort for impl/fix lan
 review_agent = "codex"              # optional agent override for review/verify lanes
 review_model = "gpt-5.4"            # optional model override (falls back to `model`)
 review_effort = "high"              # optional reasoning effort (falls back to `effort`)
-private_names = ["Client Co"]       # $DROVER_PRIVATE_NAMES for checks and lanes; scrubbed from stored logs
+private_names = ["Client Co"]       # $DROVER_PRIVATE_NAMES for checks and lanes; masked in logs and issues, refused in pushes (commit authors too)
 mcp = ["docs"]                      # the only MCP servers lanes get, from the worktree's .mcp.json
 hook_secret = "…"                   # optional Anvil webhook signing secret
 

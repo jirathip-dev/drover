@@ -13,7 +13,7 @@ Every `drover` subcommand. Two global flags go before or after any of them:
 |---|---|
 | `drover init` | Writes a default config file if there is none |
 | `drover attach <name> --provider anvil\|github\|azure\|forgejo --slug <owner/repo>` | Attaches a repo, or updates it if `<name>` is already attached |
-| `drover move <repo> --to anvil\|github\|azure\|forgejo --slug <slug> [--apply]` | One-time leak-scanned migration between hosts (dry-run by default; preserves exact numbers/timestamps when moving to Anvil; other targets get issues but no PRs, and the report lists what was not moved; `--clone-url` also pushes branches and tags; safe to rerun) |
+| `drover move <repo> --to anvil\|github\|azure\|forgejo --slug <slug> [--apply]` | One-time migration between hosts. It stops when the leak scan finds a secret or a private name, also in [who wrote something](architecture/multi-host.md#private-names-in-authors) (dry-run by default; preserves exact numbers/timestamps when moving to Anvil; other targets get issues but no PRs, and the report lists what was not moved; `--clone-url` also pushes branches and tags; safe to rerun) |
 | `drover trust ls <repo>` | List trusted authors for stranger quarantine on a repo |
 | `drover trust add <repo> <author>` | Add a trusted author for stranger quarantine |
 | `drover trust rm <repo> <author>` | Remove a trusted author |
@@ -54,8 +54,9 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover needs-you` | Everything that needs you: open asks, stuck lanes, failing mirrors and a failing backup, and what could not be read ([what counts](api.md#what-needs-you)) |
 | `drover waiting [--repo r]` | Why each queued or in-flight issue waits, who it waits on, and the command that moves it ([operations](operations.md#drover-waiting---repo-r)) |
 | `drover workflow [--write page]` | Prints the [workflow diagram](workflow.md) as Mermaid; `--write` rewrites the generated block in a page |
+| `drover held [id]` | What Drover kept off a tracker: the list, or with an id the whole text. For the owner only, a lane may not run it ([held texts](public-contracts.md#held-texts)) |
 | `drover amend <repo> <issue> "<line>" [--replace]` | An owner note on a queued or in-flight issue: its body, every later prompt, and its live lane ([operations](operations.md#drover-amend-repo-issue-line---replace)) |
-| `drover signal <repo> --source s --key k --text t [--issue] [--queue] [--severity crash\|error\|warn]` | Records an inbound signal (Beacon Signals Hub): dedupes open issues via `<!-- drover-signal: s/k -->`, auto-queues crashes/`--queue` at the front when unpaused (`queued #N`), or opens a `signal` owner ask (`issue #N`) |
+| `drover signal <repo> --source s --key k --text t [--issue] [--queue] [--severity crash\|error\|warn]` | Records an inbound signal (Beacon Signals Hub): dedupes open issues via `<!-- drover-signal: s/k -->` (a number instead of `s/k` when a name in it is masked), auto-queues crashes/`--queue` at the front when unpaused (`queued #N`), or opens a `signal` owner ask (`issue #N`). A signal with a secret is held off a public tracker and prints `held <ask>` ([held texts](public-contracts.md#held-texts)) |
 
 ## Owner asks
 

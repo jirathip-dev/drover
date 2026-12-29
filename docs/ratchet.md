@@ -167,9 +167,12 @@ tools in `.agents/tools.toml`). It records one `setup-scanned` event holding the
 - Required repo gaps file `setup: <repo> <id>` once into the backlog (deduped by open issue title/marker; never
   auto-queued).
 - Required tool gaps (`scope = "tool"`) route to the tool's attached fleet (`setup: <tool-fleet> <tool>:<id>`), so
-  multiple callers keep a single issue. Unattached tools are listed on `/api/v1/setup` and `drover setup ls` only.
+  multiple callers keep a single issue. Unattached tools are listed on `/api/v1/setup` and `drover setup ls` only. In
+  such an issue the scanned repo's `private_names` are masked, also in the tool's name, and secrets left out. Two gaps
+  whose ids look the same when masked get a number behind the second one (#199).
 - With `close_gone = true` (the `setup` default), a gap that disappears on a later scan comments `gap fixed at <sha7>`,
-  closes the issue, and logs a `gap-closed` event.
+  closes the issue, and logs a `gap-closed` event. The comment on a tool's issue names neither the scanned repo nor its
+  commit, only the event does (#199).
 - `GET /api/v1/setup`, `drover setup ls`, `drover ratchet setup`, and `drover doctor` read the latest stored
   `setup-scanned` events without touching git or spawning subprocesses.
 

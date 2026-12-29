@@ -12,6 +12,7 @@ pub use drover_har::scrub::scrub_dir_with_errors;
 pub use drover_har::scrub::scrub_json;
 pub use drover_har::scrub::{scrub_dir, Scrubbed};
 pub use file::file_findings_best_effort_detailed;
+pub(crate) use file::PUBLIC_FINDING_ASK_KIND;
 pub use file::{file_findings, FiledFinding};
 #[cfg(any(test, feature = "test-support"))]
 pub use file::{file_findings_best_effort, EVENT_HAR_FINDING};

@@ -1,3 +1,4 @@
+use crate::identity::scan_identities;
 use crate::patterns::{is_sensitive_filename, scan_text};
 use crate::{LeakFinding, ScanReport};
 use anyhow::{bail, Context, Result};
@@ -200,7 +201,19 @@ fn scan_patches(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Res
     Ok(scan.report)
 }
 
-/// Scan the message, added lines and file names of every commit `revs` selects (e.g. `HEAD --not --remotes=origin`), so a secret that a later commit removes is still found.
+fn scan_authors(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
+    let mut args = vec!["log", "--no-show-signature", "--format=%an <%ae>%x00%cn <%ce>"];
+    args.extend(revs);
+    args.push("--");
+    let people = run_git(repo_dir, &args)?;
+    let commits = || people.lines().filter_map(|line| line.split_once('\0'));
+    let mut report = scan_identities("commit-author", commits().map(|(author, _)| author), private_names);
+    let committers = commits().map(|(_, committer)| committer);
+    report.extend(scan_identities("commit-committer", committers, private_names));
+    Ok(report)
+}
+
+/// Scan the message, author, committer, added lines and file names of every commit `revs` selects (e.g. `HEAD --not --remotes=origin`), so a secret that a later commit removes is still found.
 pub fn scan_commits(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
     let mut args = vec!["log", "--no-show-signature", "--format=%H%n%B"];
     args.extend(revs);
@@ -209,6 +222,7 @@ pub fn scan_commits(repo_dir: &Path, revs: &[&str], private_names: &[String]) ->
     let mut report = ScanReport {
         findings: scan_text("commit-message", &messages, private_names),
     };
+    report.extend(scan_authors(repo_dir, revs, private_names)?);
     report.extend(scan_patches(repo_dir, revs, private_names)?);
     Ok(report)
 }
@@ -335,6 +349,33 @@ mod tests {
             "removing a leaked name is allowed: {}",
             removal.summary()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bug_357_a_private_name_in_an_author_or_committer_is_counted_and_not_repeated() -> Result<()> {
+        let dir = temp_repo()?;
+        let names = ["SecretClient".to_string()];
+        commit(&dir, "a.txt", "a\n")?;
+        assert!(scan_commits(&dir, &["HEAD"], &names)?.is_clean());
+
+        run_git(&dir, &["config", "user.name", "Jane"])?;
+        run_git(&dir, &["config", "user.email", "jane@secretclient.example"])?;
+        commit(&dir, "a.txt", "b\n")?;
+        run_git(&dir, &["config", "user.name", "Joe SecretClient"])?;
+        commit(&dir, "a.txt", "c\n")?;
+        run_git(&dir, &["config", "user.name", "Test"])?;
+        run_git(&dir, &["config", "user.email", "test@example.com"])?;
+        run_git(&dir, &["commit", "--amend", "-m", "edit"])?;
+
+        let report = scan_commits(&dir, &["HEAD~2..HEAD"], &names)?;
+        let summary = report.summary();
+        let found = "private-identity in commit-author (2 found, 2 different); \
+                     private-identity in commit-committer (1 found, 1 different). ";
+        assert!(summary.starts_with(found), "{summary}");
+        assert!(summary.contains("--reset-author"), "{summary}");
+        assert!(!format!("{report:?}{summary}").to_lowercase().contains("secretclient"));
+        assert!(scan_commits(&dir, &["HEAD"], &["Initech".into()])?.is_clean());
         Ok(())
     }
 

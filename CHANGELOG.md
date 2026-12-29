@@ -195,6 +195,33 @@ All notable changes to this project are documented here. The format follows
   Anvil, which could hold logins. A failed push has one `reason` from a fixed list instead of `error`, and the mirror's
   address is shown without login and query. Older events are shown the same way, and the stored rows do not change
   (#316, #317).
+- The leak scan now also reads who wrote each commit. A name or email of an author or committer that holds one of the
+  repo's `private_names` stops a push by Drover, and `drover move` also checks the authors of tags, issues, pull requests
+  and comments. The report counts them and never shows them. Commits that are already on the integration branch are not
+  scanned again, so they stop no push. If a Git identity you use is in `private_names`, change one of the two before you
+  update. See [private names in authors](docs/architecture/multi-host.md#private-names-in-authors) (#357).
+- The daily setup scan no longer names a private repo on the tracker of a tool. Closing a tool's gap says only that no caller
+  reports it any more, and the event keeps the repo and the commit. The scanned repo's `private_names` are masked, and
+  secrets left out, in every gap that is filed in another repo, also in the name of the tool. An open gap with a private name in its title is closed
+  once and filed again with the name masked; its old text stays on the tracker until you edit it (#199).
+- `drover signal` masks the repo's `private_names` and looks for secrets before it files a signal. On a public tracker a
+  signal with a secret is not filed: the owner gets an ask, `drover held <id>` prints the signal, and the command prints
+  `held <ask>`. A private tracker gets the signal without the secret. In `--json`, `issue` and `issue_url` are missing
+  when a new signal is held. A signal with a masked source or key has a number after its key and in its marker, so two
+  signals that look the same stay two issues. See [held texts](docs/public-contracts.md#held-texts) (#198).
+- Promoting a spike no longer shows a private repo on the tracker of another repo. The private names of both repos are
+  masked, a public tracker gets no spike repo, issue number, branch or commit, and a proposal that names the private repo,
+  looks like it holds a secret, or is about security on a public tracker is filed in the spike's own repo instead. The
+  Promote ask now lists every other repo that would get an issue. If a repo is attached, detached, moved or changes its
+  host after that, Drover files nothing there and asks again. So does an ask from before this update that would file in
+  another repo. Private names are also masked in Drover's own comments on a private tracker. See
+  [the spike lane](docs/architecture/spike-lane.md#5-promote) (#385).
+- What a lane wrote is checked before Drover puts it on an issue. Review findings, design notes and spike findings with
+  something that looks like a secret stay off a public tracker, and so do findings about security. A private tracker gets
+  the rest of the text. Drover keeps the whole text, tells the owner in an ask, and the new `drover held [id]` prints it.
+  Fix lanes still get all findings. The whole text is checked as the lane wrote it, before names are masked or a part is
+  cut off. Spike findings on a public tracker do not name a private repo that a proposal is for. See
+  [held texts](docs/public-contracts.md#held-texts) (#197).
 - Errors of Shed and of the code host no longer count as "nothing there" (#148):
   - While Shed cannot list the lanes, no heavy build slot and no `serial` lock counts as free.
   - When the host cannot say how a PR's checks stand, the PR waits for the next drive. Before, Drover ran the checks

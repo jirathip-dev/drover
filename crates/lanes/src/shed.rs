@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use turn::{transcript, turn_error};
-pub use turn::{Transcript, Unfinished};
+pub use turn::{Transcript, Unfinished, ALL_LINES};
 
 pub const OWNER_LABEL_KEY: &str = "owner";
 pub(crate) const OWNER_LABEL_VAL: &str = "drover";

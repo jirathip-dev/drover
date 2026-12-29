@@ -1341,7 +1341,7 @@ fn scrub_free_text_token(tok: &str) -> String {
     tok.to_string()
 }
 
-fn scrub_free_text(text: &str) -> String {
+pub(crate) fn scrub_free_text(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return text.to_string();
@@ -1409,7 +1409,7 @@ const SECRET_HEADER_CONTAINS: &[&str] = &[
     "jwt",
 ];
 
-fn is_secret_header_name(lower: &str) -> bool {
+pub(crate) fn is_secret_header_name(lower: &str) -> bool {
     if lower.starts_with("access-control-") {
         return false;
     }

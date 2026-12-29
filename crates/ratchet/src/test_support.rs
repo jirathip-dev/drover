@@ -1,3 +1,4 @@
+use crate::config::{Config, RepoConfig};
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
 use crate::ratchet::measure::NetworkAb;
@@ -71,4 +72,23 @@ impl Lab for FakeLab {
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         Ok(self.law_change.clone())
     }
+}
+
+pub fn tool_test_config() -> Config {
+    let mut cfg = Config::default();
+    cfg.repo.insert(
+        "app".into(),
+        RepoConfig {
+            slug: "org/app".into(),
+            ..RepoConfig::default()
+        },
+    );
+    cfg.repo.insert(
+        "gatekeeper".into(),
+        RepoConfig {
+            slug: "org/gatekeeper".into(),
+            ..RepoConfig::default()
+        },
+    );
+    cfg
 }

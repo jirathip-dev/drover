@@ -1237,9 +1237,8 @@ fn sync_matched_pr_metadata_invalidation_rules() {
 fn harvest_tail_lines_kind_and_verify_har_triggers() {
     use crate::model::LaneInfo;
 
-    assert_eq!(super::harvest_tail_lines(IssueStage::Design, false), 400);
-    assert_eq!(super::harvest_tail_lines(IssueStage::Impl, false), 120);
-    assert_eq!(super::harvest_tail_lines(IssueStage::Impl, true), 400);
+    assert_eq!(super::harvest_tail_lines(false), 120);
+    assert_eq!(super::harvest_tail_lines(true), 400);
     assert_eq!(super::harvest_kind(IssueStage::Spike, true), super::HarvestKind::Spike);
     assert_eq!(super::harvest_kind(IssueStage::Spike, false), super::HarvestKind::Other);
     assert_eq!(
@@ -1563,7 +1562,7 @@ fn idle_drive_reports_the_polled_repository_and_its_configured_capacity() -> any
     Ok(())
 }
 
-fn seed_done_lane(
+pub(super) fn seed_done_lane(
     lanes: &crate::shed::FakeLaneRunner,
     name: &str,
     issue: u64,
@@ -1784,9 +1783,9 @@ fn pr_body_howto_and_misc_harvest_helpers() -> anyhow::Result<()> {
 
     let mut e = entry(IssueStage::Design);
     e.workflow.done = vec!["design".into()];
-    super::apply_pre_impl_notes(&host, &mut e, "design", "notes");
+    super::apply_pre_impl_notes(&mut e, "design", "notes");
     assert_eq!(e.workflow.done, vec!["design".to_string()]);
-    super::apply_pre_impl_notes(&host, &mut e, "architect", "arch");
+    super::apply_pre_impl_notes(&mut e, "architect", "arch");
     assert_eq!(e.workflow.done, vec!["design".to_string(), "architect".to_string()]);
 
     let done_lane = LaneInfo {

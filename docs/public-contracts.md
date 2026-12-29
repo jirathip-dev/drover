@@ -68,6 +68,38 @@
   pass, a failure or a fix round. Stop a run before offering its check to the
   next runner.
 
+## Held texts
+
+What a lane wrote is checked before Drover puts it on a tracker (#197). This covers review findings, design notes, and
+the findings and proposed issues of a spike. GitHub counts as a public tracker, every other host as a private one.
+
+- `private_names` are replaced by `***` on every tracker, also in what Drover itself writes about a spike, such as the
+  name of its branch.
+- A credential after `Authorization:`, a header or name such as `X-Api-Key`, `Bearer` or `Basic` counts as a secret, also
+  in the middle of a sentence. The words alone do not.
+- A public tracker gets no part of a text that looks like it holds a secret. A private one gets the rest of it, with
+  `<redacted>` for the secret. When a secret cannot be cut out, no tracker gets the text.
+- A public tracker does not get findings about security. Drover decides by a list of words such as `security`,
+  `vulnerability`, `injection` and `bypass`, so it can hold a harmless text and can miss a finding that uses none of them.
+- The whole text stays in Drover's own database for good, so also in its backup, and `drover held <id>` prints it. The
+  issue gets a short notice with the id, and the owner gets one ask, except where another ask about the same text says
+  it. The ask, the notice and the `text-held` event never repeat the text. The whole text is checked before a part of it
+  is cut off for length, and before a private name in it is masked, because a mask can hide the name of a header.
+- Spike findings that propose issues and hold a private name are kept whole too, without an ask. `Promote` plans from the
+  original, so no proposal is lost or misses its repo, and the names are masked when an issue is filed (#385).
+- Design and architect notes are the lane's own messages, all of them. Only a lane without a transcript is read from its
+  screen, from the first line.
+- An inbound signal (`drover signal`) is checked for private names and secrets the same way, also its source and key, but
+  not for words about security (#198). A new signal that is held gets no issue and is not queued. When its issue is
+  already open, that issue gets the short notice.
+- When the source or key of a signal holds a private name or a secret, the issue shows it masked with a number behind the
+  key, and its marker is `<!-- drover-signal: ***/<number> -->`. The number is a row in Drover's database, so it cannot be
+  turned back into the name. An issue with the plain marker from before is still found. If that database is lost, the next
+  signal with a masked name opens a new issue.
+- A fix lane gets its findings from the database, so a held text does not stop a fix round.
+- `drover held` is refused inside a lane. The event of a review verdict keeps the end of the findings, without a text
+  that looks like a secret.
+
 ## Pets
 
 - Every added pet is untrusted. The whole zip is checked in memory before

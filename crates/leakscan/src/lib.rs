@@ -1,9 +1,11 @@
 mod git;
+mod identity;
 mod patterns;
 
 use serde::{Deserialize, Serialize};
 
 pub use git::scan_commits;
+pub use identity::scan_identities;
 use patterns::scan_text;
 
 /// One detected secret or private-name hit; never contains the raw secret value.
@@ -36,9 +38,11 @@ impl ScanReport {
         if self.findings.is_empty() {
             return "clean".into();
         }
-        let shown: Vec<String> = self
-            .findings
+        let is_identity = |f: &&LeakFinding| f.kind == identity::PRIVATE_IDENTITY;
+        let (identities, others): (Vec<_>, Vec<_>) = self.findings.iter().partition(is_identity);
+        let shown: Vec<String> = identities
             .iter()
+            .chain(&others)
             .take(8)
             .map(|f| match f.line {
                 Some(line) => format!("{} in {}:{}", f.kind, f.location, line),
@@ -46,11 +50,14 @@ impl ScanReport {
             })
             .collect();
         let extra = self.findings.len().saturating_sub(shown.len());
+        let mut summary = shown.join("; ");
         if extra > 0 {
-            format!("{} (+{extra} more)", shown.join("; "))
-        } else {
-            shown.join("; ")
+            summary.push_str(&format!(" (+{extra} more)"));
         }
+        if !identities.is_empty() {
+            summary.push_str(&format!(". {}", identity::ADVICE));
+        }
+        summary
     }
 }
 

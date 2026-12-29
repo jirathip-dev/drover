@@ -261,6 +261,34 @@ mod tests {
     }
 
     #[test]
+    fn bug_357_a_private_author_stops_a_push_only_until_it_is_on_the_integration_branch() -> Result<()> {
+        let (root, work) = setup_pair()?;
+        let cfg = RepoConfig {
+            provider: ProviderKind::Github,
+            slug: "o/r".into(),
+            private_names: vec!["SecretClient".into()],
+            ..RepoConfig::default()
+        };
+        let host = FakeHost::new();
+        let commit = |email: &str, file: &str| -> Result<String> {
+            git_stdout(&work, &["config", "user.email", email])?;
+            fs::write(work.join(file), "x\n")?;
+            git_stdout(&work, &["add", "."])?;
+            git_stdout(&work, &["commit", "-m", file])
+        };
+        let push = || scan_and_push_branch(&work, &cfg, &host, 5, Some("Fix"), "drover/issue-5", PrStep::Open);
+
+        commit("jane@secretclient.example", "one.txt")?;
+        assert!(matches!(push()?, PushOutcome::LeakBlocked { published: false, .. }));
+        git_stdout(&work, &["push", "origin", "HEAD:staging"])?;
+        git_stdout(&work, &["fetch", "origin"])?;
+        commit("test@example.com", "two.txt")?;
+        assert!(matches!(push()?, PushOutcome::Pushed { .. }));
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
     fn scan_and_push_blocks_leaks_and_pushes_clean_commits() -> Result<()> {
         let (_root, work) = setup_pair()?;
         let cfg = RepoConfig {

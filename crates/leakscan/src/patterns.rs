@@ -150,7 +150,7 @@ fn has_url_credentials(line: &str) -> bool {
     false
 }
 
-fn matches_private_name(line_lower: &str, name: &str) -> bool {
+pub(crate) fn matches_private_name(line_lower: &str, name: &str) -> bool {
     let needle = name.trim().to_ascii_lowercase();
     if needle.len() < 3 {
         return false;

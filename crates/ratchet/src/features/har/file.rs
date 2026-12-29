@@ -1,8 +1,9 @@
-use crate::config::{ProviderKind, RepoConfig};
+use crate::config::RepoConfig;
 use crate::db::StoreAccess;
 use crate::host::RepoHost;
 use crate::model::{AskRecord, HostIssue};
 use crate::service_api::ServiceApi;
+use crate::tracker_text::is_public;
 use anyhow::{bail, Result};
 use drover_har::analyze::{HarFinding, Unsafe};
 use drover_har::parse::{normalize_path_template, sanitize_perf_entry_json};
@@ -191,7 +192,7 @@ pub(crate) fn file_findings_with_access(
     if findings.is_empty() {
         return Ok(Vec::new());
     }
-    let is_public = rcfg.provider == ProviderKind::Github;
+    let is_public = is_public(rcfg);
     let needs_host_lookup = findings.iter().any(|(f, _)| may_file_finding(is_public, f, findings));
     let mut open_issues = if needs_host_lookup {
         host.list_issues(true)?
@@ -273,7 +274,7 @@ pub fn file_findings_best_effort_detailed(
     if findings.is_empty() {
         return out;
     }
-    let is_public = rcfg.provider == ProviderKind::Github;
+    let is_public = is_public(rcfg);
     let needs_host_lookup = findings.iter().any(|(f, _)| may_file_finding(is_public, f, findings));
     let mut open_issues = if needs_host_lookup {
         match host.list_issues(true) {

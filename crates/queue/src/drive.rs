@@ -726,7 +726,7 @@ fn count_failed_lane_round(
     Ok(())
 }
 
-fn apply_pre_impl_notes(host: &dyn RepoHost, entry: &mut QueueEntry, stage: &str, out: &str) -> String {
+fn apply_pre_impl_notes(entry: &mut QueueEntry, stage: &str, out: &str) {
     if entry.stage == IssueStage::Architect {
         let mut keep: Vec<u64> = crate::rethink::not_fixed(&[out]).into_iter().collect();
         keep.sort_unstable();
@@ -741,15 +741,13 @@ fn apply_pre_impl_notes(host: &dyn RepoHost, entry: &mut QueueEntry, stage: &str
         }
     }
     let notes = tail_chars(out, STAGE_NOTES_MAX_CHARS);
-    drop(host.comment_issue(entry.issue, &format!("**drover {stage} stage**\n\n{notes}")));
-    entry.workflow.notes.insert(stage.to_string(), notes.clone());
+    entry.workflow.notes.insert(stage.to_string(), notes);
     if !entry.workflow.done.iter().any(|d| d == stage) {
         entry.workflow.done.push(stage.to_string());
     }
     if let Some(pre) = PreImplStage::from_role(stage) {
         entry.workflow.notes.remove(&stage_feedback_key(pre));
     }
-    notes
 }
 
 #[allow(
@@ -763,8 +761,7 @@ fn harvest_pre_impl(
     entry: &mut QueueEntry,
     lane_name: &str,
     out: Result<String>,
-    max_rounds: u32,
-    approve: bool,
+    cfg: &RepoConfig,
     images: &[String],
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
@@ -788,25 +785,26 @@ fn harvest_pre_impl(
                 lane_name,
                 &why,
                 ev,
-                max_rounds,
+                cfg.max_rounds,
                 report,
                 opened_asks,
             );
         }
     };
-    let notes = apply_pre_impl_notes(host, entry, stage, &out);
+    apply_pre_impl_notes(entry, stage, &cfg.scrub(&out));
+    let posted = stage_notes::post(host, store, actor, cfg, entry, (stage, &out), opened_asks)?;
     let stage_done = (
         "stage-done",
         json!({"stage": stage, "has_notes": entry.workflow.notes.contains_key(stage)}),
     );
-    if let Some(pre) = PreImplStage::from_role(stage).filter(|_| approve) {
+    if let Some(pre) = PreImplStage::from_role(stage).filter(|_| cfg.approve_pre_impl) {
         open_stage_approval(
             store,
             actor,
             entry,
             lane_name,
             pre,
-            &notes,
+            &posted,
             images,
             stage_done,
             report,
@@ -833,7 +831,7 @@ fn open_stage_approval(
     entry: &mut QueueEntry,
     lane_name: &str,
     stage: PreImplStage,
-    notes: &str,
+    posted: &crate::tracker_text::Posted,
     images: &[String],
     stage_done: (&str, serde_json::Value),
     report: &mut DriveReport,
@@ -847,10 +845,11 @@ fn open_stage_approval(
     };
     let question = format!(
         "{}#{} {name} stage is ready for owner approval{attached}.\n\n{}\n\nApprove to continue, request revisions \
-         (or reply with feedback) to rerun the {name} stage, or park the issue. The full notes are on the issue.",
+         (or reply with feedback) to rerun the {name} stage, or park the issue.{}",
         entry.repo,
         entry.issue,
-        tail_chars(notes, APPROVAL_SUMMARY_MAX_CHARS),
+        tail_chars(&posted.text, APPROVAL_SUMMARY_MAX_CHARS),
+        stage_notes::place(posted),
     );
     let pending = PendingDriveAsk::StageApproval {
         stage,
@@ -1765,11 +1764,11 @@ fn sync_matched_pr_metadata(entry: &mut QueueEntry, pr: &HostPr, lane_live: bool
     (pr_just_opened, pr_changed)
 }
 
-fn harvest_tail_lines(stage: IssueStage, cloud: bool) -> usize {
-    match stage {
-        _ if cloud => 400,
-        IssueStage::Design | IssueStage::Architect => 400,
-        _ => 120,
+fn harvest_tail_lines(cloud: bool) -> usize {
+    if cloud {
+        400
+    } else {
+        120
     }
 }
 
@@ -2421,13 +2420,13 @@ pub fn drive_repo_with_context(
             }
             let (mut found, mut review_error) = (None, None);
             let read = if entry.workflow.spike.is_some() {
-                crate::spike::read_findings(lanes, &lane_name, cfg).map(|f| found.insert(f).tail.clone())
+                crate::spike::read_findings(lanes, &lane_name).map(|f| found.insert(f).tail.clone())
             } else if harvest_kind(entry.stage, false) == HarvestKind::Verdict {
                 review::read(lanes, lane, cfg, &mut review_error)
+            } else if harvest_kind(entry.stage, false) == HarvestKind::PreImpl {
+                stage_notes::read(lanes, &lane_name)
             } else {
-                lanes
-                    .read_lane(&lane_name, harvest_tail_lines(entry.stage, lane.cloud))
-                    .map(|out| cfg.scrub(&out))
+                lanes.read_lane(&lane_name, harvest_tail_lines(lane.cloud))
             };
             let text = read.as_deref().ok();
             let cloud_body = lane
@@ -2524,8 +2523,7 @@ pub fn drive_repo_with_context(
                         entry,
                         &lane_name,
                         read,
-                        cfg.max_rounds,
-                        cfg.approve_pre_impl,
+                        cfg,
                         &images,
                         &mut report,
                         opened_asks,
@@ -4040,6 +4038,7 @@ pub mod repair;
 mod retry_ask;
 mod review;
 pub mod slot;
+mod stage_notes;
 pub mod stuck_merge;
 mod unused;
 use unused::hold_slot;

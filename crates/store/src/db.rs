@@ -5,6 +5,7 @@ mod bundle;
 mod cloud;
 mod conflict;
 mod drive_wait;
+mod held;
 mod needs_you;
 pub mod outbound;
 mod pets;
@@ -317,14 +318,11 @@ impl Store {
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "cache_size", -128)?;
         }
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(apns::SCHEMA)?;
-        conn.execute_batch(ask_images::SCHEMA)?;
-        conn.execute_batch(batch::SCHEMA)?;
-        conn.execute_batch(bundle::SCHEMA)?;
-        conn.execute_batch(needs_you::SCHEMA)?;
-        conn.execute_batch(pets::SCHEMA)?;
-        conn.execute_batch(unused::SCHEMA)?;
+        let first = [SCHEMA, apns::SCHEMA, ask_images::SCHEMA, batch::SCHEMA];
+        let more = [bundle::SCHEMA, held::SCHEMA, needs_you::SCHEMA, pets::SCHEMA];
+        for schema in first.iter().chain(&more).chain(&[unused::SCHEMA]) {
+            conn.execute_batch(schema)?;
+        }
         if !is_memory {
             let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if user_ver < SCHEMA_VERSION {

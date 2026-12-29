@@ -164,3 +164,23 @@ pub fn policy_prompt_section(policy_file: Option<&Path>) -> String {
         _ => String::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+
+    #[test]
+    fn gatekeeper_wrapper_resolves_to_run_check() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("drover-gk-test-{}", std::process::id()));
+        let gk = dir.join(".gatekeeper");
+        std::fs::create_dir_all(&gk)?;
+        std::fs::write(gk.join("run"), "#!/bin/sh\n")?;
+        let conv = crate::repo_ctx::RepoConventions::load(&dir);
+        assert_eq!(
+            conv.resolve_check_cmd(None, &dir).as_deref(),
+            Some("./.gatekeeper/run check")
+        );
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}

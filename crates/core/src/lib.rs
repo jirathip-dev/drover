@@ -94,15 +94,14 @@ mod tests {
     use crate::config::{Config, ProviderKind, RepoConfig};
     use crate::db::Store;
     use crate::drive::WorktreeManager;
-    use crate::flow::{decide, FlowAction, IssueFacts};
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
     use crate::mirror_watch::watch_mirrors;
-    use crate::model::{CheckState, HostPr, IssueStage, StageVerdict};
+    use crate::model::IssueStage;
     use crate::service::DroverService;
     use crate::shed::{FakeLaneRunner, LaneRunner};
     use anyhow::Result;
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Arc;
@@ -117,52 +116,6 @@ mod tests {
         fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
             Ok((self.checks_ok, if self.checks_ok { "ok".into() } else { "fail".into() }))
         }
-    }
-
-    #[test]
-    fn laws_refuse_main_target_even_when_reviewed_and_green() {
-        let sha = "1".repeat(40);
-        let mut entry = sample_entry(5, IssueStage::Review);
-        entry.head_sha = Some(sha.clone());
-        entry.last_verdict = Some("PASS".into());
-
-        let pr = HostPr {
-            number: 50,
-            issue: Some(5),
-            title: "Fix #5".into(),
-            body: String::new(),
-            state: "open".into(),
-            head_branch: "drover/issue-5".into(),
-            head_sha: sha,
-            base_branch: "main".into(),
-            same_repo: true,
-            mergeable: true,
-            draft: false,
-            author: None,
-            url: "https://example/50".into(),
-            ..HostPr::default()
-        };
-
-        let action = decide(
-            &IssueFacts {
-                entry,
-                pr: Some(pr),
-                checks: CheckState::Pass,
-                lane_live: false,
-                open_ask: false,
-                integration: "main".into(),
-                max_rounds: 3,
-                pre_impl: None,
-                verify: false,
-                behind: false,
-                overlap: None,
-                review_first: false,
-                now: 0,
-            },
-            true,
-            &HashSet::new(),
-        );
-        assert!(matches!(action, FlowAction::Wait { .. }));
     }
 
     fn demo_service(repo: RepoConfig) -> Result<(DroverService, FakeHost, Arc<FakeLaneRunner>)> {
@@ -323,113 +276,6 @@ mod tests {
         Ok(())
     }
 
-    fn failed_review_escalation_options() -> Result<Vec<String>> {
-        let sha = "7".repeat(40);
-        let mut entry = sample_entry(7, IssueStage::Review);
-        entry.round = 3;
-        entry.pr_number = Some(70);
-        entry.head_sha = Some(sha.clone());
-        entry.last_verdict = Some("FAIL".into());
-        let action = decide(
-            &IssueFacts {
-                entry,
-                pr: Some(green_pr(&sha)),
-                checks: CheckState::Pass,
-                lane_live: false,
-                open_ask: false,
-                integration: "staging".into(),
-                max_rounds: 3,
-                pre_impl: None,
-                verify: false,
-                behind: false,
-                overlap: None,
-                review_first: false,
-                now: 0,
-            },
-            true,
-            &HashSet::new(),
-        );
-        match action {
-            FlowAction::EscalateAsk { options, .. } => Ok(options),
-            other => Err(anyhow::anyhow!("expected an escalation, got {other:?}")),
-        }
-    }
-
-    #[test]
-    fn escalation_park_option_parks_the_issue() -> Result<()> {
-        let options = failed_review_escalation_options()?;
-        let park = options
-            .iter()
-            .position(|o| o.to_ascii_lowercase().starts_with("park"))
-            .ok_or_else(|| anyhow::anyhow!("escalation offers no park option: {options:?}"))?;
-        let store = Store::open_memory()?;
-        for (issue, answer) in [
-            (3, options.get(park).cloned().unwrap_or_default()),
-            (2, (park + 1).to_string()),
-        ] {
-            store.queue_upsert(&sample_entry(issue, IssueStage::WaitingAsk))?;
-            let ask = store.create_ask("demo", Some(issue), "escalate", "Failed review", &options, "drover")?;
-            store.answer_ask(&ask.id, &answer, "owner")?;
-            assert_eq!(
-                store.queue_get("demo", issue)?.map(|e| e.stage),
-                Some(IssueStage::Parked),
-                "answer {answer:?} should park"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn one_more_round_answer_grants_a_fix_round() -> Result<()> {
-        let sha = "7".repeat(40);
-        let options = failed_review_escalation_options()?;
-        let store = Store::open_memory()?;
-        let mut entry = sample_entry(7, IssueStage::WaitingAsk);
-        entry.round = 3;
-        entry.pr_number = Some(70);
-        entry.head_sha = Some(sha.clone());
-        entry.last_verdict = Some("FAIL".into());
-        store.queue_upsert(&entry)?;
-        let ask = store.open_or_reuse_ask("demo", Some(7), "escalate", "Failed review", &options, "drover")?;
-        store.answer_ask(&ask.id, "1", "owner")?;
-        let requeued = store
-            .queue_get("demo", 7)?
-            .ok_or_else(|| anyhow::anyhow!("queue row missing"))?;
-        assert_eq!(requeued.stage, IssueStage::Queued);
-        assert_eq!(requeued.round, 2);
-        let action = decide(
-            &IssueFacts {
-                entry: requeued,
-                pr: Some(green_pr(&sha)),
-                checks: CheckState::Pass,
-                lane_live: false,
-                open_ask: false,
-                integration: "staging".into(),
-                max_rounds: 3,
-                pre_impl: None,
-                verify: false,
-                behind: false,
-                overlap: None,
-                review_first: false,
-                now: 0,
-            },
-            true,
-            &HashSet::new(),
-        );
-        assert!(
-            matches!(action, FlowAction::SpawnFix { next_round: 3, .. }),
-            "expected fix round 3, got {action:?}"
-        );
-
-        let mut manual = sample_entry(8, IssueStage::WaitingAsk);
-        manual.round = 3;
-        store.queue_upsert(&manual)?;
-        let hand_made = store.create_ask("demo", Some(8), "escalate", "Owner question", &options, "owner")?;
-        store.answer_ask(&hand_made.id, "1", "owner")?;
-        assert_eq!(store.queue_get("demo", 8)?.map(|e| e.round), Some(3));
-        Ok(())
-    }
-
     #[test]
     fn drive_asks_reuse_an_open_ask_for_same_repo_issue_kind() -> Result<()> {
         let store = Store::open_memory()?;
@@ -552,20 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn gatekeeper_wrapper_resolves_to_run_check() -> Result<()> {
-        let dir = crate::scratch::ScratchDir::new("gk-test")?;
-        let gk = dir.join(".gatekeeper");
-        std::fs::create_dir_all(&gk)?;
-        std::fs::write(gk.join("run"), "#!/bin/sh\n")?;
-        let conv = crate::repo_ctx::RepoConventions::load(&dir);
-        assert_eq!(
-            conv.resolve_check_cmd(None, &dir).as_deref(),
-            Some("./.gatekeeper/run check")
-        );
-        Ok(())
-    }
-
-    #[test]
     fn housekeep_prunes_completed_worktrees() -> Result<()> {
         let tmp = crate::scratch::ScratchDir::new("hk-test")?;
         let active_wt = tmp.join("demo/issue-10");
@@ -589,66 +421,6 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(ToString::to_string).collect()
-    }
-
-    fn decide_reviewed(verify_role: bool, verify: Option<StageVerdict>) -> FlowAction {
-        let sha = "7".repeat(40);
-        let mut entry = sample_entry(7, IssueStage::Review);
-        entry.pr_number = Some(70);
-        entry.head_sha = Some(sha.clone());
-        entry.last_verdict = Some("PASS".into());
-        entry.workflow.verify = verify;
-        decide(
-            &IssueFacts {
-                entry,
-                pr: Some(green_pr(&sha)),
-                checks: CheckState::Pass,
-                lane_live: false,
-                open_ask: false,
-                integration: "staging".into(),
-                max_rounds: 3,
-                pre_impl: None,
-                verify: verify_role,
-                behind: false,
-                overlap: None,
-                review_first: false,
-                now: 0,
-            },
-            true,
-            &HashSet::new(),
-        )
-    }
-
-    #[test]
-    fn verify_role_requires_second_laws_stage_before_merge() -> Result<()> {
-        let sha = "7".repeat(40);
-        assert!(matches!(decide_reviewed(false, None), FlowAction::Merge { .. }));
-        assert!(matches!(decide_reviewed(true, None), FlowAction::SpawnVerify { .. }));
-        let old = StageVerdict {
-            sha: "8".repeat(40),
-            pass: true,
-        };
-        assert!(matches!(
-            decide_reviewed(true, Some(old)),
-            FlowAction::SpawnVerify { .. }
-        ));
-        let fail = StageVerdict {
-            sha: sha.clone(),
-            pass: false,
-        };
-        assert!(matches!(
-            decide_reviewed(true, Some(fail)),
-            FlowAction::SpawnFix { ref reason, .. } if reason == "verify failed"
-        ));
-        let pass = StageVerdict {
-            sha: sha.clone(),
-            pass: true,
-        };
-        let FlowAction::Merge { grant, .. } = decide_reviewed(true, Some(pass)) else {
-            return Err(anyhow::anyhow!("expected merge after review + verify PASS"));
-        };
-        assert_eq!(grant.head().to_string(), sha);
-        Ok(())
     }
 
     fn entry(svc: &crate::DroverService, issue: u64) -> Result<crate::model::QueueEntry> {

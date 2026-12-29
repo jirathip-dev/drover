@@ -16,9 +16,23 @@ one-time scanned migrations in either direction.
 - `crates/leakscan` (`drover-leakscan`): pre-push and pre-migration scanner for secret tokens, private keys, URL
   credentials, configured `private_names`, and sensitive filenames. File names are scanned like text, also those of
   empty files, and a NUL byte does not end the scan of a file. Findings never include raw secret values: the leaked
-  part of a file name is shown as `[hidden]`.
+  part of a file name is shown as `[hidden]`. Authors are checked for `private_names` only, see
+  [private names in authors](#private-names-in-authors).
 - `crates/core`: orchestration, host-CI/law/CI-edit guards (`ci_guard`), stranger quarantine (`trust`), Drover-owned
   git push (`git_push`), and one-time migration (`migrate`).
+
+## Private names in authors
+
+The scan reads the name and email of the author and the committer of every commit it covers (#357). `drover move` also
+reads who made each annotated tag, issue, pull request and comment. Only `private_names` decide: any other author is
+meant to be public. A hit is one `private-identity` finding for each place, such as
+`commit-author (3 found, 1 different)`, and never shows the identity.
+
+- **A push by Drover** scans only commits that are not on `origin/<integration>`. Old commits with such an author stop no
+  push. A new one does: the owner gets the usual ask, sets another `user.name` and `user.email` in Git, and the commit is
+  made again. An open branch that already has such a commit is stopped at its next push.
+- **`drover move`** reads the whole history, so it refuses while one such author is left. Rewrite the history first, or
+  take the name off `private_names` if it may be public. Nobody can change who wrote an issue or a comment.
 
 ## Latency and rate-limit architecture
 

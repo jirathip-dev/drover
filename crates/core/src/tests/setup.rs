@@ -10,12 +10,12 @@ use crate::needs::{Kind, Need, NeedSpec, When};
 use crate::service::DroverService;
 use crate::setup_runner::{ToolOutput, ToolRunner};
 use crate::setup_scan::{
-    self, parse_tool_output_checked, record_scan_result, run_setup_job, scan_needs, scan_with_runner,
-    snapshot_from_store, DeclaredTool, Gap, ScanResult, Scope, EVENT_GAP_CLOSED, EVENT_SCANNED,
-    GATEKEEPER_OLD_PIN_GAP_ID,
+    self, record_scan_result, run_setup_job, scan_needs, scan_with_runner, snapshot_from_store, Gap, ScanResult, Scope,
+    EVENT_GAP_CLOSED, EVENT_SCANNED, GATEKEEPER_OLD_PIN_GAP_ID,
 };
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
+use drover_ratchet::test_support::tool_test_config;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -239,118 +239,6 @@ fn scan_needs_evaluates_all_when_and_kind_variants() -> Result<()> {
     Ok(())
 }
 
-fn tool_test_config() -> Config {
-    let mut cfg = Config::default();
-    cfg.repo.insert(
-        "app".into(),
-        RepoConfig {
-            slug: "org/app".into(),
-            ..RepoConfig::default()
-        },
-    );
-    cfg.repo.insert(
-        "gatekeeper".into(),
-        RepoConfig {
-            slug: "org/gatekeeper".into(),
-            ..RepoConfig::default()
-        },
-    );
-    cfg
-}
-
-#[test]
-fn tool_setup_json_parses_real_schema_and_collapses_bad_lines() -> Result<()> {
-    let cfg = tool_test_config();
-    let gk = DeclaredTool {
-        name: "gatekeeper".into(),
-        bin: Some("gatekeeper".into()),
-        repo: None,
-    };
-    let out = ToolOutput {
-        exit_code: Some(0),
-        stdout: [
-            r#"{"gap":"rust/coverage","what":"rust has no line coverage set up","fix":"install cargo-llvm-cov","scope":"repo"}"#,
-            r#"{"gap":"stale-pin","id":"pin-v1","fix":"update pin","scope":"tool","repo":"org/gatekeeper"}"#,
-            "not json at all",
-            "{also broken",
-            r#"{"gap":"missing-fix","fix":"","scope":"repo"}"#,
-        ]
-        .join("\n"),
-        stderr: String::new(),
-    };
-    let (gaps, clean) = parse_tool_output_checked(&gk, &out, &cfg);
-    assert!(!clean, "malformed JSONL lines must mark the tool probe unverified");
-    assert_eq!(gaps.len(), 3, "two valid lines + one collapsed bad-json-line gap");
-    let g0 = gaps.first().ok_or_else(|| anyhow!("missing gap 0"))?;
-    let g1 = gaps.get(1).ok_or_else(|| anyhow!("missing gap 1"))?;
-    let g2 = gaps.get(2).ok_or_else(|| anyhow!("missing gap 2"))?;
-    assert_eq!(g0.id, "gatekeeper:rust/coverage");
-    assert_eq!(g0.gap, "rust/coverage: rust has no line coverage set up");
-    assert_eq!(g0.scope, Scope::Repo);
-    assert_eq!(g1.id, "gatekeeper:pin-v1");
-    assert_eq!(
-        g1.scope,
-        Scope::Tool {
-            tool: "gatekeeper".into(),
-            fleet: Some("gatekeeper".into())
-        }
-    );
-    assert_eq!(g2.id, "gatekeeper:bad-json-line");
-    assert_eq!(
-        g2.scope,
-        Scope::Tool {
-            tool: "gatekeeper".into(),
-            fleet: Some("gatekeeper".into())
-        }
-    );
-    Ok(())
-}
-
-#[test]
-fn tool_setup_json_handles_unknown_subcommand_and_clean_exit() -> Result<()> {
-    let cfg = tool_test_config();
-    let shed = DeclaredTool {
-        name: "shed".into(),
-        bin: None,
-        repo: None,
-    };
-    let shed_out = ToolOutput {
-        exit_code: Some(2),
-        stdout: String::new(),
-        stderr: "error: unrecognized subcommand 'setup'\n".into(),
-    };
-    let (shed_gaps, shed_clean) = parse_tool_output_checked(&shed, &shed_out, &cfg);
-    assert!(!shed_clean);
-    let sg0 = shed_gaps.first().ok_or_else(|| anyhow!("missing shed gap"))?;
-    assert_eq!(shed_gaps.len(), 1);
-    assert_eq!(sg0.id, "shed:no-setup-json");
-    assert_eq!(
-        sg0.scope,
-        Scope::Tool {
-            tool: "shed".into(),
-            fleet: None
-        }
-    );
-
-    let gk = DeclaredTool {
-        name: "gatekeeper".into(),
-        bin: Some("gatekeeper".into()),
-        repo: None,
-    };
-    let (clean, gk_clean) = parse_tool_output_checked(
-        &gk,
-        &ToolOutput {
-            exit_code: Some(0),
-            stdout: String::new(),
-            stderr: String::new(),
-        },
-        &cfg,
-    );
-    assert!(gk_clean);
-    assert_eq!(clean.len(), 0);
-    Ok(())
-}
-
 #[test]
 fn setup_scan_reads_agents_tools_toml_and_ratchet_recipes() -> Result<()> {
     let wt = DirWorktree::new("tools-toml")?;
@@ -562,12 +450,7 @@ fn multi_caller_tool_gap_files_once_on_tool_fleet_and_closes_when_all_callers_cl
     assert_eq!(gk_host.list_issues(true)?.len(), 0);
 
     let comments = issue_comments(gk_host, gk_num)?;
-    assert!(
-        comments
-            .iter()
-            .any(|c| c.contains("verified on app2 at ") && !c.starts_with("gap fixed at ")),
-        "expected caller-attributed closure comment, got {comments:?}"
-    );
+    assert_eq!(comments, ["gap fixed (no longer reported by any caller)"]);
     let closed_ev = svc
         .recent_events(Some("gatekeeper"), 20)?
         .into_iter()
@@ -578,6 +461,40 @@ fn multi_caller_tool_gap_files_once_on_tool_fleet_and_closes_when_all_callers_cl
         closed_ev.data.get("scanned_repo").and_then(|v| v.as_str()),
         Some("app2")
     );
+    Ok(())
+}
+
+#[test]
+fn bug_199_a_private_scanned_repo_is_not_named_on_the_tracker_of_a_tool() -> Result<()> {
+    let wt = Arc::new(DirWorktree::new("private-caller")?);
+    let private = RepoConfig {
+        private_names: vec!["Globex".into()],
+        ..RepoConfig::default()
+    };
+    let repos = vec![("globex-portal", private), ("gatekeeper", RepoConfig::default())];
+    let (svc, hosts) = multi_repo_service(repos, wt_arc(&wt))?;
+    let said = r#"{"gap":"globex-rule","what":"Globex has no rule","fix":"add globex.toml","scope":"tool"}"#;
+    std::fs::create_dir_all(wt.root.join(".agents"))?;
+    let tool = "tool = [{ name = 'globex-lint', repo = 'gatekeeper' }]";
+    std::fs::write(wt.root.join(".agents/tools.toml"), tool)?;
+    let [shed, gatekeeper] = ["shed", "gatekeeper"].map(|quiet| (quiet, Some(0), "", ""));
+    let runner = |out| FakeToolRunner::new(&[("globex-lint", Some(0), out, ""), shed, gatekeeper]);
+    let failing = runner("").with_error("globex-lint", "timed out");
+    let mut done = Vec::new();
+    for runner in [runner(said), runner(said), failing, runner("")] {
+        let rep = run_setup_job(&svc, "globex-portal", &wt.root, true, &runner, "test")?;
+        done.push((rep.filed, rep.closed));
+    }
+    let of_tool = |list: &[String]| list.iter().filter(|l| l.starts_with("gatekeeper#")).count();
+    let counts: Vec<_> = done.iter().map(|(f, c)| (of_tool(f), of_tool(c))).collect();
+    assert_eq!(counts, [(1, 0), (0, 0), (1, 0), (0, 2)]);
+
+    let host = hosts.get("gatekeeper").ok_or_else(|| anyhow!("no host"))?;
+    let shown = host.with_state(|s| format!("{:?} {:?}", s.issues, s.comments))?;
+    assert!(shown.contains("setup: gatekeeper ***-lint:***-rule"), "{shown}");
+    assert!(!shown.to_lowercase().contains("globex"), "{shown}");
+    let events = serde_json::to_string(&svc.recent_events(Some("gatekeeper"), 20)?)?;
+    assert!(events.contains(r#""scanned_repo":"globex-portal""#), "{events}");
     Ok(())
 }
 
@@ -690,36 +607,6 @@ fn empty_scan(repo: &str, gaps: Vec<Gap>) -> ScanResult {
         tools_config_invalid: false,
         gatekeeper_pin_unverified: false,
     }
-}
-
-#[test]
-fn setup_job_is_overridable_key_by_key() {
-    let mut rcfg = RepoConfig::default();
-    let default_job = setup_scan::job_config(&rcfg);
-    assert!(default_job.enabled);
-    assert_eq!(default_job.interval(), 86_400);
-    assert!(default_job.close_gone());
-
-    rcfg.job.insert(
-        "setup".into(),
-        ScheduledJobConfig {
-            kind: "command".into(),
-            interval_secs: Some(3600),
-            ..ScheduledJobConfig::default()
-        },
-    );
-    let overridden = setup_scan::job_config(&rcfg);
-    assert_eq!(overridden.interval(), 3600);
-    assert!(overridden.close_gone());
-
-    rcfg.job.insert(
-        "setup".into(),
-        ScheduledJobConfig {
-            close_gone: Some(false),
-            ..overridden
-        },
-    );
-    assert!(!setup_scan::job_config(&rcfg).close_gone());
 }
 
 fn gk_outage_runners() -> Vec<(&'static str, FakeToolRunner)> {

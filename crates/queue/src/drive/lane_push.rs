@@ -210,7 +210,7 @@ impl LanePush<'_> {
         let summary = scan.summary();
         entry.workflow.notes.insert(LEAK_NOTE.into(), summary.clone());
         let what = if published {
-            format!("the leak scan found {summary} in commits of `{branch}` that are already on the host. Replace any real secret now")
+            format!("commits of `{branch}` that are already on the host did not pass the leak scan, so replace any real secret now. It found: {summary}")
         } else {
             format!("Drover refused to push `{branch}` because leak scan found: {summary}")
         };

@@ -112,7 +112,7 @@ pub fn howto(body_rules: Option<&str>, branch: &str, integration: &str, issue: u
 pub fn read_pr_body(lanes: &dyn LaneRunner, lane: &str, cfg: &RepoConfig, text: Option<&str>) -> Option<String> {
     let messages = lanes.lane_messages(lane).unwrap_or_default();
     let said = messages.iter().rev().find_map(|m| pr_body(&cfg.scrub(m)));
-    said.or_else(|| text.and_then(pr_body))
+    said.or_else(|| pr_body(&cfg.scrub(text?)))
 }
 
 fn pr_body(out: &str) -> Option<String> {

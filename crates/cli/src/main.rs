@@ -5,6 +5,7 @@
 )]
 
 mod backup;
+mod held;
 mod promote;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -145,6 +146,8 @@ enum Cmd {
         #[command(subcommand)]
         sub: AsksCmd,
     },
+    #[command(about = "Read what Drover kept off a tracker: list the texts, or show one of them whole")]
+    Held(held::Args),
     #[command(
         about = "Record an inbound signal (Beacon Signals Hub): deduped issue + crash auto-queue or warning owner-ask"
     )]
@@ -2089,6 +2092,7 @@ fn main() -> Result<()> {
                 print_json(&svc.answer_ask(&id, &choice, "cli")?)?;
             }
         },
+        Cmd::Held(args) => held::run(&svc, &args, json)?,
         Cmd::Signal {
             repo,
             source,
@@ -2726,7 +2730,9 @@ fn print_har_report(report: &drover_core::har::HarReport, slow_ms: u64, filed: &
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_fast_path, BenchCmd, Cli, CliSignalSeverity, Cmd, HeavyCmd, PrsCmd, RatchetCmd, SetupCmd};
+    mod signal_args;
+
+    use super::{parse_fast_path, BenchCmd, Cli, Cmd, HeavyCmd, PrsCmd, RatchetCmd, SetupCmd};
     use clap::{CommandFactory, Parser};
 
     #[test]
@@ -3043,62 +3049,6 @@ mod tests {
             assert!(text.contains("req-keep-42"), "{label} dropped benign tuple:\n{text}");
         }
         Ok(())
-    }
-
-    #[test]
-    fn signal_cli_parses_beacon_and_queue_flags() {
-        let default = Cli::try_parse_from([
-            "drover",
-            "signal",
-            "demo",
-            "--source",
-            "beacon",
-            "--key",
-            "sig-1",
-            "--text",
-            "High error rate",
-        ])
-        .ok()
-        .map(|c| c.cmd);
-        assert!(matches!(
-            &default,
-            Some(Cmd::Signal {
-                repo,
-                source,
-                key,
-                text,
-                issue: false,
-                queue: false,
-                severity: CliSignalSeverity::Warn,
-            }) if repo == "demo" && source == "beacon" && key == "sig-1" && text == "High error rate"
-        ));
-
-        let crash = Cli::try_parse_from([
-            "drover",
-            "signal",
-            "demo",
-            "--source",
-            "beacon",
-            "--key",
-            "crash-1",
-            "--text",
-            "Worker panic",
-            "--issue",
-            "--queue",
-            "--severity",
-            "crash",
-        ])
-        .ok()
-        .map(|c| c.cmd);
-        assert!(matches!(
-            &crash,
-            Some(Cmd::Signal {
-                issue: true,
-                queue: true,
-                severity: CliSignalSeverity::Crash,
-                ..
-            })
-        ));
     }
 
     #[test]

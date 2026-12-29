@@ -31,7 +31,7 @@ may_use = ["base"]
 [[layer]]
 name = "ratchet"
 paths = ["crates/ratchet/**"]
-may_use = ["laws", "har", "base", "store"]
+may_use = ["laws", "leakscan", "har", "base", "store"]
 
 [[layer]]
 name = "mirrors"
