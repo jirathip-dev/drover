@@ -368,7 +368,28 @@ Default: none, so the part applies its rules to no measured rows.
   and at its time limit. A measure gets it also when nothing can stop it, as in a batch. The group has 30 seconds to end
   before `KILL`, even when its first process ends at once: a shell dies on `TERM` while the script it started still
   cleans up.
-- `KILL` goes to the whole group before Drover waits for its first process, and that wait ends after 5 seconds.
+- `KILL` goes to the whole group, and to its first process wherever that has moved, before Drover waits for that process. One signal can miss a process that is being
+  forked at that moment, so Drover sends it again until it sees nothing of the group at work, for at most 5 seconds. Then
+  it waits for the first process, also after a normal exit, and looks whether the group is gone, each for at most 5
+  seconds. Until that first wait the system gives the number of the group to nobody else. After it, Drover sends nothing
+  to that number.
+- What Drover can not see is not taken for an end. A process it can not read, for example because no file can be opened,
+  counts as still at work, so the grace time goes on. If the look at the first process itself fails, its number may be
+  somebody else's: Drover sends no further signal, and the run is `Unsettled`. A process that only stopped for a debugger
+  has not ended.
+- No system shows a whole group in one moment. Linux shows `/proc` one process at a time, and macOS also goes through the
+  group one by one when it is asked for it, so a worker that hands over to a new process can slip through a look. The
+  grace time therefore ends early only after two looks in a row that found nothing at work, and on Linux during which no
+  process ended. This makes a miss very unlikely, not impossible. On a busy machine a stop can take longer for that.
+- Two things are taken for granted: Drover was not started with `SIGCHLD` ignored, as every command would then fail, and
+  on Linux `/proc` shows every process, under the numbers that Drover itself uses. Drover does not use a `/proc` that
+  belongs to another number space, as in a container that shows the one of its host, or that is mounted with `hidepid`.
+  Each command then takes 5 seconds longer, and one that is stopped uses its whole 30 seconds as well.
+- Without `/proc`, as on macOS, Drover asks with a signal that does nothing. The answer "not allowed" means that only ended
+  processes are left, or only ones of another user, which Drover may not signal. It takes the grace time as over then.
+  Such a process gets no signal in either case. If its group is still there after the last wait, the run is `Unsettled`.
+- The 30 and 5 seconds are looked at between two looks. A look that has begun is finished, so on a machine with very many
+  processes each of these times can be longer by one look.
 - A process group that is still there after `KILL` is the error `Unsettled`, after a normal exit too. So is a command
   whose own process does not end. It takes the place of the result, `TimedOut` or `Stopped`, so such a run never passes
   or fails a check.
@@ -413,7 +434,10 @@ Default: none, so the part applies its rules to no measured rows.
   every drive, not only at its first, so it finds such a group without a free slot or lease.
 - The group can outlive its first process. It then still belongs to the check while something holds the `alive` pipe open,
   which everything the check starts inherits as descriptor 7. A process that closes it is not found once the first
-  process is gone, unless the folder is `.over`. A process number that another process has now is left alone.
+  process is gone, unless the folder is `.over`. A process number that another process has at that look is left alone.
+  Drover looks once, before it renames the folder and sends `TERM`. If the group ends after that and its number is given
+  away, `TERM` or the later `KILL` can hit the wrong group. For an `.over` folder a group without its first process is taken
+  for the old one, so there a group that got the number and lost its own first process can be hit too.
 
 ## [`crates/queue/src/drive/batch.rs`](../crates/queue/src/drive/batch.rs)
 

@@ -337,8 +337,7 @@ fn wait(
     let mut poll = Duration::from_millis(1);
     let (mut waited, mut looked) = (Duration::ZERO, start);
     loop {
-        if let Some(status) = child.try_wait()? {
-            end_group(child, until)?;
+        if let Some(status) = ended(child, until)? {
             return Ok((status, stdout_bytes));
         }
         let since = std::mem::replace(&mut looked, Instant::now());
@@ -366,11 +365,16 @@ fn wait(
     }
 }
 
-fn end_group(child: &Child, until: &Until<'_>) -> Result<()> {
+fn ended(child: &mut Child, until: &Until<'_>) -> Result<Option<ExitStatus>> {
     if !until.group {
-        return Ok(());
+        return Ok(child.try_wait()?);
     }
-    group::kill(Pid::from_child(child), || Ok(true)).map_err(|err| unended(&err))
+    let first = Pid::from_child(child);
+    if !group::has_ended(first).map_err(|err| unended(&err))? {
+        return Ok(None);
+    }
+    let status = group::end_own(first, || Ok(child.try_wait()?));
+    status.map(Some).map_err(|err| unended(&err))
 }
 
 fn unended(err: &anyhow::Error) -> anyhow::Error {
@@ -378,24 +382,23 @@ fn unended(err: &anyhow::Error) -> anyhow::Error {
 }
 
 fn end(child: &mut Child, until: &Until<'_>) -> Result<()> {
-    let group = Pid::from_child(child);
+    let first = Pid::from_child(child);
     if until.group && until.grace {
-        group::ask_to_stop(group);
-        drop(crate::lockfile::wait_within(group::STOP_GRACE, || {
-            let ended = child.try_wait()?;
-            Ok::<_, anyhow::Error>(ended.filter(|_| group::is_gone(group).unwrap_or(false)))
-        }));
+        group::wind_down(first).map_err(|err| unended(&err))?;
     }
-    let reaped = || {
+    let collect = || {
+        if group::has_ended(first)? {
+            return Ok(child.try_wait()?);
+        }
         drop(child.kill());
-        Ok(child.try_wait()?.is_some())
+        Ok(None)
     };
-    if until.group {
-        group::kill(group, reaped)
+    let ended = if until.group {
+        group::end_own(first, collect)
     } else {
-        group::reap(group, reaped)
-    }
-    .map_err(|err| unended(&err))
+        group::reap(first, collect)
+    };
+    ended.map(drop).map_err(|err| unended(&err))
 }
 
 pub fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {

@@ -151,6 +151,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Drover ends what a command left running more reliably. One `KILL` could miss a process that was just being started, and
+  the run then counted as `Unsettled`. Drover now sends it again until it sees nothing of the group at work, and only
+  before it collects the first process, as the number of the group can go to somebody else after that (#530).
 - A Forgejo token no longer shows up in the process list, and Git sends it only to the server of its repo. Before, it was
   part of every Git command line, and Git sent it to any server it talked to, such as that of a submodule or a redirect.
   Git no longer follows a redirect for such a repo: if your `clone_url` or `api_url` redirects, for example from
