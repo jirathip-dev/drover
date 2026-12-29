@@ -96,7 +96,6 @@ pub(crate) struct Watch<'a> {
     pub repo_name: &'a str,
     pub cfg: &'a crate::config::RepoConfig,
     pub store: StoreAccess<'a>,
-    pub host: &'a dyn crate::host::RepoHost,
     pub lanes: &'a dyn LaneRunner,
     pub accounts: LaneAccounts<'a>,
     pub actor: &'a str,

@@ -1234,9 +1234,7 @@ fn sync_matched_pr_metadata_invalidation_rules() {
 }
 
 #[test]
-fn harvest_tail_lines_kind_and_verify_har_triggers() {
-    use crate::model::LaneInfo;
-
+fn harvest_tail_lines_and_kind() {
     assert_eq!(super::harvest_tail_lines(false), 120);
     assert_eq!(super::harvest_tail_lines(true), 400);
     assert_eq!(super::harvest_kind(IssueStage::Spike, true), super::HarvestKind::Spike);
@@ -1261,35 +1259,6 @@ fn harvest_tail_lines_kind_and_verify_har_triggers() {
         super::harvest_kind(IssueStage::Fix, false),
         super::HarvestKind::ImplOrFix
     );
-
-    let plain = LaneInfo::default();
-    let verify = LaneInfo {
-        role: Some("verify".into()),
-        ..LaneInfo::default()
-    };
-    assert!(super::should_harvest_verify_hars(IssueStage::Verify, &plain, "d-1-r"));
-    assert!(super::should_harvest_verify_hars(IssueStage::Review, &verify, "d-1-r"));
-    assert!(!super::should_harvest_verify_hars(IssueStage::Review, &plain, "d-1-r"));
-    assert!(!super::should_harvest_verify_hars(
-        IssueStage::Impl,
-        &verify,
-        "d-1-verify"
-    ));
-    assert!(super::should_harvest_verify_hars(
-        IssueStage::Checking,
-        &verify,
-        "d-1-o"
-    ));
-    assert!(super::should_harvest_verify_hars(
-        IssueStage::Checking,
-        &plain,
-        "d-1-verify"
-    ));
-    assert!(!super::should_harvest_verify_hars(
-        IssueStage::Checking,
-        &plain,
-        "d-1-o"
-    ));
 }
 
 #[test]
@@ -1702,67 +1671,6 @@ fn drive_loop_parked_pr_matches_own_number_and_merge_keeps_sibling_pr() -> anyho
     Ok(())
 }
 
-pub(super) fn sample_har_json(url: &str, size: u64) -> String {
-    serde_json::json!({
-        "log": {
-            "version": "1.2",
-            "entries": [{
-                "startedDateTime": "2026-12-20T00:00:00.000Z",
-                "time": 10.0,
-                "request": { "method": "GET", "url": url, "headers": [], "queryString": [] },
-                "response": { "status": 200, "headers": [], "content": { "size": size }, "bodySize": size }
-            }]
-        }
-    })
-    .to_string()
-}
-
-#[test]
-fn claim_and_spawn_rollback_clears_hars_only_for_verify_role() -> anyhow::Result<()> {
-    use crate::db::{ExpectedPrState, Store};
-    use crate::shed::FakeLaneRunner;
-    use std::collections::HashSet;
-
-    let tmp = crate::scratch::ScratchDir::new("claim-har")?;
-    let (cfg, store, lanes) = (minimal_drive_cfg(), Store::open_memory()?, FakeLaneRunner::new());
-    let lctx = lane_ctx(&cfg, &lanes, &store);
-    for (issue, role, target, expect_exists) in [
-        (1, "verify", IssueStage::Verify, false),
-        (2, "impl", IssueStage::Impl, true),
-    ] {
-        let cwd = tmp.join(format!("issue-{issue}"));
-        let har_dir = crate::har::resolve_verify_har_dir(&cwd);
-        std::fs::create_dir_all(&har_dir)?;
-        let har_file = har_dir.join("after-spawn.har");
-        store.queue_add("demo", issue, None, None, "t")?;
-        let mut e = store.queue_get("demo", issue)?.unwrap();
-        let req = super::SpawnRequest {
-            expected_stage: IssueStage::Queued,
-            target_stage: target,
-            expected_pr: ExpectedPrState::from_entry(&e),
-            role,
-            cwd,
-            prompt: "p".into(),
-            cloud_prompt: None,
-            reviewer: false,
-            actor: "t",
-        };
-        let spawned = lctx.claim_and_spawn(
-            &mut e,
-            req,
-            &HashSet::new(),
-            |en| {
-                drop(std::fs::write(&har_file, "{}"));
-                en.stage = IssueStage::Parked;
-            },
-            |_| None,
-        )?;
-        assert_eq!(spawned, None);
-        assert_eq!(har_file.exists(), expect_exists);
-    }
-    Ok(())
-}
-
 #[test]
 fn pr_body_howto_and_misc_harvest_helpers() -> anyhow::Result<()> {
     use crate::host::RepoHost;
@@ -1864,26 +1772,17 @@ fn harvest_impl_or_fix_clears_retry_only_for_impl_with_open_pr() -> anyhow::Resu
 }
 
 #[test]
-fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Result<()> {
+fn harvest_missing_lane_routes_fix_only() -> anyhow::Result<()> {
     use crate::db::{Store, StoreAccess};
 
-    let tmp = crate::scratch::ScratchDir::new("missing-har")?;
     let (cfg, store, host) = (minimal_drive_cfg(), Store::open_memory()?, FakeHost::new());
-    let wt = super::GitWorktreeManager {
-        work_dir: tmp.to_path_buf(),
-    };
     let cases = [
-        (1, IssueStage::Verify, "demo-1-other", false, false),
-        (2, IssueStage::Review, "demo-2-verify", false, false),
-        (3, IssueStage::Review, "demo-3-review", true, false),
-        (4, IssueStage::Fix, "demo-4-fix", true, true),
+        (1, IssueStage::Verify, "demo-1-other", false),
+        (2, IssueStage::Review, "demo-2-verify", false),
+        (3, IssueStage::Review, "demo-3-review", false),
+        (4, IssueStage::Fix, "demo-4-fix", true),
     ];
-    for (issue, stage, lane_name, want_raw_secret, want_lane_ended) in cases {
-        let cwd = tmp.join("demo").join(format!("issue-{issue}"));
-        let har_dir = crate::har::resolve_verify_har_dir(&cwd);
-        std::fs::create_dir_all(&har_dir)?;
-        let har_file = har_dir.join("page.har");
-        std::fs::write(&har_file, sample_har_json("https://app.example/auth?token=leaked", 10))?;
+    for (issue, stage, lane_name, want_lane_ended) in cases {
         store.queue_add("demo", issue, None, None, "t")?;
         let mut e = store.queue_get("demo", issue)?.unwrap();
         (e.stage, e.lane) = (stage, Some(lane_name.into()));
@@ -1902,8 +1801,6 @@ fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Resu
             "demo",
             &cfg,
             StoreAccess::Direct(&store),
-            &host,
-            &wt,
             "t",
             &mut e,
             lane_name,
@@ -1912,87 +1809,12 @@ fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Resu
             &mut report,
             &mut asks,
         )?;
-        assert_eq!(std::fs::read_to_string(&har_file)?.contains("leaked"), want_raw_secret);
         let has_ended = store
             .recent_events(Some("demo"), 50)?
             .iter()
             .any(|ev| ev.issue == Some(issue) && ev.kind == "lane-ended");
         assert_eq!(has_ended, want_lane_ended);
     }
-    Ok(())
-}
-
-#[test]
-fn harvest_verify_hars_uses_speed_app_recipe() -> anyhow::Result<()> {
-    use crate::db::{Store, StoreAccess};
-    use crate::host::RepoHost;
-
-    let root = crate::scratch::ScratchDir::new("har-recipe")?;
-    let tmp = root.join("issue-1");
-    let ratchet_dir = tmp.join(crate::needs::path(crate::needs::Need::RatchetDir));
-    std::fs::create_dir_all(&ratchet_dir)?;
-    std::fs::write(
-        ratchet_dir.join("speed-app.toml"),
-        "[network]\ncapture = \"true\"\nslow_ms = 800\nunbounded_bytes = 10\n",
-    )?;
-    let har_dir = crate::har::resolve_verify_har_dir(&tmp);
-    std::fs::create_dir_all(&har_dir)?;
-    std::fs::write(
-        har_dir.join("home.har"),
-        sample_har_json("https://app.example/data", 50),
-    )?;
-
-    let (cfg, store, host) = (minimal_drive_cfg(), Store::open_memory()?, FakeHost::new());
-    let mut report = super::DriveReport::default();
-    super::file_har_findings_for_drive(
-        "demo",
-        &cfg,
-        StoreAccess::Direct(&store),
-        &host,
-        &super::scrub_verify_hars("demo", &tmp, &mut report),
-        "t",
-        &mut report,
-        &mut Vec::new(),
-    );
-    assert_eq!(host.list_issues(true)?.len(), 1);
-    Ok(())
-}
-
-#[test]
-fn a_held_public_finding_is_reported_and_asked_once() -> anyhow::Result<()> {
-    use crate::config::{ProviderKind, RepoConfig};
-    use crate::db::{Store, StoreAccess};
-
-    let (store, host) = (Store::open_memory()?, FakeHost::new());
-    let pub_cfg = RepoConfig {
-        provider: ProviderKind::Github,
-        slug: "org/pub".into(),
-        ..RepoConfig::default()
-    };
-    let scrubbed = crate::har::scrub_json("home", &sample_har_json("https://app.example/auth?token=leaked", 10))?;
-    let findings: Vec<_> = crate::har::findings(&[scrubbed], &crate::har::AnalysisConfig::default())
-        .into_iter()
-        .map(|f| (f, None))
-        .collect();
-    let (mut r1, mut r2) = (super::DriveReport::default(), super::DriveReport::default());
-    let mut opened = Vec::new();
-    let store = StoreAccess::Direct(&store);
-    for report in [&mut r1, &mut r2] {
-        super::file_har_findings_for_drive("pub", &pub_cfg, store, &host, &findings, "t", report, &mut opened);
-    }
-    assert!(r1
-        .actions
-        .iter()
-        .any(|a| a.contains("held public security HAR finding")));
-    assert!(!r2
-        .actions
-        .iter()
-        .any(|a| a.contains("held public security HAR finding")));
-    assert_eq!(
-        opened.len(),
-        findings.len(),
-        "a held finding hands over its ask once: {opened:?}"
-    );
     Ok(())
 }
 

@@ -19,8 +19,6 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const NETWORK: &str = "[network]\ncapture = \"true\"\nslow_ms = 500\n";
-
 fn metric(name: &str, measure: &str) -> String {
     format!("[[metric]]\nname = \"{name}\"\nunit = \"n\"\nbetter = \"lower\"\nmeasure = \"{measure}\"\nruns = 1\n\n")
 }
@@ -41,20 +39,17 @@ fn stopped_while_measuring(lab: &mut (dyn Lab + 'static)) -> Result<()> {
 
 #[test]
 fn a_stop_ends_the_part_at_the_running_measurement() -> Result<()> {
-    let metrics = [metric("first", "true"), metric("second", "true"), NETWORK.into()].concat();
-    for (recipe, ran) in [(metrics.as_str(), "first"), (NETWORK, "speed-app[network]")] {
-        let mut lab = FakeLab {
-            recipes: [("speed-app".to_string(), recipe.to_string())].into(),
-            values: [].into(),
-            changed: Vec::new(),
-            measured: Vec::new(),
-            broken: vec!["stopped"],
-            network_ab: None,
-            law_change: None,
-        };
-        stopped_while_measuring(&mut lab)?;
-        assert_eq!(lab.measured, [ran]);
-    }
+    let metrics = [metric("first", "true"), metric("second", "true")].concat();
+    let mut lab = FakeLab {
+        recipes: [("speed-app".to_string(), metrics)].into(),
+        values: [].into(),
+        changed: Vec::new(),
+        measured: Vec::new(),
+        broken: vec!["stopped"],
+        law_change: None,
+    };
+    stopped_while_measuring(&mut lab)?;
+    assert_eq!(lab.measured, ["first"]);
     Ok(())
 }
 
@@ -81,7 +76,6 @@ fn no_command_or_built_in_scanner_starts_after_a_stop() -> Result<()> {
         metric("first", &format!("{}; exec tail -f /dev/null", say("first"))),
         metric("scanned", "{drover} ratchet bugs --mutants"),
         metric("last", &format!("{}; echo 1", say("last"))),
-        NETWORK.replace("true", &say("network")),
     ];
     let file = head.join(repo_recipe_path("speed-app"));
     std::fs::create_dir_all(file.parent().context("no recipe folder")?)?;

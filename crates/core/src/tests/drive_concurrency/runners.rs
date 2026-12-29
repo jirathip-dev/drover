@@ -159,7 +159,6 @@ paths = [\"**\"]
                 changed: vec!["a.rs".into()],
                 measured: Vec::new(),
                 broken: Vec::new(),
-                network_ab: None,
                 law_change: None,
             })
         })

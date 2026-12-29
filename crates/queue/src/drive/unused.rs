@@ -6,7 +6,6 @@ use crate::shed::{close_paused_lane, default_lane_name, StillOpen};
 use anyhow::{Error, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub(super) struct Claimed<'a> {
@@ -15,7 +14,6 @@ pub(super) struct Claimed<'a> {
     pub claim: SpawnClaim,
     pub role: &'a str,
     pub counted: bool,
-    pub captures: Option<PathBuf>,
     pub actor: &'a str,
 }
 
@@ -72,10 +70,8 @@ impl LaneCtx<'_> {
             counted: claimed.counted,
         });
         let (stage, back_to) = claimed.stages;
-        let cwd = claimed.captures.as_ref();
         let lane = UnusedLane {
             name,
-            cwd: cwd.map_or_default(|cwd| cwd.display().to_string()),
             claimed: stage,
             back_to: (back_to, claimed.claim.prev_waiting.clone()),
             note: self.cfg.scrub(note),
@@ -85,9 +81,6 @@ impl LaneCtx<'_> {
     }
 
     pub(super) fn failed_start(&self, entry: &QueueEntry, claimed: &Claimed<'_>, err: Error) -> Result<Option<String>> {
-        if let Some(cwd) = &claimed.captures {
-            crate::har::clear_har_files(cwd);
-        }
         if let Some(open) = err.downcast_ref::<StillOpen>() {
             let name = default_lane_name(self.repo_name, claimed.issue, claimed.role);
             self.track_unused(claimed, (&name, false), &open.0)?;
@@ -101,11 +94,7 @@ impl LaneCtx<'_> {
     }
 
     pub(super) fn drop_lane(&self, claimed: &Claimed<'_>, name: &str, cloud: bool) -> Result<()> {
-        let closed = self.lanes.close_lane(name);
-        if let Some(cwd) = &claimed.captures {
-            crate::har::clear_har_files(cwd);
-        }
-        match closed {
+        match self.lanes.close_lane(name) {
             Ok(_) => Ok(()),
             Err(why) => self.track_unused(claimed, (name, cloud), &format!("{why:#}")),
         }
@@ -129,9 +118,6 @@ impl LaneCtx<'_> {
             };
             let what = match closed {
                 Ok(Some(_)) => {
-                    if !old.cwd.is_empty() {
-                        crate::har::clear_har_files(Path::new(&old.cwd));
-                    }
                     self.store.with(|s| s.forget_unused(name))?;
                     if let Some(slots) = heavy.as_deref_mut() {
                         slots.release(name);

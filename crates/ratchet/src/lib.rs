@@ -7,4 +7,4 @@ pub mod repo_ctx;
 pub mod test_support;
 
 pub use features::setup_scan::runner as setup_runner;
-pub use features::{har, hotspots, lessons, ratchet, setup_scan, tracker_text};
+pub use features::{hotspots, lessons, ratchet, setup_scan, tracker_text};

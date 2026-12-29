@@ -30,7 +30,6 @@ pub use crate::worktree::manager::GitWorktreeManager;
 pub use crate::worktree::manager::WorktreeManager;
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::Result;
-use captures::should_harvest_verify_hars;
 pub(crate) use closing::close_issue_best_effort;
 pub use closing::{mark_part, only_part, settle_issue};
 use landing::pre_merge_aborted;
@@ -330,14 +329,7 @@ impl LaneCtx<'_> {
         let name = default_lane_name(self.repo_name, issue, role);
         let mcp_servers = lane_mcp_servers(&cwd, &cfg.mcp)?;
         let account = self.accounts.for_spawn(self.store, &agent, cfg.account.as_deref())?;
-        let mut env = cfg.agent_env(role, Some(issue))?;
-        if role == "verify" {
-            crate::har::clear_har_files(&cwd);
-            env.insert(
-                crate::har::HAR_DIR_ENV.to_string(),
-                crate::har::resolve_verify_har_dir(&cwd).display().to_string(),
-            );
-        }
+        let env = cfg.agent_env(role, Some(issue))?;
         let spec = SpawnSpec {
             name: name.clone(),
             repo: self.repo_name.to_string(),
@@ -407,7 +399,6 @@ impl LaneCtx<'_> {
             claim,
             role: req.role,
             counted: req.expected_stage.is_in_flight() || entry.pr_number.is_some(),
-            captures: (req.role == "verify").then(|| req.cwd.clone()),
             actor: req.actor,
         };
         let started = self.spawn(entry, req.role, req.cwd, req.prompt, req.cloud_prompt, req.reviewer);
@@ -1104,16 +1095,23 @@ fn harvest_impl_or_fix(
     Ok(())
 }
 
+fn save_end(store: StoreAccess<'_>, actor: &str, entry: &mut QueueEntry, lane_name: &str) -> Result<()> {
+    store.with(|s| {
+        s.queue_end_lane(entry, lane_name, |s, entry| {
+            s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[], actor)
+        })
+    })?;
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "missing-lane harvest helper threads context, store, host, worktrees, entry, PRs, and report"
+    reason = "missing-lane harvest helper threads context, store, entry, PRs, and report"
 )]
 fn harvest_missing_lane(
     repo_name: &str,
     cfg: &RepoConfig,
     store: StoreAccess<'_>,
-    host: &dyn RepoHost,
-    worktrees: &dyn WorktreeManager,
     actor: &str,
     entry: &mut QueueEntry,
     lane_name: &str,
@@ -1122,9 +1120,6 @@ fn harvest_missing_lane(
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
-    let has_captures = entry.stage == IssueStage::Verify || lane_name.ends_with("-verify");
-    let cwd = has_captures.then(|| worktrees.issue_worktree(repo_name, cfg, entry.issue));
-    let hars = cwd.flatten().map(|cwd| scrub_verify_hars(repo_name, &cwd, report));
     entry.lane = None;
     entry.updated_at = Store::now_ts();
     if entry.stage == IssueStage::Impl || entry.stage == IssueStage::Fix {
@@ -1141,9 +1136,8 @@ fn harvest_missing_lane(
             report,
             opened_asks,
         )?;
-    } else if captures::save_end(store, actor, entry, lane_name)? {
-        let hars = hars.unwrap_or_default();
-        file_har_findings_for_drive(repo_name, cfg, store, host, &hars, actor, report, opened_asks);
+    } else {
+        save_end(store, actor, entry, lane_name)?;
     }
     Ok(())
 }
@@ -2065,8 +2059,7 @@ pub fn drive_repo(
             &mut opened_asks,
             None,
             Fleet::default(),
-        )
-        .inspect_err(|_| captures::scrub_ended(repo_name, StoreAccess::Direct(store), lanes))?;
+        )?;
         if let Some(report) = done {
             return Ok(report);
         }
@@ -2360,7 +2353,6 @@ pub fn drive_repo_with_context(
             repo_name,
             cfg,
             store,
-            host,
             lanes,
             accounts,
             actor,
@@ -2394,8 +2386,6 @@ pub fn drive_repo_with_context(
                         repo_name,
                         cfg,
                         store,
-                        host,
-                        worktrees,
                         actor,
                         entry,
                         &lane_name,
@@ -2413,10 +2403,6 @@ pub fn drive_repo_with_context(
             if early.keeps_lane(entry, lane, &mut pr_snapshot, &harvest_entries, &mut report)? {
                 asked_lanes.push(lane_name);
                 continue;
-            }
-            let has_captures = should_harvest_verify_hars(entry.stage, lane, &lane_name);
-            if has_captures {
-                drop(scrub_verify_hars(repo_name, Path::new(&lane.cwd), &mut report));
             }
             let (mut found, mut review_error) = (None, None);
             let read = if entry.workflow.spike.is_some() {
@@ -2456,11 +2442,6 @@ pub fn drive_repo_with_context(
                 unclosed_lanes.push(lane_name);
                 continue;
             };
-            let hars = if has_captures {
-                scrub_verify_hars(repo_name, Path::new(&lane.cwd), &mut report)
-            } else {
-                Vec::new()
-            };
             if closing.settle(entry, &lane_name, &ended, &mut report, opened_asks)? {
                 continue;
             }
@@ -2490,7 +2471,7 @@ pub fn drive_repo_with_context(
                 }
                 HarvestKind::Verdict => {
                     let out = read.unwrap_or_default();
-                    let saved = review::harvest_verdict(
+                    review::harvest_verdict(
                         host,
                         store,
                         repo_name,
@@ -2502,18 +2483,6 @@ pub fn drive_repo_with_context(
                         &mut report,
                         opened_asks,
                     )?;
-                    if saved {
-                        file_har_findings_for_drive(
-                            repo_name,
-                            cfg,
-                            store,
-                            host,
-                            &hars,
-                            actor,
-                            &mut report,
-                            opened_asks,
-                        );
-                    }
                 }
                 HarvestKind::PreImpl => {
                     harvest_pre_impl(
@@ -2550,18 +2519,7 @@ pub fn drive_repo_with_context(
                     )?;
                 }
                 HarvestKind::Other => {
-                    if captures::save_end(store, actor, entry, &lane_name)? {
-                        file_har_findings_for_drive(
-                            repo_name,
-                            cfg,
-                            store,
-                            host,
-                            &hars,
-                            actor,
-                            &mut report,
-                            opened_asks,
-                        );
-                    }
+                    save_end(store, actor, entry, &lane_name)?;
                 }
             }
         }
@@ -3590,14 +3548,8 @@ pub fn drive_repo_with_context(
                     continue;
                 };
                 let body = host.get_issue(entry.issue).map_or_default(|i| i.body);
-                let har_dir = crate::har::resolve_verify_har_dir(&cwd);
-                let har_note = format!(
-                    "Network HAR captures saved to `${}` (`{}` as `<screen>.har`) are automatically scrubbed and analyzed when verify finishes.",
-                    crate::har::HAR_DIR_ENV,
-                    har_dir.display()
-                );
                 let prompt = format!(
-                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n{}\n{har_note}\n\nIssue description:\n{body}\n{}{}\nPut every finding in your final message, whole. Make its last line exactly `VERDICT: PASS` or `VERDICT: FAIL`, without the backticks and with nothing else on it.\n\nDiff:\n```diff\n{}\n```",
+                    "Verify PR #{pr_number} for {repo_name}#{} at head `{head_sha}` (second verdict stage, after a passing review).\nCheck each acceptance criterion of the issue, runtime behaviour, and that regression tests cover the change. Run targeted tests where practical. Do not push changes.\n{}\n\nIssue description:\n{body}\n{}{}\nPut every finding in your final message, whole. Make its last line exactly `VERDICT: PASS` or `VERDICT: FAIL`, without the backticks and with nothing else on it.\n\nDiff:\n```diff\n{}\n```",
                     entry.issue,
                     review::severity(entry.review_round(), cfg.rounds.blockers_only_from_round),
                     ctx.conventions("verify", &cwd),
@@ -3951,75 +3903,8 @@ pub fn drive_repo_with_context(
     Ok(Some(report))
 }
 
-pub(crate) type HarFindings = Vec<(crate::har::HarFinding, Option<String>)>;
-
-pub(crate) fn scrub_verify_hars(repo_name: &str, cwd: &Path, report: &mut DriveReport) -> HarFindings {
-    let dirs = crate::har::har_dirs_for_worktree(cwd);
-    let analysis_cfg = match crate::ratchet::recipe::resolve(&crate::ratchet::recipe::Dir(cwd), "speed-app") {
-        Ok(crate::ratchet::recipe::Resolved::Recipe { network: Some(net), .. }) => net.analysis_config(),
-        _ => crate::har::AnalysisConfig::default(),
-    };
-    let mut findings = Vec::new();
-    for dir in dirs {
-        if !crate::har::is_non_symlink_dir(&dir) {
-            continue;
-        }
-        match crate::har::scrub_dir_with_errors(&dir, true) {
-            Ok((scrubbed, errs)) => {
-                for err in errs {
-                    report
-                        .actions
-                        .push(format!("{repo_name}: HAR scrub in `{}` failed: {err:#}", dir.display()));
-                }
-                for finding in crate::har::findings(&scrubbed, &analysis_cfg) {
-                    findings.push((finding, None));
-                }
-            }
-            Err(err) => {
-                report
-                    .actions
-                    .push(format!("{repo_name}: HAR scrub in `{}` failed: {err:#}", dir.display()));
-            }
-        }
-    }
-    findings
-}
-
-pub(crate) fn file_har_findings_for_drive(
-    repo_name: &str,
-    cfg: &RepoConfig,
-    store: StoreAccess<'_>,
-    host: &dyn RepoHost,
-    findings: &[(crate::har::HarFinding, Option<String>)],
-    actor: &str,
-    report: &mut DriveReport,
-    opened_asks: &mut Vec<AskRecord>,
-) -> Vec<String> {
-    let res = crate::har::file_findings_best_effort_detailed(repo_name, cfg, store, host, findings, actor);
-    opened_asks.extend(res.opened);
-    for err in res.errors {
-        report.actions.push(format!("{repo_name}: {err}"));
-    }
-    for f in res.filed {
-        if f.held_public && !f.deduped {
-            report.actions.push(format!(
-                "{repo_name}: held public security HAR finding ({}) on `{}`",
-                f.kind, f.screen
-            ));
-        } else if let Some(issue) = f.issue {
-            if !f.deduped {
-                report
-                    .actions
-                    .push(format!("{repo_name}: filed HAR finding #{issue} ({})", f.kind));
-            }
-        }
-    }
-    res.delivered_keys
-}
-
 pub mod batch;
 pub mod body_gate;
-pub mod captures;
 pub mod checks;
 pub mod claim;
 mod closing;

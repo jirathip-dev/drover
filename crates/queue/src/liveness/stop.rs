@@ -1,12 +1,11 @@
 use super::{Watch, RETRY_LANE_OPTION};
 use crate::cloud::close::Closing;
 use crate::db::{PendingDriveAsk, Store};
-use crate::drive::{file_har_findings_for_drive, scrub_verify_hars, DriveReport, HarFindings};
+use crate::drive::DriveReport;
 use crate::model::stop::{RATE_LIMITED, STALLED};
 use crate::model::{AskRecord, IssueStage, LaneInfo, LaneStop, QueueEntry, StallRetry, StopReason, PARK_OPTION};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 type Asks = Vec<AskRecord>;
 
@@ -20,31 +19,6 @@ impl Watch<'_> {
     pub(super) fn log_stall(&self, entry: &QueueEntry, data: &Value) -> Result<()> {
         let log = |s: &Store| s.append_event(self.repo_name, Some(entry.issue), "lane-stalled", self.actor, data);
         self.store.with(log).map(|_| ())
-    }
-
-    fn scrub_captures(&self, entry: &QueueEntry, lane: &LaneInfo, report: &mut DriveReport) -> HarFindings {
-        if (entry.stage == IssueStage::Verify
-            || lane.role.as_deref() == Some("verify")
-            || lane.name.ends_with("-verify"))
-            && !lane.cwd.is_empty()
-        {
-            scrub_verify_hars(self.repo_name, std::path::Path::new(&lane.cwd), report)
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn file_findings(&self, hars: &HarFindings, report: &mut DriveReport, opened_asks: &mut Asks) {
-        file_har_findings_for_drive(
-            self.repo_name,
-            self.cfg,
-            self.store,
-            self.host,
-            hars,
-            self.actor,
-            report,
-            opened_asks,
-        );
     }
 
     fn close(
@@ -115,16 +89,12 @@ impl Watch<'_> {
         let Some(stop) = entry.stopping().cloned() else {
             return Ok(entry.lane.is_some());
         };
-        let captures = matches!(stop.why, StopReason::Unused { .. }).then(|| PathBuf::from(&stop.cwd));
         let gone = LaneInfo {
             name: stop.lane,
             cwd: stop.cwd,
             ..LaneInfo::default()
         };
         if listed.is_none() || self.close(entry, listed.unwrap_or(&gone), report, opened_asks)? {
-            if let Some(cwd) = captures.filter(|cwd| !cwd.as_os_str().is_empty()) {
-                crate::har::clear_har_files(&cwd);
-            }
             self.stopped(entry, listed.unwrap_or(&gone), stop.why, report, opened_asks)?;
         }
         Ok(entry.lane.is_some())
@@ -156,7 +126,7 @@ impl Watch<'_> {
             }
             StopReason::RateLimited { provider, from, to } => {
                 let accounts = (provider.as_str(), from.as_deref(), to.as_str());
-                self.rotated(entry, lane, accounts, report, opened_asks)
+                self.rotated(entry, lane, accounts, report)
             }
             StopReason::Stalled {
                 silent_secs,
@@ -172,14 +142,13 @@ impl Watch<'_> {
         lane: &LaneInfo,
         (provider, from, to): (&str, Option<&str>, &str),
         report: &mut DriveReport,
-        opened_asks: &mut Asks,
     ) -> Result<()> {
         let name = format!("{}#{}: lane {}", self.repo_name, entry.issue, lane.name);
         self.store.with(|s| {
             s.set_active_account(provider, to)?;
             s.lane_watch_forget(&lane.name)
         })?;
-        self.release(entry, lane, RATE_LIMITED, report, opened_asks)?;
+        self.release(entry, lane, RATE_LIMITED)?;
         let data = json!({"lane": lane.name, "provider": provider, "from": from, "to": to});
         self.store
             .with(|s| s.append_event(self.repo_name, Some(entry.issue), "account-rotated", self.actor, &data))?;
@@ -202,7 +171,7 @@ impl Watch<'_> {
         let mut data = json!({"lane": lane.name, "silent_secs": silent_secs});
         let (action, respawns) = if entry.has_claim() {
             self.store.with(|s| s.lane_watch_forget(&lane.name))?;
-            self.release(entry, lane, STALLED, report, opened_asks)?;
+            self.release(entry, lane, STALLED)?;
             let what = format!("{name} silent {silent_secs}s on a claimed issue, closed");
             report.actions.push(what);
             ("close", None)
@@ -211,7 +180,7 @@ impl Watch<'_> {
             ("escalate", Some(respawns))
         } else {
             let next = respawns.saturating_add(1);
-            self.respawn(entry, lane, next, report, opened_asks)?;
+            self.respawn(entry, lane, next)?;
             report.actions.push(format!(
                 "{name} silent {silent_secs}s after a nudge, closed for respawn {next}/{}",
                 self.cfg.max_rounds
@@ -225,51 +194,32 @@ impl Watch<'_> {
         self.log_stall(entry, &data)
     }
 
-    fn respawn(
-        &self,
-        entry: &mut QueueEntry,
-        lane: &LaneInfo,
-        respawns: u32,
-        report: &mut DriveReport,
-        opened_asks: &mut Asks,
-    ) -> Result<()> {
+    fn respawn(&self, entry: &mut QueueEntry, lane: &LaneInfo, respawns: u32) -> Result<()> {
         entry.workflow.stall_retry = Some(StallRetry {
             lane: lane.name.clone(),
             pr: entry.pr_number,
             head: entry.head_sha.clone(),
             respawns,
         });
-        self.release(entry, lane, STALLED, report, opened_asks)
+        self.release(entry, lane, STALLED)
     }
 
-    fn release(
-        &self,
-        entry: &mut QueueEntry,
-        lane: &LaneInfo,
-        why: &str,
-        report: &mut DriveReport,
-        opened_asks: &mut Asks,
-    ) -> Result<()> {
-        let hars = self.scrub_captures(entry, lane, report);
+    fn release(&self, entry: &mut QueueEntry, lane: &LaneInfo, why: &str) -> Result<()> {
         let ended = ended_fix(entry, lane, why);
         entry.interrupt_fix();
         entry.yield_to_claim();
         entry.lane = None;
         entry.waiting = None;
         entry.updated_at = self.now;
-        let saved = self.store.with(|s| {
+        self.store.with(|s| {
             s.in_immediate_tx(|s| {
                 let saved = s.queue_save_drive(entry)?;
                 for (kind, data) in ended.iter().filter(|_| saved) {
                     s.append_event(self.repo_name, Some(entry.issue), kind, self.actor, data)?;
                 }
-                Ok(saved)
+                Ok(())
             })
-        })?;
-        if saved {
-            self.file_findings(&hars, report, opened_asks);
-        }
-        Ok(())
+        })
     }
 
     fn escalate(
@@ -281,7 +231,6 @@ impl Watch<'_> {
         opened_asks: &mut Asks,
     ) -> Result<()> {
         let (issue, repo) = (entry.issue, self.repo_name);
-        let hars = self.scrub_captures(entry, lane, report);
         let ended = ended_fix(entry, lane, STALLED);
         entry.lane = None;
         entry.updated_at = self.now;
@@ -308,7 +257,6 @@ impl Watch<'_> {
                 "{repo}#{issue}: lane {} stalled after {respawns} respawn(s), escalated ask",
                 lane.name
             ));
-            self.file_findings(&hars, report, opened_asks);
         }
         Ok(())
     }

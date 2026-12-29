@@ -1,5 +1,5 @@
 use crate::config::RepoConfig;
-use crate::db::{Store, UnusedLane};
+use crate::db::Store;
 use crate::drive::lookup::tests::{at_its_limit, claim, silent_after_a_nudge, tells, Bench, Hook, IDLE};
 use crate::drive::DriveTurn;
 use crate::heavy::HeavySlots;
@@ -8,7 +8,7 @@ use crate::model::IssueStage;
 use crate::scratch::ScratchDir;
 use crate::shed::LaneRunner;
 use anyhow::Result;
-use drover_lanes::test_support::{lane_spec, refused_prompt, AfterStart};
+use drover_lanes::test_support::{refused_prompt, AfterStart};
 use std::path::{Path, PathBuf};
 
 const IMPL: &str = "drv-demo-1-impl";
@@ -239,46 +239,6 @@ fn issue_148_a_lane_whose_issue_was_dequeued_as_it_started_is_closed_later() -> 
         let next = usize::from(!alone);
         assert_eq!(bench.names()?.len(), next, "{case}: the next lane starts");
         assert_eq!(bench.store.unused_lanes("demo")?, [], "{case}");
-    }
-    Ok(())
-}
-
-#[test]
-fn issue_148_captures_an_unused_verify_lane_wrote_after_the_failed_close_are_cleared() -> Result<()> {
-    let name = "drv-demo-1-verify";
-    for dequeued in [false, true] {
-        for listed in [true, false] {
-            let case = format!("dequeued={dequeued} listed={listed}");
-            let bench = Bench::two_issues(|_| {})?;
-            let cwd = bench.dir.join("lane");
-            let hars = crate::har::resolve_verify_har_dir(&cwd);
-            std::fs::create_dir_all(&hars)?;
-            let capture = hars.join("late.har");
-            let lane = UnusedLane {
-                name,
-                cwd: cwd.display().to_string(),
-                claimed: IssueStage::Verify,
-                back_to: (IssueStage::Queued, None),
-                note: "busy".into(),
-            };
-            bench.store.queue_track_unused("demo", 1, lane, "t")?;
-            if dequeued {
-                bench.store.queue_remove("demo", 1, "t")?;
-            }
-            let mut spec = lane_spec(name, "verify", "claude");
-            spec.cwd.clone_from(&cwd);
-            bench.lanes.spawn_lane(&spec)?;
-            bench.shed_closes(false)?;
-            bench.drive_then(IDLE)?;
-            std::fs::write(&capture, "{}")?;
-            bench.shed_closes(true)?;
-            if !listed {
-                bench.lanes.with_state(|s| s.lanes.clear())?;
-            }
-            bench.drive_then(IDLE)?;
-            assert!(!bench.names()?.contains(&name.to_string()), "{case}");
-            assert!(!capture.exists(), "{case}");
-        }
     }
     Ok(())
 }

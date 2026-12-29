@@ -209,37 +209,6 @@ fn an_ask_raised_in_a_drive_sends_one_event_with_its_id_and_kind() -> Result<()>
 }
 
 #[test]
-fn a_held_public_finding_sends_its_ask_once() -> Result<()> {
-    let receiver = Receiver::start()?;
-    let hook = WebhookConfig {
-        url: receiver.url.clone(),
-        events: ask_events(),
-        ..WebhookConfig::default()
-    };
-    let public = RepoConfig {
-        provider: ProviderKind::Github,
-        ..one_round()
-    };
-    let (svc, ..) = demo(hook, public)?;
-    let finding = crate::har::HarFinding {
-        kind: crate::har::Unsafe::UnknownHost,
-        screen: "home".into(),
-        host: "a.example".into(),
-        path: "/x".into(),
-        entry: String::new(),
-    };
-    for _ in 0..2 {
-        crate::har::file_findings(&svc, "demo", &[(finding.clone(), None)], "test")?;
-    }
-    let ask = svc.list_asks(Some("demo"), true)?.pop().context("no ask")?;
-    assert_eq!(
-        receiver.only(&svc)?.json()?,
-        json!({"event": "ask.opened", "repo": "demo", "ask_id": ask.id, "ask_kind": ask.kind})
-    );
-    Ok(())
-}
-
-#[test]
 fn a_merge_event_names_the_issue_without_its_summary() -> Result<()> {
     let merged = crate::drive::Merged {
         issue: 7,

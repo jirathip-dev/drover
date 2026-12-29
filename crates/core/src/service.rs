@@ -295,8 +295,6 @@ impl JobRuntimeState {
 struct LaneTarget {
     repo: Option<String>,
     issue: Option<u64>,
-    role: Option<String>,
-    cwd: Option<PathBuf>,
     cloud: bool,
 }
 
@@ -1391,7 +1389,7 @@ impl DroverService {
         Ok(self.read_cfg()?.scrub_all(&tail))
     }
 
-    /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a partial round nor respawns it until unparked), remove any raw HAR captures left behind, and emit a `lane-stopped` workflow event.
+    /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a partial round nor respawns it until unparked) and emit a `lane-stopped` workflow event.
     pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
             return Err(anyhow!(
@@ -1411,7 +1409,6 @@ impl DroverService {
             target.repo = target.repo.or(Some(snap.repo));
             target.issue = target.issue.or(Some(snap.issue));
         }
-        self.cleanup_terminated_lane_hars(name, &target);
         let repo_name = target.repo.unwrap_or_else(|| "drover".into());
         self.with_store(|s| {
             s.lane_watch_forget(name)?;
@@ -1426,7 +1423,7 @@ impl DroverService {
         })
     }
 
-    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, remove any raw HAR captures left behind, clear its queue/watch link without parking (so the next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
+    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, clear its queue/watch link without parking (so the next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
     pub fn kill_lane(&self, name: &str, actor: &str) -> Result<()> {
         if !is_drover_lane_name(name) {
             return Err(anyhow!(
@@ -1439,10 +1436,7 @@ impl DroverService {
             closed => closed?,
         };
         let cfg_all = self.read_cfg()?.clone();
-        if target.cwd.is_some() {
-            self.cleanup_terminated_lane_hars(name, &target);
-        }
-        let store_res = self.with_store(|s| {
+        self.with_store(|s| {
             s.lane_watch_forget(name)?;
             if let Some((q_repo, q_issue)) = s.queue_clear_lane(name)? {
                 target.repo.get_or_insert(q_repo);
@@ -1462,11 +1456,7 @@ impl DroverService {
             }
             s.append_event(repo_name, target.issue, "lane-killed", actor, &data)?;
             Ok(())
-        });
-        if target.cwd.is_none() {
-            self.cleanup_terminated_lane_hars(name, &target);
-        }
-        store_res
+        })
     }
 
     fn kill_unclosed(&self, name: &str, target: &LaneTarget, err: anyhow::Error, actor: &str) -> anyhow::Error {
@@ -1488,11 +1478,7 @@ impl DroverService {
             if let Some(lane) = lanes.into_iter().find(|l| l.name == name) {
                 target.repo = lane.repo;
                 target.issue = lane.issue;
-                target.role = lane.role;
                 target.cloud = lane.cloud;
-                if !lane.cwd.is_empty() {
-                    target.cwd = Some(PathBuf::from(lane.cwd));
-                }
             }
         }
         if target.repo.is_none() || target.issue.is_none() {
@@ -1502,25 +1488,6 @@ impl DroverService {
             }
         }
         target
-    }
-
-    fn cleanup_terminated_lane_hars(&self, name: &str, target: &LaneTarget) {
-        let is_verify = target.role.as_deref() == Some("verify") || name.ends_with("-verify");
-        let fallback_cwd = if target.cwd.is_none() {
-            target.repo.as_deref().zip(target.issue).and_then(|(r, n)| {
-                self.read_cfg()
-                    .ok()
-                    .map(|c| c.work_dir.join(r).join(format!("issue-{n}")))
-            })
-        } else {
-            None
-        };
-        let Some(cwd) = target.cwd.as_deref().or(fallback_cwd.as_deref()) else {
-            return;
-        };
-        if is_verify || crate::har::is_issue_worktree_dir(cwd) {
-            crate::har::clear_har_files(cwd);
-        }
     }
 
     pub fn create_ask(
@@ -2066,9 +2033,7 @@ impl DroverService {
                 open: &|other| self.host(other),
             },
         );
-        if rep.is_err() {
-            crate::drive::captures::scrub_ended(name, StoreAccess::Locked(&self.store), self.lanes.as_ref());
-        } else if let Some(prs) = open_prs_snapshot {
+        if let Some(prs) = open_prs_snapshot.filter(|_| rep.is_ok()) {
             self.store_open_prs_cache(name, prs);
         }
         for ask in &opened {

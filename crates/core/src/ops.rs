@@ -161,17 +161,6 @@ fn scan_claude_worktrees(
     }
 }
 
-fn orphan_har_dir(base: &Path, name: &str, har_path: &Path, inventory: &Inventory) -> Option<Candidate> {
-    let issue = crate::har::issue_har_owner_number(name)?;
-    let owner = format!("issue-{issue}");
-    let checkout = har_path.with_file_name(&owner);
-    (matches!(checkout.try_exists(), Ok(false)) && !inventory.in_use(&checkout, &owner)).then(|| Candidate {
-        base: base.to_path_buf(),
-        path: har_path.to_path_buf(),
-        kind: Eviction::Har(issue),
-    })
-}
-
 #[derive(Default)]
 struct Found {
     orphans: Vec<Candidate>,
@@ -194,12 +183,7 @@ fn scan_repo(repo_path: &Path, inventory: &Inventory, sweep: &mut Sweep<'_, '_>,
         if !wt_entry.file_type().is_ok_and(|ty| ty.is_dir()) {
             continue;
         }
-        let Some(kind) = kind_of(&name) else {
-            if !inventory.in_use(&path, &name) {
-                found.orphans.extend(orphan_har_dir(&base, &name, &path, inventory));
-            }
-            continue;
-        };
+        let Some(kind) = kind_of(&name) else { continue };
         if inventory.in_use(&path, &name) {
             sweep.rep.in_use += 1;
             continue;

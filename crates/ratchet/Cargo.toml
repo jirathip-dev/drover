@@ -1,6 +1,6 @@
 [package]
 name = "drover-ratchet"
-description = "Drover's ratchet jobs, setup scan, hotspots, HAR filing and lessons"
+description = "Drover's ratchet jobs, setup scan, hotspots, tracker text and lessons"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

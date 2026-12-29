@@ -1,6 +1,6 @@
 use super::check::Lab;
-use super::measure::{self, NetworkAb, Runner};
-use super::recipe::{self, Metric, Network, Resolved, Tree};
+use super::measure::{self, Runner};
+use super::recipe::{self, Metric, Resolved, Tree};
 use crate::process::running::{Running, RECORD};
 use crate::process::{is_timeout, Stop};
 use anyhow::{anyhow, bail, Context, Result};
@@ -34,25 +34,19 @@ impl ShellRunner {
 }
 
 impl ShellRunner {
-    fn exec(&self, cwd: &Path, cmd: &str, budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
-        self.exec_within(cwd, cmd, Duration::from_secs(budget_secs.max(1)), env)
-    }
-
-    pub fn exec_within(&self, cwd: &Path, cmd: &str, budget: Duration, env: &[(&str, &str)]) -> Result<String> {
+    pub fn exec_within(&self, cwd: &Path, cmd: &str, budget: Duration) -> Result<String> {
         crate::process::go_on(self.stop.as_deref())?;
-        if env.is_empty() {
-            if let Some(scanner) = parse_builtin_scanner(cwd, cmd) {
-                let bugs = self.fixed_bugs.clone();
-                let scan = move || run_builtin_scanner(scanner, bugs.as_ref());
-                let ran = crate::process::call_until(budget, self.stop.as_deref(), scan);
-                return ran.map_err(|e| past_budget(e, cmd, budget));
-            }
+        if let Some(scanner) = parse_builtin_scanner(cwd, cmd) {
+            let bugs = self.fixed_bugs.clone();
+            let scan = move || run_builtin_scanner(scanner, bugs.as_ref());
+            let ran = crate::process::call_until(budget, self.stop.as_deref(), scan);
+            return ran.map_err(|e| past_budget(e, cmd, budget));
         }
         let (stdin, script) = crate::heavy::commands::leased_shell(&format!("{RECORD}{cmd}"), self.lease.as_ref())?;
         let running = Running::begin(cwd)?;
         let mut command = Command::new("sh");
         command.args(["-c", &script]).current_dir(cwd);
-        command.envs(env.iter().copied()).envs(running.record());
+        command.envs(running.record());
         if let Some(ref bugs) = self.fixed_bugs {
             command.env(super::bugs::FIXED_BUGS_ENV, super::bugs::format_fixed_bugs_list(bugs));
         }
@@ -82,11 +76,7 @@ fn past_budget(e: anyhow::Error, cmd: &str, budget: Duration) -> anyhow::Error {
 
 impl Runner for ShellRunner {
     fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String> {
-        self.exec(cwd, cmd, budget_secs, &[])
-    }
-
-    fn run_with_env(&self, cwd: &Path, cmd: &str, budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
-        self.exec(cwd, cmd, budget_secs, env)
+        self.exec_within(cwd, cmd, Duration::from_secs(budget_secs.max(1)))
     }
 }
 
@@ -407,17 +397,6 @@ impl Lab for GitLab {
         let base = law_gates_at(&self.head, &sha)?;
         let head = super::invariants::scan_law_gates_dir(&self.head)?;
         Ok(super::invariants::diff_law_lists(&base, &head))
-    }
-
-    fn ab_network(&mut self, job: &str, net: &Network) -> Result<NetworkAb> {
-        let base = self.base_checkout()?;
-        let deadline = self.deadline;
-        let left_secs = move || deadline.saturating_duration_since(Instant::now()).as_secs();
-        let limits = measure::Limits {
-            max_secs: self.max_secs,
-            left_secs: &left_secs,
-        };
-        measure::interleaved_network(&self.runner, &base, &self.head, job, net, &drover_exe(), limits)
     }
 }
 

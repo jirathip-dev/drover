@@ -249,11 +249,6 @@ impl DroverService {
                         if let Some(note) = closed.note {
                             it.why = format!("{}; {note}", it.why);
                         }
-                        if (lane.role.as_deref() == Some("verify") || lane.name.ends_with("-verify"))
-                            && !lane.cwd.is_empty()
-                        {
-                            crate::har::clear_har_files(Path::new(&lane.cwd));
-                        }
                         it.done = true;
                     }
                     Err(e) => it.error = Some(format!("{e:#}")),

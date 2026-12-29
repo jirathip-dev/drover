@@ -11,8 +11,6 @@
 - Keep network and subprocess waits outside database transactions. Readers
   use a separate connection when available. Cache invalidation has to cover
   writes through that connection's peers and writes by the service itself.
-- Keep raw HAR parse errors private. An error can echo a credential from
-  the input even when the normal report has been sanitized.
 - A lane launch transfers the saved retry count to the new watch in the
   spawn transaction. The previous watch can still exist when both attempts
   happen in one tick. PR fix rounds have a separate limit.
@@ -568,7 +566,6 @@ Default: none, so the part applies its rules to no measured rows.
 - Such a lane holds its build slot, the `serial` locks and a place in `max_in_flight` from the moment it could not be
   closed, also when the drive then ends with an error. The drive that closes it frees the build slot at once.
 - A `drive-error` event holds the error without the `private_names` of its repo.
-- The captures of an unused verify lane are cleared again once the lane is gone, because it can write more until then.
 - A lane is only closed for a stall or an account change after `WorkflowState::stopping` was saved. If that save is
   refused, for example after a forced claim, the lane goes on and the next drive decides again.
 - `Closing::close` returns `None` while a lane may still run: Shed failed to close it. The entry keeps the lane. A lane Shed
@@ -585,9 +582,6 @@ Default: none, so the part applies its rules to no measured rows.
   in `note`, the `pr`, the reviewed `head_sha` and, after a push, the `new_head_sha`. It adds no round, verdict or
   comment. If the host does not answer, the lane and its result are kept for the next tick, and the lane does not count
   as stalled.
-- HAR captures of a second review are scrubbed as soon as its lane has ended, before the host is asked, and again after
-  the lane is closed. A drive that fails scrubs them too, as when the host is down. Findings are filed only after the
-  end of the lane is saved, so a dropped or unsaved result files none.
 - `review-comment-failed` says the host refused a comment with the text of a saved review or second review. It has the
   `stage`, the `head_sha` and the reason in `comment_error`.
 - `QueueEntry::all_rounds` is `round` plus `free`, and is the `round` of an issue in the API's issue list. The next
@@ -716,55 +710,8 @@ Default: none, so the part applies its rules to no measured rows.
 
 ## [`crates/har/src/lib.rs`](../crates/har/src/lib.rs)
 
-- `drover-har` is a leaf crate for HAR parsing, secret scrubbing and network metrics, budgets and findings. It
-  depends only on `drover-laws`, so Cargo caches it apart from `drover-core`, which re-exports it through
-  `drover_core::har`. Filing findings and locating a worktree's HAR directories are in `drover_ratchet::har`.
-- Nothing reads, counts or attaches a HAR except through `Scrubbed`. Raw HAR serde types are crate-private and
-  raw HAR files are deleted as soon as they are ingested.
-
-## [`crates/har/src/analyze.rs`](../crates/har/src/analyze.rs)
-
-- `Unsafe::SecretInUrl` — A token, key, or session ID appeared in a URL query string. Carries only the parameter name, never its value.
-
-- `Unsafe::LooseCookie` — A `Set-Cookie` header lacked one or more of `Secure`, `HttpOnly`, `SameSite`.
-
-- `Unsafe::WildcardCorsWithCredentials` — Response sent `Access-Control-Allow-Origin: *` together with `Access-Control-Allow-Credentials: true`.
-
-- `Unsafe::MixedContent` — An `http://` request made from an `https://` page or referrer.
-
-- `Unsafe::UnknownHost` — A request contacted a host outside `allow_hosts` (or outside the inferred app origin when `allow_hosts` is empty).
-
-- `Unsafe::NPlusOne` — Repeated parameterized calls to the same endpoint template within one screen load (N+1 fan-out).
-
-- `Unsafe::UnboundedResponse` — A single response exceeded the configured `unbounded_bytes` limit.
-
-## [`crates/ratchet/src/features/har/file.rs`](../crates/ratchet/src/features/har/file.rs)
-
-- A finding is held off a public tracker (`PUBLIC_FINDING`) when it is a security finding, its redacted path
-  would disclose a path secret, or its endpoint metadata would disclose a co-occurring `UnknownHost` or
-  `MixedContent` finding. The decision is the Kani-verified `drover_laws::public_guard::must_hold`, evaluated
-  lazily: security and redacted findings return before any peer is looked at, and peers are checked one at a
-  time, stopping at the first that discloses.
-- A peer on another endpoint can never disclose anything, so it is not evaluated. Path templates are only
-  normalized for same-endpoint `MixedContent` peers whose raw path differs.
-- A private tracker always receives the redacted finding, and the hold check is skipped entirely.
-
-## [`crates/har/src/scrub.rs`](../crates/har/src/scrub.rs)
-
-- `Scrubbed::secret_url_params` — Per-entry list of query parameter **names** (never values) whose values were redacted as secrets.
-
-**`Scrubbed::entry_fingerprints`**
-
-Per-entry one-way SHA-256 fingerprint of raw `(method, url, post_data)` computed before redaction so
-requests differing only by redacted secret values are not conflated in `net-dupes`. Never serialized.
-
-**`scrub_dir`**
-
-Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleting every raw file.
-When `keep_scrubbed` is true, each valid file is replaced with its scrubbed JSON. Otherwise raw files stay deleted.
-Always processes all files in `dir` before returning any error so no raw HAR is left behind.
-Scrubbing a scrubbed file again changes nothing and gives the same findings, because `REDACTED` in a URL counts as a
-secret that was there. `net-dupes` can grow, because the fingerprints then come from the redacted text.
+- `drover-har` is a leaf crate that finds secrets in text and cuts them out. It depends only on `drover-laws`, so
+  Cargo caches it apart from `drover-core`. Its name is from the browser captures (HAR files) it once read (#472).
 
 ## [`crates/base/src/backup.rs`](../crates/base/src/backup.rs)
 
@@ -1031,7 +978,7 @@ or `bug`-labelled issues from drover's event log) are counted.
 
 ## [`crates/ratchet/src/features/ratchet/check.rs`](../crates/ratchet/src/features/ratchet/check.rs)
 
-- A `Stopped` measurement ends the part with that error. No later metric, network capture or built-in scanner starts. Any
+- A `Stopped` measurement ends the part with that error. No later metric or built-in scanner starts. Any
   other failed measurement is listed in `Outcome::errors`, and the part goes on.
 - The built-in scanners `{drover} ratchet bugs` and `{drover} ratchet invariants` run inside Drover through `call_until`,
   so a stop and the metric's budget also end the wait for a scan that is already reading.
@@ -1047,8 +994,6 @@ or `bug`-labelled issues from drover's event log) are counted.
 - `Lab::changed_files` — Files the PR changes since its base.
 
 - `Lab::ab` — Base and head values of `metric`, interleaved.
-
-- `Lab::ab_network` — Base and head rows + scrubbed base and head HARs for a `[network]` table, interleaved.
 
 - `Lab::compare_with` — Use commit `base` instead of the merge base from now on. Default: an error, so a lab that cannot do
   it never passes a batch on the wrong base.
@@ -1450,7 +1395,8 @@ values in the harness (6 in fast mode, 13 in deep mode) is complete and sound wh
 
 ## [`crates/laws/src/public_guard.rs`](../crates/laws/src/public_guard.rs)
 
-- Public-tracker isolation (`PUBLIC_FINDING`) decides which HAR findings are never filed to a public tracker.
+- Public-tracker isolation (`PUBLIC_FINDING`) decides which findings are never filed to a public tracker. The law is
+  kept for its proofs only: since #472 no code asks it, so it is compiled for tests and Kani. Only `REDACTED` is in use.
   A finding is held exactly when it is a security finding, its path carries the scrubber's `REDACTED` marker
   anywhere, or it would disclose a co-occurring finding through shared endpoint metadata.
 - Only a same-endpoint peer discloses: an `UnknownHost` peer always (the endpoint itself is sensitive), a

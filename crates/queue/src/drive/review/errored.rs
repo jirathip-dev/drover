@@ -111,7 +111,7 @@ pub(super) fn harvest(
     (out, why): (&str, &str),
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
-) -> Result<bool> {
+) -> Result<()> {
     let stage = entry.stage.as_str();
     let issue = format!("{}#{}", entry.repo, entry.issue);
     let turn = format!("{stage}@{}", entry.head_sha.as_deref().unwrap_or_default());
@@ -126,11 +126,11 @@ pub(super) fn harvest(
     })?;
     let Some((next, done)) = saved else {
         report.actions.push(not_saved(entry, stage, lane_name));
-        return Ok(false);
+        return Ok(());
     };
     report.actions.extend(done.map(|done| format!("{issue}: {done}")));
     if out.trim().is_empty() {
-        return Ok(true);
+        return Ok(());
     }
     let heading = format!(
         "### {stage} ended with an error{}\n\nIt does not count as a {stage}: {next}. The error: {why}\n\nThis is what \
@@ -150,5 +150,5 @@ pub(super) fn harvest(
         report,
         opened_asks,
     )?;
-    Ok(true)
+    Ok(())
 }

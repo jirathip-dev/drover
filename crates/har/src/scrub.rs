@@ -1,427 +1,94 @@
-use super::parse::{
-    format_query_pairs, parse_query_pairs, percent_decode_path, percent_decode_query, sanitize_screen_name, ParsedUrl,
-    RawCookie, RawEntry, RawHar, RawNameValue, RawPostData,
-};
-use anyhow::{Context, Result};
+use super::url::{format_query_pairs, parse_query_pairs, percent_decode_path, percent_decode_query, ParsedUrl};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
-use std::path::Path;
 
 pub const REDACTED: &str = drover_laws::public_guard::REDACTED;
-const SECRET_QUERY_LABEL: &str = "query";
 
-/// A HAR archive whose secrets (auth headers, cookies, secret query values, URL-carrying headers, and matching body fields) have been redacted. Only [`scrub_json`] and [`scrub_file`] can construct one.
-#[derive(Debug, Clone)]
-pub struct Scrubbed {
-    screen: String,
-    har: RawHar,
-    secret_url_params: Vec<Vec<String>>,
-    entry_fingerprints: Vec<[u8; 32]>,
-}
-
-impl Scrubbed {
-    #[must_use]
-    pub fn screen(&self) -> &str {
-        &self.screen
-    }
-
-    pub fn to_json_pretty(&self) -> Result<String> {
-        serde_json::to_string_pretty(&self.har).context("serializing scrubbed HAR")
-    }
-
-    pub(crate) fn entries(&self) -> &[RawEntry] {
-        &self.har.log.entries
-    }
-
-    /// Whether the scrubbed capture recorded no requests.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.har.log.entries.is_empty()
-    }
-
-    pub(crate) fn secret_url_params_for(&self, idx: usize) -> &[String] {
-        self.secret_url_params.get(idx).map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn entry_fingerprint(&self, idx: usize) -> Option<[u8; 32]> {
-        self.entry_fingerprints.get(idx).copied()
-    }
-}
-
-fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    hasher.update(len.to_le_bytes());
-    hasher.update(bytes);
-}
-
-fn update_opt_str(hasher: &mut Sha256, val: Option<&str>) {
-    match val {
-        Some(s) => {
-            hasher.update([1u8]);
-            update_len_prefixed(hasher, s.as_bytes());
-        }
-        None => hasher.update([0u8]),
-    }
-}
-
-fn fingerprint_raw_entry(entry: &RawEntry) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    update_len_prefixed(&mut hasher, entry.request.method.trim().to_ascii_uppercase().as_bytes());
-    update_len_prefixed(&mut hasher, entry.request.url.as_bytes());
-    match &entry.request.post_data {
-        None => hasher.update([0u8]),
-        Some(post) => {
-            hasher.update([1u8]);
-            update_len_prefixed(&mut hasher, post.mime_type.trim().to_ascii_lowercase().as_bytes());
-            let enc = post.encoding.as_deref().map(|e| e.trim().to_ascii_lowercase());
-            update_opt_str(&mut hasher, enc.as_deref());
-            update_opt_str(&mut hasher, post.text.as_deref());
-            let param_count = u64::try_from(post.params.len()).unwrap_or(u64::MAX);
-            hasher.update(param_count.to_le_bytes());
-            for param in &post.params {
-                update_len_prefixed(&mut hasher, param.name.as_bytes());
-                update_opt_str(&mut hasher, param.value.as_deref());
-                update_opt_str(&mut hasher, param.file_name.as_deref());
-                update_opt_str(&mut hasher, param.content_type.as_deref());
-            }
-        }
-    }
-    hasher.finalize().into()
-}
-
-fn parse_raw_har(screen: &str, raw_json: &str) -> Result<RawHar> {
-    serde_json::from_str(raw_json).map_err(|err| {
-        let kind = match err.classify() {
-            serde_json::error::Category::Io => "I/O error",
-            serde_json::error::Category::Syntax => "invalid JSON syntax",
-            serde_json::error::Category::Data => "invalid HAR schema/field type",
-            serde_json::error::Category::Eof => "unexpected end of HAR JSON",
-        };
-        let safe_screen = sanitize_screen_name(screen);
-        anyhow::anyhow!(
-            "parsing HAR for `{safe_screen}` failed ({kind} at line {}, column {})",
-            err.line(),
-            err.column()
-        )
-    })
-}
-
-pub fn scrub_json(screen: &str, raw_json: &str) -> Result<Scrubbed> {
-    let mut har = parse_raw_har(screen, raw_json)?;
-    for page in &mut har.log.pages {
-        page.title = scrub_free_text(&page.title);
-        if contains_secret_leak(&page.id).is_some() {
-            page.id = scrub_free_text(&page.id);
-        }
-    }
-    let mut secret_url_params = Vec::with_capacity(har.log.entries.len());
-    let mut entry_fingerprints = Vec::with_capacity(har.log.entries.len());
-    for entry in &mut har.log.entries {
-        entry_fingerprints.push(fingerprint_raw_entry(entry));
-        let params = scrub_entry(entry);
-        secret_url_params.push(params);
-    }
-    Ok(Scrubbed {
-        screen: sanitize_screen_name(screen),
-        har,
-        secret_url_params,
-        entry_fingerprints,
-    })
-}
-
-pub(crate) fn scrub_file(path: &Path, keep_scrubbed: bool) -> Result<Scrubbed> {
-    let read_res = std::fs::read_to_string(path).with_context(|| format!("reading raw HAR {}", path.display()));
-    let remove_res = std::fs::remove_file(path).with_context(|| format!("deleting raw HAR {}", path.display()));
-    let raw = read_res?;
-    remove_res?;
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("screen");
-    let scrubbed = scrub_json(stem, &raw)?;
-    if keep_scrubbed {
-        let json = scrubbed.to_json_pretty()?;
-        std::fs::write(path, json).with_context(|| format!("writing scrubbed HAR {}", path.display()))?;
-    }
-    Ok(scrubbed)
-}
-
-pub fn scrub_dir_with_errors(dir: &Path, keep_scrubbed: bool) -> Result<(Vec<Scrubbed>, Vec<anyhow::Error>)> {
-    let meta = std::fs::metadata(dir).with_context(|| format!("inspecting HAR dir {}", dir.display()))?;
-    if !meta.is_dir() {
-        anyhow::bail!("HAR path {} is not a directory", dir.display());
-    }
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading HAR dir {}", dir.display()))? {
-        let entry = entry?;
-        let path = entry.path();
-        let is_har = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("har"));
-        if entry.file_type()?.is_file() && is_har {
-            files.push(path);
-        }
-    }
-    files.sort();
-    let mut out = Vec::with_capacity(files.len());
-    let mut errors = Vec::new();
-    for path in files {
-        match scrub_file(&path, keep_scrubbed) {
-            Ok(scrubbed) => out.push(scrubbed),
-            Err(err) => errors.push(err),
-        }
-    }
-    out.sort_by(|a, b| a.screen.cmp(&b.screen));
-    Ok((out, errors))
-}
-
-/// Scrub every `*.har` file in `dir` (sorted deterministically by filename), deleting every raw file.
-pub fn scrub_dir(dir: &Path, keep_scrubbed: bool) -> Result<Vec<Scrubbed>> {
-    let (out, errors) = scrub_dir_with_errors(dir, keep_scrubbed)?;
-    if let Some(err) = errors.into_iter().next() {
-        return Err(err);
-    }
-    Ok(out)
-}
-
-fn scrub_entry(entry: &mut RawEntry) -> Vec<String> {
-    let mut secret_params = BTreeSet::new();
-
-    if let Some(pageref) = &mut entry.pageref {
-        if contains_secret_leak(pageref).is_some() {
-            *pageref = scrub_free_text(pageref);
-        }
-    }
-
-    entry.request.url = scrub_url_string(&entry.request.url, Some(&mut secret_params));
-
-    for q in &mut entry.request.query_string {
-        if q.name == REDACTED || is_secret_query_name(&q.name) {
-            secret_params.insert(SECRET_QUERY_LABEL.to_string());
-            q.name = REDACTED.to_string();
-            if !q.value.is_empty() {
-                q.value = REDACTED.to_string();
-            }
-        } else if is_secret_or_redacted_pair(&q.name, &q.value) {
-            secret_params.insert(percent_decode_query(&q.name));
-            q.value = REDACTED.to_string();
-        }
-    }
-
-    scrub_headers(&mut entry.request.headers);
-    scrub_headers(&mut entry.response.headers);
-    scrub_cookies(&mut entry.request.cookies);
-    scrub_cookies(&mut entry.response.cookies);
-
-    if let Some(post) = &mut entry.request.post_data {
-        scrub_post_data(post);
-    }
-    if let Some(text) = &mut entry.response.content.text {
-        scrub_encoded_body(
-            text,
-            &mut entry.response.content.encoding,
-            &entry.response.content.mime_type,
-        );
-    } else {
-        entry.response.content.encoding = None;
-    }
-    if contains_secret_leak(&entry.response.status_text).is_some() {
-        entry.response.status_text = scrub_free_text(&entry.response.status_text);
-    }
-
-    secret_params.into_iter().collect()
-}
-
-fn scrub_header_value(lower: &str, value: &str) -> String {
-    let trimmed = value.trim();
-    if lower == "cookie" {
-        scrub_cookie_header(value)
-    } else if lower == "set-cookie" {
-        scrub_set_cookie_header(value)
-    } else if is_secret_header_name(lower) || is_secret_value(value) {
-        REDACTED.to_string()
-    } else if is_url_header_name(lower) || trimmed.contains("://") || trimmed.starts_with('/') {
-        scrub_url_header_value(lower, value)
-    } else if contains_secret_leak(value).is_some() {
-        scrub_free_text(value)
-    } else {
-        value.to_string()
-    }
-}
-
-fn scrub_headers(headers: &mut [RawNameValue]) {
-    for h in headers {
-        if is_secret_value(&h.name) {
-            h.name = REDACTED.to_string();
-            h.value = REDACTED.to_string();
-            continue;
-        }
-        let lower = h.name.trim().to_ascii_lowercase();
-        h.value = scrub_header_value(&lower, &h.value);
-    }
-}
-
-fn is_url_header_name(lower: &str) -> bool {
-    matches!(
-        lower,
-        "referer"
-            | "referrer"
-            | "location"
-            | "content-location"
-            | "origin"
-            | "link"
-            | "refresh"
-            | "x-original-url"
-            | "x-rewrite-url"
-            | "x-forwarded-url"
-            | "x-forwarded-uri"
-            | "x-request-uri"
-    ) || lower.ends_with("-url")
-        || lower.ends_with("-uri")
-        || lower.ends_with("_url")
-        || lower.ends_with("_uri")
-}
-
-fn scrub_query_pairs_str(raw_query: &str, collect_params: Option<&mut BTreeSet<String>>) -> String {
-    scrub_query_pairs_str_with_label(raw_query, collect_params, SECRET_QUERY_LABEL)
-}
-
-fn scrub_query_pairs_str_with_label(
-    raw_query: &str,
-    mut collect_params: Option<&mut BTreeSet<String>>,
-    secret_name_label: &str,
-) -> String {
+fn scrub_query_pairs_str(raw_query: &str) -> String {
     let mut pairs = parse_query_pairs(raw_query);
     for (k, v) in &mut pairs {
         if k == REDACTED || is_secret_query_name(k) {
-            if let Some(set) = collect_params.as_deref_mut() {
-                set.insert(secret_name_label.to_string());
-            }
             *k = REDACTED.to_string();
             if !v.is_empty() {
                 *v = REDACTED.to_string();
             }
         } else if is_secret_or_redacted_pair(k, v) {
-            if let Some(set) = collect_params.as_deref_mut() {
-                set.insert(percent_decode_query(k));
-            }
             *v = REDACTED.to_string();
         }
     }
     format_query_pairs(&pairs)
 }
 
-fn scrub_fragment_str(frag: &str, collect_params: Option<&mut BTreeSet<String>>, depth: usize) -> String {
+fn scrub_fragment_str(frag: &str, depth: usize) -> String {
     if frag.is_empty() {
         return frag.to_string();
     }
     if frag == REDACTED || depth >= 4 || is_secret_value(frag) {
-        if let Some(set) = collect_params {
-            set.insert("fragment".to_string());
-        }
         return REDACTED.to_string();
     }
     if frag.contains("://") || frag.starts_with('/') || frag.contains('?') || frag.contains('#') {
-        return scrub_url_string_depth(frag, collect_params, depth + 1);
+        return scrub_url_string_depth(frag, depth + 1);
     }
     if frag.contains('=') {
-        return scrub_query_pairs_str_with_label(frag, collect_params, "fragment");
+        return scrub_query_pairs_str(frag);
     }
     if is_secret_query_value(frag) {
-        if let Some(set) = collect_params {
-            set.insert("fragment".to_string());
-        }
         return REDACTED.to_string();
     }
     if frag.contains('/') {
-        return scrub_path_str(frag, collect_params);
+        return scrub_path_str(frag);
     }
     frag.to_string()
 }
 
-fn scrub_path_subpart(part: &str, collect_params: Option<&mut BTreeSet<String>>) -> String {
+fn scrub_path_subpart(part: &str) -> String {
     if part.is_empty() {
         return part.to_string();
     }
     if part.contains('=') {
-        return scrub_query_pairs_str_with_label(part, collect_params, "path");
+        return scrub_query_pairs_str(part);
     }
     if part == REDACTED || detect_path_token_secret(part).is_some() || contains_structured_path_secret(part) {
-        if let Some(set) = collect_params {
-            set.insert("path".to_string());
-        }
         return REDACTED.to_string();
     }
-    if part.contains(':') {
-        let mut changed = false;
-        let parts: Vec<String> = part
-            .split(':')
-            .map(|sub| {
-                if sub == REDACTED || detect_path_token_secret(sub).is_some() {
-                    changed = true;
-                    REDACTED.to_string()
-                } else {
-                    sub.to_string()
-                }
-            })
-            .collect();
-        if changed {
-            if let Some(set) = collect_params {
-                set.insert("path".to_string());
-            }
-            return parts.join(":");
-        }
-    }
-    part.to_string()
-}
-
-pub(crate) fn scrub_path_str(path: &str, mut collect_params: Option<&mut BTreeSet<String>>) -> String {
-    path.split('/')
-        .map(|seg| {
-            if seg.is_empty() {
-                return seg.to_string();
-            }
-            if seg.contains(';') {
-                seg.split(';')
-                    .map(|part| scrub_path_subpart(part, collect_params.as_deref_mut()))
-                    .collect::<Vec<_>>()
-                    .join(";")
+    let parts: Vec<&str> = part
+        .split(':')
+        .map(|sub| {
+            if detect_path_token_secret(sub).is_some() {
+                REDACTED
             } else {
-                scrub_path_subpart(seg, collect_params.as_deref_mut())
+                sub
             }
         })
+        .collect();
+    parts.join(":")
+}
+
+fn scrub_path_str(path: &str) -> String {
+    path.split('/')
+        .map(|seg| seg.split(';').map(scrub_path_subpart).collect::<Vec<_>>().join(";"))
         .collect::<Vec<_>>()
         .join("/")
 }
 
-fn scrub_url_string(raw: &str, collect_params: Option<&mut BTreeSet<String>>) -> String {
-    scrub_url_string_depth(raw, collect_params, 0)
+fn scrub_url_string(raw: &str) -> String {
+    scrub_url_string_depth(raw, 0)
 }
 
-fn scrub_url_string_depth(raw: &str, mut collect_params: Option<&mut BTreeSet<String>>, depth: usize) -> String {
+fn scrub_url_string_depth(raw: &str, depth: usize) -> String {
     if depth >= 4 {
-        if let Some(set) = collect_params {
-            set.insert("fragment".to_string());
-        }
         return REDACTED.to_string();
     }
     if let Some(mut parsed) = ParsedUrl::parse(raw) {
         if let Some((userinfo, host_port)) = parsed.authority.rsplit_once('@') {
-            if userinfo.is_empty() {
-                parsed.authority = host_port.to_string();
+            parsed.authority = if userinfo.is_empty() {
+                host_port.to_string()
             } else {
-                if let Some(set) = collect_params.as_deref_mut() {
-                    set.insert("userinfo".to_string());
-                }
-                parsed.authority = format!("{REDACTED}@{host_port}");
-            }
+                format!("{REDACTED}@{host_port}")
+            };
         }
-        parsed.path = scrub_path_str(&parsed.path, collect_params.as_deref_mut());
-        if let Some(q) = &parsed.query {
-            parsed.query = Some(scrub_query_pairs_str(q, collect_params.as_deref_mut()));
-        }
-        if let Some(f) = &parsed.fragment {
-            parsed.fragment = Some(scrub_fragment_str(f, collect_params, depth + 1));
-        }
+        parsed.path = scrub_path_str(&parsed.path);
+        parsed.query = parsed.query.as_deref().map(scrub_query_pairs_str);
+        parsed.fragment = parsed.fragment.map(|f| scrub_fragment_str(&f, depth + 1));
         return parsed.to_url_string();
     }
     let (before_frag, frag) = match raw.split_once('#') {
@@ -429,113 +96,14 @@ fn scrub_url_string_depth(raw: &str, mut collect_params: Option<&mut BTreeSet<St
         None => (raw, None),
     };
     let mut out = match before_frag.split_once('?') {
-        Some((path, q)) => format!(
-            "{}?{}",
-            scrub_path_str(path, collect_params.as_deref_mut()),
-            scrub_query_pairs_str(q, collect_params.as_deref_mut())
-        ),
-        None => scrub_path_str(before_frag, collect_params.as_deref_mut()),
+        Some((path, q)) => format!("{}?{}", scrub_path_str(path), scrub_query_pairs_str(q)),
+        None => scrub_path_str(before_frag),
     };
     if let Some(f) = frag {
         out.push('#');
-        out.push_str(&scrub_fragment_str(f, collect_params, depth + 1));
+        out.push_str(&scrub_fragment_str(f, depth + 1));
     }
     out
-}
-
-fn scrub_url_header_value(lower: &str, raw: &str) -> String {
-    if raw.contains('\n') || raw.contains('\r') {
-        return raw
-            .split('\n')
-            .map(|line| scrub_url_header_value(lower, line.strip_suffix('\r').unwrap_or(line)))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    if lower == "link" {
-        return scrub_link_header(raw);
-    }
-    if lower == "refresh" {
-        return scrub_refresh_header(raw);
-    }
-    let trimmed = raw.trim();
-    if ParsedUrl::parse(trimmed).is_some() || trimmed.starts_with('/') || trimmed.contains('?') || trimmed.contains('#')
-    {
-        return scrub_url_string(trimmed, None);
-    }
-    raw.to_string()
-}
-
-fn scrub_link_header(raw: &str) -> String {
-    raw.split(',')
-        .map(|item| {
-            let trimmed = item.trim();
-            if let Some(rest) = trimmed.strip_prefix('<') {
-                if let Some((url, tail)) = rest.split_once('>') {
-                    return format!("<{}>{tail}", scrub_url_string(url.trim(), None));
-                }
-            }
-            trimmed.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn scrub_refresh_header(raw: &str) -> String {
-    raw.split(';')
-        .map(|part| {
-            let trimmed = part.trim();
-            if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("url") {
-                    let unquoted = v.trim().trim_matches(|c: char| matches!(c, '"' | '\''));
-                    return format!("{}={}", k.trim(), scrub_url_string(unquoted, None));
-                }
-            }
-            trimmed.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-fn scrub_cookies(cookies: &mut [RawCookie]) {
-    for c in cookies {
-        if is_secret_value(&c.name) || contains_secret_leak(&c.name).is_some() {
-            c.name = REDACTED.to_string();
-        }
-        if !c.value.is_empty() {
-            c.value = REDACTED.to_string();
-        }
-        if let Some(path) = &mut c.path {
-            if !path.is_empty() {
-                *path = scrub_url_string(path, None);
-            }
-        }
-        if let Some(domain) = &mut c.domain {
-            if is_secret_value(domain) || contains_secret_leak(domain).is_some() {
-                *domain = REDACTED.to_string();
-            }
-        }
-        if let Some(same_site) = &mut c.same_site {
-            if is_secret_value(same_site) || contains_secret_leak(same_site).is_some() {
-                *same_site = REDACTED.to_string();
-            }
-        }
-    }
-}
-
-fn scrub_cookie_header(raw: &str) -> String {
-    raw.split([';', '\r', '\n'])
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| match part.split_once('=') {
-            Some((name, _)) => {
-                let n = name.trim();
-                let safe_name = if is_secret_value(n) { REDACTED } else { n };
-                format!("{safe_name}={REDACTED}")
-            }
-            None => REDACTED.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 fn is_rfc6265_cookie_name(s: &str) -> bool {
@@ -622,150 +190,6 @@ pub(crate) fn split_set_cookie_values(raw: &str) -> Vec<&str> {
     out
 }
 
-fn scrub_one_set_cookie(cookie: &str) -> String {
-    let mut parts = cookie.split(';');
-    let Some(first) = parts.next() else {
-        return REDACTED.to_string();
-    };
-    let head = match first.split_once('=') {
-        Some((name, _)) => {
-            let n = name.trim();
-            let safe_name = if is_secret_value(n) { REDACTED } else { n };
-            format!("{safe_name}={REDACTED}")
-        }
-        None => REDACTED.to_string(),
-    };
-    let mut out = vec![head];
-    for attr in parts {
-        let trimmed = attr.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if matches!(lower.as_str(), "secure" | "httponly" | "partitioned") {
-            out.push(trimmed.to_string());
-        } else if let Some((k, v)) = trimmed.split_once('=') {
-            let k_trim = k.trim();
-            let k_lower = k_trim.to_ascii_lowercase();
-            let v_trim = v.trim();
-            if k_lower == "path" {
-                out.push(format!("{k_trim}={}", scrub_url_string(v_trim, None)));
-            } else if matches!(
-                k_lower.as_str(),
-                "samesite" | "max-age" | "expires" | "domain" | "priority"
-            ) {
-                if is_secret_value(v_trim) || contains_secret_leak(v_trim).is_some() {
-                    out.push(format!("{k_trim}={REDACTED}"));
-                } else {
-                    out.push(trimmed.to_string());
-                }
-            } else {
-                out.push(format!("{k_trim}={REDACTED}"));
-            }
-        } else if is_secret_value(trimmed) || contains_secret_leak(trimmed).is_some() {
-            out.push(REDACTED.to_string());
-        } else {
-            out.push(trimmed.to_string());
-        }
-    }
-    out.join("; ")
-}
-
-fn scrub_set_cookie_header(raw: &str) -> String {
-    let cookies = split_set_cookie_values(raw);
-    if cookies.is_empty() {
-        return if raw.trim().is_empty() {
-            String::new()
-        } else {
-            REDACTED.to_string()
-        };
-    }
-    cookies
-        .into_iter()
-        .map(scrub_one_set_cookie)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn scrub_post_data(post: &mut RawPostData) {
-    for p in &mut post.params {
-        if is_secret_query_name(&p.name) {
-            p.name = REDACTED.to_string();
-            if let Some(val) = &mut p.value {
-                if !val.is_empty() {
-                    *val = REDACTED.to_string();
-                }
-            }
-        } else if let Some(val) = &mut p.value {
-            if is_secret_param_name(&p.name) || is_secret_query_value(val) {
-                *val = REDACTED.to_string();
-            } else {
-                let param_mime = p.content_type.as_deref().unwrap_or("");
-                *val = scrub_body_text_depth(val, param_mime, 0, false);
-            }
-        }
-        if let Some(file_name) = &mut p.file_name {
-            if contains_secret_leak(file_name).is_some() {
-                *file_name = scrub_free_text(file_name);
-            }
-        }
-    }
-    if let Some(text) = &mut post.text {
-        scrub_encoded_body(text, &mut post.encoding, &post.mime_type);
-    } else {
-        post.encoding = None;
-    }
-}
-
-fn decode_base64_lenient(raw: &str) -> Result<Vec<u8>> {
-    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    crate::b64::b64url_decode(&compact)
-}
-
-fn scrub_encoded_body(text: &mut String, encoding: &mut Option<String>, mime_type: &str) {
-    let enc = encoding
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    match enc.as_deref() {
-        None | Some("utf-8" | "utf8" | "text" | "identity") => {
-            *text = scrub_body_text(text, mime_type);
-        }
-        Some("base64" | "base64url") => {
-            *text = match decode_base64_lenient(text)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-            {
-                Some(decoded) => scrub_body_text(&decoded, mime_type),
-                None => REDACTED.to_string(),
-            };
-            *encoding = None;
-        }
-        Some(_) => {
-            *text = REDACTED.to_string();
-            *encoding = None;
-        }
-    }
-}
-
-fn scrub_body_text(text: &str, mime_type: &str) -> String {
-    scrub_body_text_depth(text, mime_type, 0, true)
-}
-
-fn scrub_json_body(trimmed: &str, depth: usize) -> String {
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(mut val) => {
-            scrub_json_value_depth(&mut val, depth + 1);
-            serde_json::to_string(&val).unwrap_or_else(|_| REDACTED.to_string())
-        }
-        Err(_) => REDACTED.to_string(),
-    }
-}
-
 fn looks_like_truncated_json_string(trimmed: &str) -> bool {
     trimmed.starts_with('"')
         && (!trimmed.ends_with('"')
@@ -819,48 +243,6 @@ fn looks_like_markup(s: &str) -> bool {
     false
 }
 
-fn scrub_body_text_depth(text: &str, mime_type: &str, depth: usize, strict_body: bool) -> String {
-    if depth >= 4 {
-        return REDACTED.to_string();
-    }
-    let lower_mime = mime_type.to_ascii_lowercase();
-    let essence = lower_mime.split(';').next().unwrap_or_default().trim();
-    let trimmed = text.trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() || trimmed == REDACTED {
-        return text.to_string();
-    }
-    if essence.starts_with("multipart/") {
-        let boundary = extract_mime_boundary(mime_type).or_else(|| infer_multipart_boundary(trimmed));
-        return boundary
-            .and_then(|b| scrub_multipart_body(text, &b, depth))
-            .unwrap_or_else(|| REDACTED.to_string());
-    }
-    if essence.is_empty() && trimmed.starts_with("--") && text.to_ascii_lowercase().contains("content-disposition:") {
-        return infer_multipart_boundary(trimmed)
-            .and_then(|b| scrub_multipart_body(text, &b, depth))
-            .unwrap_or_else(|| REDACTED.to_string());
-    }
-    if essence.contains("json") || (essence.is_empty() && trimmed.starts_with(['{', '['])) {
-        return scrub_json_body(trimmed, depth);
-    }
-    if essence.is_empty() && trimmed.starts_with('"') {
-        if let Ok(inner) = serde_json::from_str::<String>(trimmed) {
-            let scrubbed = scrub_body_text_depth(&inner, "", depth + 1, strict_body);
-            return serde_json::to_string(&scrubbed).unwrap_or_else(|_| REDACTED.to_string());
-        }
-        if looks_like_truncated_json_string(trimmed) {
-            return REDACTED.to_string();
-        }
-    }
-    if essence == "application/x-www-form-urlencoded" {
-        return scrub_query_pairs_str(text, None);
-    }
-    if !essence.is_empty() || strict_body || looks_like_markup(trimmed) {
-        return REDACTED.to_string();
-    }
-    scrub_free_text(text)
-}
-
 fn split_semicolon_params(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
@@ -911,29 +293,6 @@ fn unquote_mime_param(raw: &str) -> String {
         .to_string()
 }
 
-fn extract_mime_boundary(mime_type: &str) -> Option<String> {
-    for part in split_semicolon_params(mime_type).into_iter().skip(1) {
-        if let Some((k, v)) = part.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("boundary") {
-                let cleaned = unquote_mime_param(v);
-                if !cleaned.is_empty() {
-                    return Some(cleaned);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn infer_multipart_boundary(text: &str) -> Option<String> {
-    let first = text.lines().next()?.trim_end_matches('\r').trim();
-    let candidate = first.strip_prefix("--")?;
-    if candidate.is_empty() || candidate.ends_with("--") || candidate.chars().any(char::is_whitespace) {
-        return None;
-    }
-    Some(candidate.to_string())
-}
-
 fn extract_disposition_field_names(header_val: &str) -> Vec<String> {
     let mut names = Vec::new();
     for param in split_semicolon_params(header_val) {
@@ -958,232 +317,6 @@ fn extract_disposition_field_names(header_val: &str) -> Vec<String> {
         }
     }
     names
-}
-
-fn unfold_mime_headers(header_lines: &[&str]) -> Vec<String> {
-    let mut unfolded: Vec<String> = Vec::new();
-    for line in header_lines {
-        if (line.starts_with(' ') || line.starts_with('\t')) && !unfolded.is_empty() {
-            if let Some(last) = unfolded.last_mut() {
-                last.push(' ');
-                last.push_str(line.trim());
-            }
-        } else {
-            unfolded.push((*line).to_string());
-        }
-    }
-    unfolded
-}
-
-struct PartMeta {
-    headers: Vec<String>,
-    is_secret: bool,
-    mime_type: String,
-    encoding: Option<String>,
-}
-
-fn parse_and_scrub_part_headers(header_lines: &[&str]) -> PartMeta {
-    let mut headers = Vec::new();
-    let mut is_secret = false;
-    let mut mime_type = String::new();
-    let mut encoding = None;
-    for raw_header in unfold_mime_headers(header_lines) {
-        let Some((name, val)) = raw_header.split_once(':') else {
-            headers.push(scrub_free_text(&raw_header));
-            continue;
-        };
-        let lower = name.trim().to_ascii_lowercase();
-        let trimmed_val = val.trim();
-        if lower == "content-disposition" {
-            if extract_disposition_field_names(trimmed_val)
-                .iter()
-                .any(|n| is_secret_param_name(n))
-            {
-                is_secret = true;
-            }
-            let scrubbed = scrub_header_value(&lower, trimmed_val);
-            headers.push(format!("{}: {scrubbed}", name.trim()));
-        } else if lower == "content-type" {
-            mime_type = trimmed_val.to_string();
-            let scrubbed = scrub_header_value(&lower, trimmed_val);
-            headers.push(format!("{}: {scrubbed}", name.trim()));
-        } else if lower == "content-transfer-encoding" {
-            encoding = Some(trimmed_val.to_ascii_lowercase());
-            headers.push(format!("{}: {trimmed_val}", name.trim()));
-        } else {
-            let scrubbed = scrub_header_value(&lower, trimmed_val);
-            headers.push(format!("{}: {scrubbed}", name.trim()));
-        }
-    }
-    PartMeta {
-        headers,
-        is_secret,
-        mime_type,
-        encoding,
-    }
-}
-
-fn drop_transfer_encoding_header(headers: &mut Vec<String>) {
-    headers.retain(|h| {
-        h.split_once(':')
-            .is_none_or(|(n, _)| !n.trim().eq_ignore_ascii_case("content-transfer-encoding"))
-    });
-}
-
-fn scrub_multipart_part(lines: &[&str], eol: &str, depth: usize) -> String {
-    let Some(sep) = lines.iter().position(|l| l.is_empty()) else {
-        let meta = parse_and_scrub_part_headers(lines);
-        if meta.is_secret {
-            return REDACTED.to_string();
-        }
-        return scrub_free_text(&lines.join(eol));
-    };
-    let header_lines = lines.get(..sep).unwrap_or_default();
-    let body_lines = lines.get(sep + 1..).unwrap_or_default();
-    let mut meta = parse_and_scrub_part_headers(header_lines);
-    let raw_body = body_lines.join(eol);
-    let scrubbed_body = if meta.is_secret {
-        drop_transfer_encoding_header(&mut meta.headers);
-        if raw_body.trim().is_empty() {
-            raw_body
-        } else {
-            REDACTED.to_string()
-        }
-    } else {
-        match meta.encoding.as_deref() {
-            None | Some("7bit" | "8bit" | "binary" | "identity" | "utf-8" | "utf8" | "text") => {
-                scrub_body_text_depth(&raw_body, &meta.mime_type, depth + 1, false)
-            }
-            Some("base64" | "base64url") => {
-                drop_transfer_encoding_header(&mut meta.headers);
-                match decode_base64_lenient(&raw_body)
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                {
-                    Some(decoded) => scrub_body_text_depth(&decoded, &meta.mime_type, depth + 1, false),
-                    None => REDACTED.to_string(),
-                }
-            }
-            Some(_) => {
-                drop_transfer_encoding_header(&mut meta.headers);
-                REDACTED.to_string()
-            }
-        }
-    };
-    if meta.headers.is_empty() {
-        format!("{eol}{scrubbed_body}")
-    } else {
-        format!("{}{eol}{eol}{scrubbed_body}", meta.headers.join(eol))
-    }
-}
-
-fn scrub_multipart_body(text: &str, boundary: &str, depth: usize) -> Option<String> {
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let open_delim = format!("--{boundary}");
-    let close_delim = format!("--{boundary}--");
-    let raw_lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-
-    let mut out: Vec<String> = Vec::new();
-    let mut buf: Vec<&str> = Vec::new();
-    let mut in_part = false;
-    let mut closed = false;
-    let mut saw_delim = false;
-
-    for line in raw_lines {
-        if closed {
-            out.push(if line.trim().is_empty() {
-                line.to_string()
-            } else {
-                scrub_free_text(line)
-            });
-            continue;
-        }
-        let trimmed_end = line.trim_end();
-        if trimmed_end == open_delim || trimmed_end == close_delim {
-            saw_delim = true;
-            if in_part {
-                out.push(scrub_multipart_part(&buf, eol, depth));
-                buf.clear();
-            } else if !buf.is_empty() {
-                let preamble = buf.join(eol);
-                out.push(if preamble.trim().is_empty() {
-                    preamble
-                } else {
-                    scrub_free_text(&preamble)
-                });
-                buf.clear();
-            }
-            out.push(line.to_string());
-            if trimmed_end == close_delim {
-                in_part = false;
-                closed = true;
-            } else {
-                in_part = true;
-            }
-        } else {
-            buf.push(line);
-        }
-    }
-    if !saw_delim {
-        return None;
-    }
-    if in_part && !buf.is_empty() {
-        out.push(scrub_multipart_part(&buf, eol, depth));
-    }
-    Some(out.join(eol))
-}
-
-fn scrub_json_string(s: &str, depth: usize) -> String {
-    let trimmed = s.trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() || trimmed == REDACTED {
-        return s.to_string();
-    }
-    if depth >= 4 || is_secret_value(trimmed) {
-        return REDACTED.to_string();
-    }
-    if trimmed.starts_with(['{', '[']) {
-        return scrub_json_body(trimmed, depth);
-    }
-    if trimmed.starts_with('"') {
-        if let Ok(inner) = serde_json::from_str::<String>(trimmed) {
-            let scrubbed = scrub_body_text_depth(&inner, "", depth + 1, false);
-            return serde_json::to_string(&scrubbed).unwrap_or_else(|_| REDACTED.to_string());
-        }
-        if looks_like_truncated_json_string(trimmed) {
-            return REDACTED.to_string();
-        }
-    }
-    if trimmed.starts_with("--") && trimmed.to_ascii_lowercase().contains("content-disposition:") {
-        return infer_multipart_boundary(trimmed)
-            .and_then(|b| scrub_multipart_body(s, &b, depth))
-            .unwrap_or_else(|| REDACTED.to_string());
-    }
-    if looks_like_markup(trimmed) {
-        return REDACTED.to_string();
-    }
-    if is_url_like(trimmed) {
-        return scrub_url_string(s, None);
-    }
-    if trimmed.contains("://") {
-        return if trimmed.chars().any(char::is_whitespace) || trimmed.starts_with('<') {
-            scrub_free_text(s)
-        } else {
-            scrub_url_string(s, None)
-        };
-    }
-    if !trimmed.chars().any(char::is_whitespace)
-        && trimmed.contains('/')
-        && (trimmed.contains('?') || trimmed.contains('#'))
-    {
-        return scrub_url_string(s, None);
-    }
-    if contains_encoded_structured_secret(trimmed, depth) {
-        return REDACTED.to_string();
-    }
-    if contains_secret_leak(s).is_some() || (trimmed.contains('=') && has_unredacted_secret_pair(trimmed)) {
-        return scrub_free_text(s);
-    }
-    s.to_string()
 }
 
 fn is_kv_descriptor_key(key: &str) -> bool {
@@ -1256,55 +389,6 @@ fn is_secret_pair_label(label: &str) -> bool {
     is_secret_param_name(trimmed) || is_secret_header_name(&lower) || is_secret_query_name(trimmed)
 }
 
-fn scrub_json_value_depth(val: &mut Value, depth: usize) {
-    if depth >= 4 {
-        if !val.is_null() {
-            *val = Value::String(REDACTED.to_string());
-        }
-        return;
-    }
-    match val {
-        Value::Object(map) => {
-            let has_secret_label = map
-                .iter()
-                .any(|(k, v)| is_kv_descriptor_key(k) && v.as_str().is_some_and(is_secret_pair_label));
-            let entries = std::mem::take(map);
-            for (k, mut v) in entries {
-                let scrubbed_k = scrub_json_string(&k, depth);
-                if is_secret_param_name(&k)
-                    || is_secret_param_name(&scrubbed_k)
-                    || (has_secret_label && is_kv_value_key(&k))
-                {
-                    if !v.is_null() {
-                        v = Value::String(REDACTED.to_string());
-                    }
-                } else {
-                    scrub_json_value_depth(&mut v, depth);
-                }
-                map.insert(scrubbed_k, v);
-            }
-        }
-        Value::Array(items) => {
-            if let [first, second] = items.as_mut_slice() {
-                if first.as_str().is_some_and(is_secret_pair_label) {
-                    scrub_json_value_depth(first, depth);
-                    if !second.is_null() {
-                        *second = Value::String(REDACTED.to_string());
-                    }
-                    return;
-                }
-            }
-            for item in items {
-                scrub_json_value_depth(item, depth);
-            }
-        }
-        Value::String(s) => {
-            *s = scrub_json_string(s, depth);
-        }
-        _ => {}
-    }
-}
-
 fn is_url_like(s: &str) -> bool {
     ParsedUrl::parse(s).is_some() || s.starts_with('/')
 }
@@ -1319,17 +403,17 @@ fn scrub_free_text_token(tok: &str) -> String {
         return REDACTED.to_string();
     }
     if is_url_like(clean) || (clean.contains('/') && (clean.contains('?') || clean.contains('#'))) {
-        let scrubbed = scrub_url_string(clean, None);
+        let scrubbed = scrub_url_string(clean);
         return tok.replacen(clean, &scrubbed, 1);
     }
     if clean.contains('/') {
-        let scrubbed = scrub_path_str(clean, None);
+        let scrubbed = scrub_path_str(clean);
         if scrubbed != clean {
             return tok.replacen(clean, &scrubbed, 1);
         }
     }
     if clean.contains('=') && has_unredacted_secret_pair(clean) {
-        let scrubbed = scrub_query_pairs_str(clean, None);
+        let scrubbed = scrub_query_pairs_str(clean);
         return tok.replacen(clean, &scrubbed, 1);
     }
     if let Some((_, v)) = clean.split_once('=') {
@@ -1350,7 +434,7 @@ pub(crate) fn scrub_free_text(text: &str) -> String {
         return REDACTED.to_string();
     }
     if is_url_like(trimmed) {
-        return scrub_url_string(trimmed, None);
+        return scrub_url_string(trimmed);
     }
     let mut out = Vec::new();
     for line in text.lines() {
@@ -1746,14 +830,6 @@ fn candidate_has_structured_secret(s: &str, depth: usize) -> bool {
         };
     }
     looks_like_markup(trimmed)
-}
-
-fn contains_encoded_structured_secret(s: &str, depth: usize) -> bool {
-    if !s.contains('%') && !s.contains('+') {
-        return false;
-    }
-    let decoded = percent_decode_query(s);
-    decoded != s && candidate_has_structured_secret(&decoded, depth)
 }
 
 fn contains_structured_path_secret(seg: &str) -> bool {
@@ -2607,143 +1683,8 @@ fn is_jwt(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use test_dir::TestDir;
-
-    mod test_dir;
 
     const TEST_TOKEN: &str = concat!("ghp_", "1234567890abcdef1234");
-
-    fn sample_secret_har() -> String {
-        r#"{
-        "log": {
-            "version": "1.2",
-            "entries": [{
-                "startedDateTime": "2026-12-20T10:00:00.000Z",
-                "time": 42.0,
-                "request": {
-                    "method": "POST",
-                    "url": "https://api.example.dev/v1/login?token=supersecret99&page=2&custom=$TEST_TOKEN",
-                    "headers": [
-                        {"name": "Authorization", "value": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signaturepart123"},
-                        {"name": "Cookie", "value": "sid=abc123; theme=dark"}
-                    ],
-                    "queryString": [
-                        {"name": "token", "value": "supersecret99"},
-                        {"name": "page", "value": "2"},
-                        {"name": "custom", "value": "$TEST_TOKEN"}
-                    ],
-                    "cookies": [{"name": "sid", "value": "abc123"}],
-                    "postData": {
-                        "mimeType": "application/json",
-                        "text": "{\"user\":\"alice\",\"password\":\"hunter2\",\"nested\":{\"api_key\":\"sk-1234567890abcdef1234\"}}"
-                    }
-                },
-                "response": {
-                    "status": 200,
-                    "headers": [
-                        {"name": "Set-Cookie", "value": "sid=topsecretvalue; Path=/; HttpOnly; SameSite=Lax"}
-                    ],
-                    "cookies": [{"name": "sid", "value": "topsecretvalue"}],
-                    "content": {
-                        "size": 50,
-                        "mimeType": "application/json",
-                        "text": "{\"access_token\":\"jwt_secret_val\",\"ok\":true}"
-                    }
-                }
-            }]
-        }
-    }"#
-        .replace("$TEST_TOKEN", TEST_TOKEN)
-    }
-
-    #[test]
-    fn is_empty_reports_whether_scrubbed_capture_has_requests() -> Result<()> {
-        assert!(!scrub_json("login", &sample_secret_har())?.is_empty());
-        let empty = scrub_json("idle", r#"{"log": {"version": "1.2", "entries": []}}"#)?;
-        assert!(empty.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn scrubs_headers_cookies_query_and_json_body_while_keeping_cookie_attrs() -> Result<()> {
-        let scrubbed = scrub_json("login", &sample_secret_har())?;
-        let json = scrubbed.to_json_pretty()?;
-        for secret in [
-            "supersecret99",
-            TEST_TOKEN,
-            "eyJhbGciOiJIUzI1NiJ9",
-            "abc123",
-            "hunter2",
-            "sk-1234567890abcdef1234",
-            "topsecretvalue",
-            "jwt_secret_val",
-        ] {
-            assert!(!json.contains(secret), "leaked secret `{secret}` in:\n{json}");
-        }
-        assert!(
-            json.contains("sid=<redacted>; Path=/; HttpOnly; SameSite=Lax"),
-            "{json}"
-        );
-        assert!(json.contains("page=2"), "{json}");
-        assert_eq!(scrubbed.secret_url_params_for(0), ["custom", "token"]);
-        assert_eq!(contains_secret_leak(&json), None);
-        Ok(())
-    }
-
-    const URL_HEADERS_HAR: &str = r#"{
-        "log": {
-            "version": "1.2",
-            "entries": [{
-                "startedDateTime": "2026-12-20T10:00:00.000Z",
-                "time": 12.0,
-                "request": {
-                    "method": "GET",
-                    "url": "https://app.example.dev/dashboard",
-                    "headers": [
-                        {"name": "Referer", "value": "https://app.example.dev/callback?token=plainsecret42&tab=home"},
-                        {"name": "Origin", "value": "https://alice:pw99@app.example.dev"},
-                        {"name": "X-Original-URL", "value": "/sso?api_key=relkey77"}
-                    ]
-                },
-                "response": {
-                    "status": 302,
-                    "headers": [
-                        {"name": "Location", "value": "https://app.example.dev/done?secret=locsec88#access_token=fragtok55&state=ok"},
-                        {"name": "Content-Location", "value": "/redir?session_id=relsid66"},
-                        {"name": "Link", "value": "<https://api.example.dev/next?token=linktok11>; rel=\"next\""},
-                        {"name": "Refresh", "value": "0; url=https://app.example.dev/go?password=refpw22"}
-                    ],
-                    "content": { "size": 10, "mimeType": "text/plain" }
-                }
-            }]
-        }
-    }"#;
-
-    #[test]
-    fn scrubs_secrets_in_url_carrying_headers() -> Result<()> {
-        let scrubbed = scrub_json("redir", URL_HEADERS_HAR)?;
-        let json = scrubbed.to_json_pretty()?;
-        for secret in [
-            "plainsecret42",
-            "alice:pw99",
-            "relkey77",
-            "locsec88",
-            "fragtok55",
-            "relsid66",
-            "linktok11",
-            "refpw22",
-        ] {
-            assert!(!json.contains(secret), "leaked `{secret}` in:\n{json}");
-        }
-        assert!(
-            json.contains("https://app.example.dev/callback?token=<redacted>&tab=home"),
-            "{json}"
-        );
-        assert!(json.contains("https://<redacted>@app.example.dev"), "{json}");
-        assert!(json.contains("#access_token=<redacted>&state=ok"), "{json}");
-        assert_eq!(contains_secret_leak(&json), None);
-        Ok(())
-    }
 
     #[test]
     fn contains_secret_leak_catches_unredacted_url_carrying_headers() {
@@ -2766,146 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn scrub_file_deletes_raw_file_even_on_invalid_json() -> Result<()> {
-        let dir = TestDir::new("rawdel")?;
-        let bad = dir.join("broken.har");
-        std::fs::write(&bad, format!("{{not valid json {TEST_TOKEN}"))?;
-        assert!(scrub_file(&bad, true).is_err());
-        assert!(!bad.exists(), "raw invalid HAR must be deleted");
-        Ok(())
-    }
-
-    #[test]
-    fn scrub_dir_deletes_and_scrubs_subsequent_files_after_bad_file() -> Result<()> {
-        let dir = TestDir::new("dir-err")?;
-        let bad = dir.join("a_broken.har");
-        let good = dir.join("b_valid.har");
-        std::fs::write(&bad, "{not valid json")?;
-        std::fs::write(&good, sample_secret_har())?;
-
-        assert!(scrub_dir(&dir, false).is_err());
-        assert!(!bad.exists(), "bad HAR must be deleted");
-        assert!(!good.exists(), "subsequent raw HAR must also be deleted");
-
-        std::fs::write(&bad, "{still invalid")?;
-        std::fs::write(&good, sample_secret_har())?;
-        let (scrubbed, errs) = scrub_dir_with_errors(&dir, true)?;
-        assert_eq!(errs.len(), 1);
-        assert_eq!(scrubbed.len(), 1);
-        assert!(!bad.exists());
-        let on_disk = std::fs::read_to_string(&good)?;
-        assert!(!on_disk.contains("supersecret99") && on_disk.contains("<redacted>"));
-        Ok(())
-    }
-
-    #[test]
-    fn scrub_dir_rejects_missing_and_non_directory_paths() -> Result<()> {
-        let dir = TestDir::new("notdir")?;
-        assert!(scrub_dir(&dir.join("missing"), true).is_err(), "missing dir must fail");
-
-        let file = dir.join("single.har");
-        std::fs::write(&file, sample_secret_har())?;
-        let err = scrub_dir(&file, true);
-        assert!(err.is_err(), "file path must fail");
-        assert!(file.exists(), "invalid dir check must not delete the file");
-        Ok(())
-    }
-
-    #[test]
-    fn scrubs_page_titles_and_percent_encoded_secret_params() -> Result<()> {
-        let dir = TestDir::new("title-pct")?;
-        let raw = r#"{
-            "log": {
-                "pages": [
-                    {"id": "p1", "title": "https://app.example/?token=page-canary"},
-                    {"id": "p2", "title": "Login - https://app.example/?%74oken=title-encoded-canary"}
-                ],
-                "entries": [{
-                    "request": {
-                        "method": "GET",
-                        "url": "https://app.example/?%74oken=query-canary&%2574oken=double-canary&access%5Ftoken=under-canary&next=https%3A%2F%2Fapp.example%2F%3Ftoken%3Dnested-canary&ok=1",
-                        "queryString": [
-                            {"name": "%74oken", "value": "qs-canary"}
-                        ]
-                    },
-                    "response": {
-                        "status": 200,
-                        "content": {"size": 10}
-                    }
-                }]
-            }
-        }"#;
-        let path = dir.join("home.har");
-        std::fs::write(&path, raw)?;
-        let hars = scrub_dir(&dir, true)?;
-        let on_disk = std::fs::read_to_string(&path)?;
-        for canary in [
-            "page-canary",
-            "title-encoded-canary",
-            "query-canary",
-            "double-canary",
-            "under-canary",
-            "nested-canary",
-            "qs-canary",
-        ] {
-            assert!(!on_disk.contains(canary), "leaked `{canary}` in:\n{on_disk}");
-        }
-        assert!(on_disk.contains("ok=1"), "{on_disk}");
-        assert_eq!(contains_secret_leak(&on_disk), None);
-        assert_eq!(
-            contains_secret_leak("https://app.example/?%74oken=query-canary"),
-            Some("secret-url-param")
-        );
-        let first = hars.first().ok_or_else(|| anyhow::anyhow!("missing scrubbed HAR"))?;
-        assert!(
-            first.secret_url_params_for(0).iter().any(|p| p == "token"),
-            "{:?}",
-            first.secret_url_params_for(0)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn scrubs_secret_tokens_in_url_paths_and_public_leak_catches_them() -> Result<()> {
-        let raw = r#"{
-            "log": {
-                "version": "1.2",
-                "entries": [{
-                    "request": {
-                        "method": "GET",
-                        "url": "https://api.example.dev/v1/$TEST_TOKEN/export;token=matrixsec99",
-                        "headers": [
-                            {"name": "Referer", "value": "https://api.example.dev/reset/ghp%5Fencodedtoken123456"},
-                            {"name": "X-Path", "value": "/v1/sk-1234567890abcdef1234/items"}
-                        ]
-                    },
-                    "response": {
-                        "status": 200,
-                        "content": {
-                            "size": 64,
-                            "mimeType": "application/json",
-                            "text": "{\"next\":\"https://api.example.dev/v1/gho_9876543210fedcba9876/next\"}"
-                        }
-                    }
-                }]
-            }
-        }"#
-        .replace("$TEST_TOKEN", TEST_TOKEN);
-        let scrubbed = scrub_json("path-tok", &raw)?;
-        let json = scrubbed.to_json_pretty()?;
-        for secret in [
-            TEST_TOKEN,
-            "matrixsec99",
-            "ghp%5Fencodedtoken123456",
-            "sk-1234567890abcdef1234",
-            "gho_9876543210fedcba9876",
-        ] {
-            assert!(!json.contains(secret), "leaked `{secret}` in:\n{json}");
-        }
-        assert!(json.contains("/v1/<redacted>/export;token=<redacted>"), "{json}");
-        assert_eq!(scrubbed.secret_url_params_for(0), ["path", "token"]);
-        assert_eq!(contains_secret_leak(&json), None);
-
+    fn detects_secret_tokens_in_url_paths() {
         for url in [
             format!("https://api.example.dev/v1/{TEST_TOKEN}/export"),
             format!("network: unbounded-response in api.example.dev/v1/{TEST_TOKEN}/export"),
@@ -2921,745 +1723,86 @@ mod tests {
             contains_secret_leak("https://api.example.dev/v1/items;token=matrixsec99"),
             Some("secret-url-param")
         );
-        Ok(())
     }
 
-    const ENCODED_RESP_B64: &str = "eyJwYXNzd29yZCI6ImI2NF9wYXNzd29yZF9jYW5hcnkiLCJ1c2VyIjoiYWxpY2UifQ==";
-    const ENCODED_REQ_B64: &str = "eyJhcGlfa2V5IjoiYjY0X3JlcV9zZWNyZXQifQ==";
-    const ENCODED_BIN_B64: &str = "H4sIAA==";
-    const ENCODED_BODIES_HAR: &str = r#"{
-        "log": {
-            "version": "1.2",
-            "entries": [
-                {
-                    "request": {
-                        "method": "POST",
-                        "url": "https://app.example/login",
-                        "postData": {
-                            "mimeType": "application/json",
-                            "encoding": "base64",
-                            "text": "eyJhcGlfa2V5IjoiYjY0X3JlcV9zZWNyZXQifQ=="
-                        }
-                    },
-                    "response": {
-                        "status": 200,
-                        "content": {
-                            "size": 52,
-                            "mimeType": "application/json",
-                            "encoding": "base64",
-                            "text": "eyJwYXNzd29yZCI6ImI2NF9wYXNzd29yZF9jYW5hcnkiLCJ1c2VyIjoiYWxpY2UifQ=="
-                        }
-                    }
-                },
-                {
-                    "request": {"method": "GET", "url": "https://app.example/bin"},
-                    "response": {
-                        "status": 200,
-                        "content": {
-                            "size": 4,
-                            "mimeType": "application/octet-stream",
-                            "encoding": "base64",
-                            "text": "H4sIAA=="
-                        }
-                    }
-                },
-                {
-                    "request": {"method": "GET", "url": "https://app.example/unknown"},
-                    "response": {
-                        "status": 200,
-                        "content": {
-                            "size": 12,
-                            "mimeType": "application/json",
-                            "encoding": "gzip",
-                            "text": "opaque-payload-canary"
-                        }
-                    }
-                }
-            ]
-        }
-    }"#;
-
     #[test]
-    fn scrubs_base64_and_unknown_encoded_bodies_before_retention() -> Result<()> {
-        let dir = TestDir::new("b64")?;
-        let path = dir.join("home.har");
-        std::fs::write(&path, ENCODED_BODIES_HAR)?;
-        let hars = scrub_dir(&dir, true)?;
-        assert_eq!(hars.len(), 1);
-        let on_disk = std::fs::read_to_string(&path)?;
-        for forbidden in [
-            ENCODED_RESP_B64,
-            ENCODED_REQ_B64,
-            ENCODED_BIN_B64,
-            "b64_password_canary",
-            "b64_req_secret",
-            "opaque-payload-canary",
-            "\"encoding\"",
+    fn detects_multipart_fields_and_every_set_cookie_value() {
+        let multipart = "--xyz\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nCanaryPass42\r\n--xyz--\r\n";
+        assert_eq!(contains_secret_leak(multipart), Some("multipart-secret-field"));
+        let in_json =
+            serde_json::json!({"postData": {"mimeType": "multipart/form-data; boundary=xyz", "text": multipart}});
+        assert_eq!(
+            contains_secret_leak(&in_json.to_string()),
+            Some("multipart-secret-field")
+        );
+        for cookies in [
+            r#"{"name": "Set-Cookie", "value": "sid=<redacted>; Path=/; HttpOnly\ncsrf=secondCookieSecret; Path=/"}"#,
+            "Set-Cookie: sid=<redacted>; Path=/, csrf=secondCookieSecret; Path=/",
         ] {
-            assert!(!on_disk.contains(forbidden), "leaked `{forbidden}` in:\n{on_disk}");
+            assert_eq!(contains_secret_leak(cookies), Some("cookie-header"), "{cookies}");
         }
-        assert!(on_disk.contains("alice"), "non-secret field should remain:\n{on_disk}");
-        assert!(on_disk.contains("<redacted>"), "{on_disk}");
-        assert_eq!(contains_secret_leak(&on_disk), None);
-        Ok(())
-    }
-
-    const MULTIPART_FORM_HAR: &str = r#"{
-        "log": {
-            "version": "1.2",
-            "entries": [
-                {
-                    "request": {
-                        "method": "POST",
-                        "url": "https://app.example/?token=canary",
-                        "postData": {
-                            "mimeType": "multipart/form-data; boundary=xyz",
-                            "text": "--xyz\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nalice\r\n--xyz\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nCanaryPass42\r\n--xyz\r\nContent-Disposition: form-data; name=\"meta\"\r\nContent-Type: application/json\r\n\r\n{\"api_key\":\"CanaryApiKey99\",\"ok\":true}\r\n--xyz\r\nContent-Disposition: form-data; name=\"enc\"\r\nContent-Transfer-Encoding: base64\r\n\r\neyJwYXNzd29yZCI6ImI2NF9wYXNzd29yZF9jYW5hcnkiLCJ1c2VyIjoiYWxpY2UifQ==\r\n--xyz--\r\n"
-                        }
-                    },
-                    "response": {"status": 200}
-                },
-                {
-                    "request": {
-                        "method": "POST",
-                        "url": "https://app.example/broken-mp",
-                        "postData": {
-                            "mimeType": "multipart/form-data; boundary=\"missing-delim\"",
-                            "text": "unparseable multipart secret CanaryBroken77"
-                        }
-                    },
-                    "response": {"status": 200}
-                }
-            ]
-        }
-    }"#;
-
-    #[test]
-    fn scrubs_multipart_form_passwords_and_catches_unredacted_in_public_leak() -> Result<()> {
-        let scrubbed = scrub_json("multipart", MULTIPART_FORM_HAR)?;
-        let json = scrubbed.to_json_pretty()?;
-        for secret in [
-            "CanaryPass42",
-            "CanaryApiKey99",
-            "b64_password_canary",
-            "CanaryBroken77",
-            "canary",
-        ] {
-            assert!(!json.contains(secret), "leaked `{secret}` in:\n{json}");
-        }
-        assert!(json.contains("alice"), "non-secret field should remain:\n{json}");
-        assert_eq!(contains_secret_leak(&json), None);
-
-        let raw_mp = "--xyz\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nCanaryPass42\r\n--xyz--\r\n";
-        assert_eq!(contains_secret_leak(raw_mp), Some("multipart-secret-field"));
-        assert_eq!(contains_secret_leak(MULTIPART_FORM_HAR), Some("multipart-secret-field"));
-        Ok(())
     }
 
     #[test]
-    fn malformed_har_errors_never_leak_raw_field_values_and_reject_missing_entries() -> Result<()> {
-        let dir = TestDir::new("err-leak")?;
-
-        let cases = [
-            r#"{"log":{"entries":[{"request":{"cookies":"session=CanarySensitive42","method":"POST","url":"https://app.example/"},"response":{"status":200}}]}}"#,
-            r#"{"log":{"entries":[{"request":{"method":"POST","url":"https://app.example/"},"response":{"status":"CanarySensitive42"}}]}}"#,
-            r#"{"log":{}}"#,
-        ];
-        for (idx, body) in cases.iter().enumerate() {
-            let path = dir.join(format!("case-{idx}.har"));
-            std::fs::write(&path, body)?;
-            let err = scrub_file(&path, true)
-                .err()
-                .ok_or_else(|| anyhow::anyhow!("case {idx} must fail to parse"))?;
-            let rendered = format!("{err:#}");
-            assert!(!path.exists(), "raw malformed HAR must be deleted");
-            assert!(
-                !rendered.contains("CanarySensitive42") && !rendered.contains("session="),
-                "parse error leaked raw secret: {rendered}"
-            );
-            assert!(rendered.contains("parsing HAR for `case-"), "{rendered}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn url_userinfo_and_bare_fragment_token_record_secret_url_params() -> Result<()> {
-        let raw = r#"{
-            "log": {
-                "entries": [
-                    {
-                        "request": {"method": "GET", "url": "https://user:password@app.example/"},
-                        "response": {"status": 200}
-                    },
-                    {
-                        "request": {"method": "GET", "url": "https://app.example/#$TEST_TOKEN"},
-                        "response": {"status": 200}
-                    }
-                ]
-            }
-        }"#
-        .replace("$TEST_TOKEN", TEST_TOKEN);
-        let scrubbed = scrub_json("creds", &raw)?;
-        let json = scrubbed.to_json_pretty()?;
-        assert!(!json.contains("user:password"), "{json}");
-        assert!(!json.contains(TEST_TOKEN), "{json}");
-        assert!(json.contains("https://<redacted>@app.example/"), "{json}");
-        assert_eq!(scrubbed.secret_url_params_for(0), ["userinfo"]);
-        assert_eq!(scrubbed.secret_url_params_for(1), ["fragment"]);
-        assert_eq!(contains_secret_leak(&json), None);
-        Ok(())
-    }
-
-    #[test]
-    fn signed_url_credentials_are_redacted_and_blocked_by_public_leak() -> Result<()> {
+    fn detects_secret_url_params_also_when_they_are_encoded_or_after_a_hash() {
         let sig = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let raw = format!(
-            r#"{{"log":{{"entries":[
-                {{"request":{{"method":"GET","url":"https://other.example/export?X-Amz-Signature={sig}&X-Amz-Credential=demo-cred&X-Amz-Expires=60","headers":[{{"name":"X-Amz-Signature","value":"hdrsig99"}},{{"name":"X-Amz-Credential","value":"hdrcred99"}}]}},"response":{{"status":200,"content":{{"size":3500000}}}}}},
-                {{"request":{{"method":"GET","url":"https://storage.example/obj?X-Goog-Signature=gsig123&X-Goog-Credential=gcred456&AWSAccessKeyId=awskey789&GoogleAccessId=gacc012&Key-Pair-Id=kpid345&x-amz-sig=xsig678"}},"response":{{"status":200}}}}
-            ]}}}}"#
-        );
-        let scrubbed = scrub_json("signed", &raw)?;
-        let json = scrubbed.to_json_pretty()?;
-        for leaked in [
-            sig,
-            "demo-cred",
-            "hdrsig99",
-            "hdrcred99",
-            "gsig123",
-            "gcred456",
-            "awskey789",
-            "gacc012",
-            "kpid345",
-            "xsig678",
+        for url in [
+            &format!("https://other.example/export?X-Amz-Signature={sig}"),
+            "https://other.example/export?X-Amz-Credential=demo-cred",
+            "https://storage.example/obj?X-Goog-Signature=gsig123",
+            "https://app.example/?%74oken=query-canary",
+            "https://app.example/oauth/callback?code=demoAuthCode&state=ok",
+            "/oauth/callback?code=demoAuthCode",
+            r#"{"queryString": [{"name": "code", "value": "demoAuthCode"}]}"#,
+            "https://app.example/api/export?filter=%7B%22password%22%3A%22canary4%22%7D",
+            "https://app.example/api/export#/callback?code=canary5",
+            "https://app.example/home?ghp_SYNTHETIC_ONLY",
+            r#"{"queryString":[{"name":"ghp_SYNTHETIC_ONLY","value":""}]}"#,
         ] {
-            assert!(!json.contains(leaked), "leaked `{leaked}`:\n{json}");
+            assert_eq!(contains_secret_leak(url), Some("secret-url-param"), "{url}");
         }
-        assert!(json.contains("X-Amz-Expires=60"), "non-secret TTL preserved:\n{json}");
-        assert_eq!(
-            scrubbed.secret_url_params_for(0),
-            ["X-Amz-Credential", "X-Amz-Signature"]
-        );
-        assert_eq!(contains_secret_leak(&json), None);
-        assert_eq!(
-            contains_secret_leak(&format!("https://other.example/export?X-Amz-Signature={sig}")),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak("https://other.example/export?X-Amz-Credential=demo-cred"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak("https://storage.example/obj?X-Goog-Signature=gsig123"),
-            Some("secret-url-param")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn scrubs_multiline_and_comma_joined_set_cookie_headers_and_catches_unredacted_second_cookie() -> Result<()> {
-        let raw = r#"{
-            "log": {
-                "version": "1.2",
-                "entries": [{
-                    "request": {
-                        "method": "GET",
-                        "url": "https://app.example/login",
-                        "headers": [
-                            {"name": "Cookie", "value": "sid=reqSec1\ncsrft=reqSec2"}
-                        ]
-                    },
-                    "response": {
-                        "status": 200,
-                        "headers": [
-                            {"name": "Set-Cookie", "value": "sid=firstCookieSecret; Path=/; HttpOnly\ncsrf=secondCookieSecret; Path=/; extra=extraAttrSecret"},
-                            {"name": "Set-Cookie", "value": "a=thirdCookieSecret; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; Secure; HttpOnly; SameSite=Lax, b=fourthCookieSecret; Path=/"}
-                        ],
-                        "content": {"size": 20}
-                    }
-                }]
-            }
-        }"#;
-        let scrubbed = scrub_json("cookies", raw)?;
-        let json = scrubbed.to_json_pretty()?;
-        for secret in [
-            "reqSec1",
-            "reqSec2",
-            "firstCookieSecret",
-            "secondCookieSecret",
-            "extraAttrSecret",
-            "thirdCookieSecret",
-            "fourthCookieSecret",
-        ] {
-            assert!(!json.contains(secret), "leaked `{secret}` in:\n{json}");
-        }
-        assert!(
-            json.contains("sid=<redacted>; Path=/; HttpOnly\\ncsrf=<redacted>; Path=/; extra=<redacted>"),
-            "{json}"
-        );
-        assert!(
-            json.contains(
-                "a=<redacted>; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; Secure; HttpOnly; SameSite=Lax\\nb=<redacted>; Path=/"
-            ),
-            "{json}"
-        );
-        assert_eq!(contains_secret_leak(&json), None);
-
-        let leaked_json =
-            r#"{"name": "Set-Cookie", "value": "sid=<redacted>; Path=/; HttpOnly\ncsrf=secondCookieSecret; Path=/"}"#;
-        assert_eq!(contains_secret_leak(leaked_json), Some("cookie-header"));
-        let leaked_raw = "Set-Cookie: sid=<redacted>; Path=/, csrf=secondCookieSecret; Path=/";
-        assert_eq!(contains_secret_leak(leaked_raw), Some("cookie-header"));
-        Ok(())
-    }
-
-    #[test]
-    fn scrubs_oauth_authorization_codes_and_blocks_them_in_public_leak() -> Result<()> {
-        let raw = r#"{
-            "log": {
-                "version": "1.2",
-                "entries": [{
-                    "request": {
-                        "method": "GET",
-                        "url": "https://app.example/oauth/callback?code=demoAuthCode&code_verifier=demoPkceVerifier&state=ok&status_code=200",
-                        "headers": [
-                            {"name": "Referer", "value": "https://idp.example/authorize?%63ode=encAuthCode"}
-                        ],
-                        "queryString": [
-                            {"name": "code", "value": "demoAuthCode"},
-                            {"name": "code_verifier", "value": "demoPkceVerifier"},
-                            {"name": "state", "value": "ok"},
-                            {"name": "status_code", "value": "200"}
-                        ]
-                    },
-                    "response": {
-                        "status": 302,
-                        "headers": [
-                            {"name": "Location", "value": "https://app.example/done#code=fragAuthCode&state=ok"}
-                        ],
-                        "content": {"size": 10}
-                    }
-                }]
-            }
-        }"#;
-        let scrubbed = scrub_json("oauth", raw)?;
-        let json = scrubbed.to_json_pretty()?;
-        for secret in ["demoAuthCode", "demoPkceVerifier", "encAuthCode", "fragAuthCode"] {
-            assert!(!json.contains(secret), "leaked `{secret}` in:\n{json}");
-        }
-        assert!(json.contains("state=ok"), "non-secret state preserved:\n{json}");
-        assert!(
-            json.contains("status_code=200"),
-            "non-secret status_code preserved:\n{json}"
-        );
-        assert_eq!(scrubbed.secret_url_params_for(0), ["code", "code_verifier"]);
-        assert_eq!(contains_secret_leak(&json), None);
-
-        assert_eq!(
-            contains_secret_leak("https://app.example/oauth/callback?code=demoAuthCode&state=ok"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak("/oauth/callback?code=demoAuthCode"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"{"queryString": [{"name": "code", "value": "demoAuthCode"}]}"#),
-            Some("secret-url-param")
-        );
         assert_eq!(
             contains_secret_leak("https://app.example/oauth/callback?code=<redacted>&state=ok&status_code=200"),
             None
         );
-        Ok(())
-    }
-
-    #[test]
-    fn scrubs_truncated_json_and_json_encoded_string_passwords_fail_closed() -> Result<()> {
-        let raw = r#"{
-            "log": {
-                "version": "1.2",
-                "entries": [
-                    {
-                        "request": {
-                            "method": "POST",
-                            "url": "https://app.example/login",
-                            "postData": { "mimeType": "application/json", "text": "{\"password\":\"canary1" }
-                        },
-                        "response": { "status": 400, "content": { "mimeType": "application/json", "text": "{\"secret\":\"canary2" } }
-                    },
-                    {
-                        "request": {
-                            "method": "POST",
-                            "url": "https://app.example/nested",
-                            "postData": {
-                                "mimeType": "application/json",
-                                "text": "\"{\\\"password\\\":\\\"canary3\\\"}\""
-                            }
-                        },
-                        "response": {
-                            "status": 200,
-                            "content": {
-                                "mimeType": "application/json",
-                                "text": "{\"payload\":\"{\\\"password\\\":\\\"canary4\\\"}\",\"cut\":\"{\\\"password\\\":\\\"canary5\"}"
-                            }
-                        }
-                    },
-                    {
-                        "request": {
-                            "method": "POST",
-                            "url": "https://app.example/plain-cut",
-                            "postData": { "mimeType": "", "text": "\"{\\\"password\\\":\\\"canary6" }
-                        },
-                        "response": { "status": 200, "content": { "size": 0 } }
-                    }
-                ]
-            }
-        }"#;
-        let scrubbed = scrub_json("json-bodies", raw)?;
-        let json = scrubbed.to_json_pretty()?;
-        for canary in ["canary1", "canary2", "canary3", "canary4", "canary5", "canary6"] {
-            assert!(!json.contains(canary), "leaked `{canary}` in:\n{json}");
-        }
-        assert_eq!(contains_secret_leak(&json), None);
-        assert_eq!(
-            contains_secret_leak(r#"{"postData":{"text":"{\"password\":\"canary1"}}"#),
-            Some("json-secret-field")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"{"postData":{"text":"\"{\\\"password\\\":\\\"canary3\\\"}\""}}"#),
-            Some("json-secret-field")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn scrubs_percent_encoded_json_query_and_spa_hash_fragment_secrets() -> Result<()> {
-        let raw = r#"{
-            "log": {
-                "version": "1.2",
-                "entries": [{
-                    "request": {
-                        "method": "GET",
-                        "url": "https://app.example/api/export?filter=%7B%22password%22%3A%22canary4%22%7D&cut=%7B%22password%22%3A%22canary6&safe=%7B%22page%22%3A1%7D&cursor=YWJjZA==#/callback?code=canary5&state=ok",
-                        "queryString": [
-                            {"name": "filter", "value": "%7B%22password%22%3A%22canary4%22%7D"},
-                            {"name": "safe", "value": "%7B%22page%22%3A1%7D"},
-                            {"name": "cursor", "value": "YWJjZA=="}
-                        ],
-                        "headers": [
-                            {"name": "Referer", "value": "https://app.example/app#/callback?filter=%7B%22password%22%3A%22canary7%22%7D"}
-                        ]
-                    },
-                    "response": {
-                        "status": 302,
-                        "headers": [
-                            {"name": "Location", "value": "https://app.example/done#%7B%22password%22%3A%22canary8%22%7D"}
-                        ],
-                        "content": { "size": 10 }
-                    }
-                }]
-            }
-        }"#;
-        let scrubbed = scrub_json("encoded-query", raw)?;
-        let json = scrubbed.to_json_pretty()?;
-        for canary in ["canary4", "canary5", "canary6", "canary7", "canary8"] {
-            assert!(!json.contains(canary), "leaked `{canary}` in:\n{json}");
-        }
-        assert!(
-            json.contains("safe=%7B%22page%22%3A1%7D"),
-            "harmless JSON param kept:\n{json}"
-        );
-        assert!(json.contains("cursor=YWJjZA=="), "base64 padding kept:\n{json}");
-        assert_eq!(scrubbed.secret_url_params_for(0), ["code", "cut", "filter"]);
-        assert_eq!(contains_secret_leak(&json), None);
-        assert_eq!(
-            contains_secret_leak("https://app.example/api/export?filter=%7B%22password%22%3A%22canary4%22%7D"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak("https://app.example/api/export#/callback?code=canary5"),
-            Some("secret-url-param")
-        );
-        Ok(())
-    }
-
-    const UNSUPPORTED_BODIES_AND_SESSION_HEADERS_HAR: &str = r#"{
-        "log": {
-            "version": "1.2",
-            "entries": [
-                {
-                    "startedDateTime": "2026-12-20T10:00:00.000Z",
-                    "time": 42.0,
-                    "request": {
-                        "method": "POST",
-                        "url": "https://app.example/login",
-                        "headers": [
-                            {"name": "X-Session-Id", "value": "sessionCanary"},
-                            {"name": "Session-Id", "value": "sessionCanary2"},
-                            {"name": "Mcp-Session-Id", "value": "sessionCanary3"},
-                            {"name": "X-SID", "value": "sidCanary"},
-                            {"name": "X-CSRF", "value": "csrfHdrCanary"},
-                            {"name": "X-Auth", "value": "authHdrCanary"},
-                            {"name": "X-Amz-Sig", "value": "sigHdrCanary"},
-                            {"name": "Content-Type", "value": "application/xml"},
-                            {"name": "X-Request-Id", "value": "req-keep-123"},
-                            {"name": "Sec-WebSocket-Key", "value": "dGhlIHNhbXBsZSBub25jZQ=="}
-                        ],
-                        "postData": {
-                            "mimeType": "application/xml",
-                            "text": "<login><password>xmlCanary</password></login>"
-                        }
-                    },
-                    "response": {
-                        "status": 200,
-                        "headers": [
-                            {"name": "Access-Control-Allow-Credentials", "value": "true"},
-                            {"name": "X-Session-Token", "value": "respSessionCanary"}
-                        ],
-                        "content": {
-                            "size": 90,
-                            "mimeType": "text/html",
-                            "text": "<input type=\"hidden\" name=\"csrf_token\" value=\"htmlCanary\">"
-                        }
-                    }
-                },
-                {
-                    "startedDateTime": "2026-12-20T10:00:01.000Z",
-                    "time": 20.0,
-                    "request": {
-                        "method": "POST",
-                        "url": "https://app.example/soap",
-                        "postData": {
-                            "mimeType": "text/yaml",
-                            "text": "password: yamlCanary\nuser: alice\n"
-                        }
-                    },
-                    "response": {
-                        "status": 200,
-                        "content": {
-                            "size": 60,
-                            "mimeType": "application/graphql",
-                            "text": "mutation { login(password: \"gqlCanary\") { token } }"
-                        }
-                    }
-                },
-                {
-                    "startedDateTime": "2026-12-20T10:00:02.000Z",
-                    "time": 15.0,
-                    "request": {
-                        "method": "POST",
-                        "url": "https://app.example/untyped",
-                        "postData": {
-                            "mimeType": "",
-                            "text": "<login><password>untypedXmlCanary</password></login>"
-                        }
-                    },
-                    "response": {
-                        "status": 200,
-                        "content": {
-                            "size": 50,
-                            "mimeType": "application/json",
-                            "text": "{\"markup\":\"<login><password>jsonXmlCanary</password></login>\",\"ok\":true}"
-                        }
-                    }
-                }
-            ]
-        }
-    }"#;
-
-    #[test]
-    fn redacts_unsupported_structured_bodies_and_session_headers() -> Result<()> {
-        let scrubbed = scrub_json("xml-session", UNSUPPORTED_BODIES_AND_SESSION_HEADERS_HAR)?;
-        let json = scrubbed.to_json_pretty()?;
-        for canary in [
-            "sessionCanary",
-            "sessionCanary2",
-            "sessionCanary3",
-            "sidCanary",
-            "csrfHdrCanary",
-            "authHdrCanary",
-            "sigHdrCanary",
-            "respSessionCanary",
-            "xmlCanary",
-            "htmlCanary",
-            "yamlCanary",
-            "gqlCanary",
-            "untypedXmlCanary",
-            "jsonXmlCanary",
-        ] {
-            assert!(!json.contains(canary), "leaked `{canary}` in:\n{json}");
-        }
-        assert!(json.contains("req-keep-123"), "benign X-Request-Id lost:\n{json}");
-        assert!(json.contains("dGhlIHNhbXBsZSBub25jZQ=="), "Sec-WebSocket-Key lost");
-        assert!(json.contains("Access-Control-Allow-Credentials"), "CORS header lost");
-        assert!(json.contains(r#"\"ok\":true"#), "benign JSON field lost:\n{json}");
-        assert_eq!(contains_secret_leak(&json), None);
-
-        assert_eq!(
-            contains_secret_leak(r#"{"headers":[{"name":"X-Session-Id","value":"sessionCanary"}]}"#),
-            Some("secret-header")
-        );
-        assert_eq!(
-            contains_secret_leak("X-Session-Id: sessionCanary"),
-            Some("secret-header")
-        );
-        assert_eq!(
-            contains_secret_leak("<login><password>xmlCanary</password></login>"),
-            Some("xml-secret-field")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"<input type="hidden" name="csrf_token" value="htmlCanary">"#),
-            Some("html-secret-field")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"{"text":"<login><password>xmlCanary</password></login>"}"#),
-            Some("xml-secret-field")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn bare_query_tokens_redact_names_in_url_query_string_and_use_safe_label() -> Result<()> {
-        let raw = r#"{
-            "log": {
-                "version": "1.2",
-                "entries": [{
-                    "request": {
-                        "method": "POST",
-                        "url": "https://app.example/home?ghp_SYNTHETIC_ONLY&ghp_SYNTHETIC_KV=val1&%67hp_SYNTHETIC_ENC&<login><password>xmlQueryCanary</password></login>&page=2",
-                        "queryString": [
-                            {"name": "ghp_SYNTHETIC_ONLY", "value": ""},
-                            {"name": "ghp_SYNTHETIC_KV", "value": "val1"},
-                            {"name": "%67hp_SYNTHETIC_ENC", "value": ""},
-                            {"name": "page", "value": "2"}
-                        ],
-                        "postData": {
-                            "mimeType": "application/x-www-form-urlencoded",
-                            "params": [{"name": "ghp_SYNTHETIC_POST", "value": ""}]
-                        }
-                    },
-                    "response": {"status": 200, "content": {"size": 0}}
-                }]
-            }
-        }"#;
-        let scrubbed = scrub_json("home", raw)?;
-        let json = scrubbed.to_json_pretty()?;
-        for secret in [
-            "ghp_SYNTHETIC_ONLY",
-            "ghp_SYNTHETIC_KV",
-            "ghp_SYNTHETIC_ENC",
-            "%67hp_SYNTHETIC_ENC",
-            "xmlQueryCanary",
-            "ghp_SYNTHETIC_POST",
-        ] {
-            assert!(!json.contains(secret), "leaked `{secret}` in:\n{json}");
-        }
-        assert!(json.contains("page=2"), "benign param lost:\n{json}");
-        assert_eq!(scrubbed.secret_url_params_for(0), ["query"]);
-        assert_eq!(contains_secret_leak(&json), None);
         assert!(is_secret_or_redacted_pair(REDACTED, ""));
         assert!(is_secret_or_redacted_pair("ghp_SYNTHETIC_ONLY", ""));
-        assert_eq!(
-            contains_secret_leak("https://app.example/home?ghp_SYNTHETIC_ONLY"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"{"queryString":[{"name":"ghp_SYNTHETIC_ONLY","value":""}]}"#),
-            Some("secret-url-param")
-        );
-        Ok(())
     }
 
-    const UNDERSCORE_AND_PASSWORD_VARIANTS_HAR: &str = r#"{
-        "log": {
-            "version": "1.2",
-            "entries": [{
-                "request": {
-                    "method": "POST",
-                    "url": "https://app.example/reset?password1=exampleOnly123&password2=exampleOnly456&password_confirmation=exampleOnly789&page=1",
-                    "headers": [
-                        {"name": "X_API_KEY", "value": "sampleApiKey123"},
-                        {"name": "X_PRIVATE_KEY", "value": "samplePrivKey123"},
-                        {"name": "X-Request-Id", "value": "req-keep-42"}
-                    ],
-                    "queryString": [
-                        {"name": "password1", "value": "exampleOnly123"},
-                        {"name": "password2", "value": "exampleOnly456"},
-                        {"name": "password_confirmation", "value": "exampleOnly789"},
-                        {"name": "page", "value": "1"}
-                    ],
-                    "cookies": [
-                        {"name": "sid", "value": "reqCookieVal", "path": "/oauth/token=reqPathSecret123"}
-                    ],
-                    "postData": {
-                        "mimeType": "application/json",
-                        "text": "{\"password1\":\"bodyPass1\",\"password2\":\"bodyPass2\",\"password_confirmation\":\"bodyPassConfirm\",\"pwd1\":\"bodyPwd1\",\"pass_confirm\":\"bodyPassConf\",\"ok\":true}"
-                    }
-                },
-                "response": {
-                    "status": 200,
-                    "headers": [
-                        {"name": "API_KEY", "value": "respApiKey123"}
-                    ],
-                    "cookies": [
-                        {
-                            "name": "session",
-                            "value": "respCookieVal",
-                            "path": "/oauth/token=samplePath123",
-                            "domain": "app.example",
-                            "sameSite": "Lax"
-                        },
-                        {
-                            "name": "prefs",
-                            "value": "dark",
-                            "path": "/app"
-                        }
-                    ],
-                    "content": {"size": 10}
-                }
-            }]
+    #[test]
+    fn detects_passwords_in_truncated_json_and_json_encoded_strings() {
+        for text in [
+            r#"{"postData":{"text":"{\"password\":\"canary1"}}"#,
+            r#"{"postData":{"text":"\"{\\\"password\\\":\\\"canary3\\\"}\""}}"#,
+        ] {
+            assert_eq!(contains_secret_leak(text), Some("json-secret-field"), "{text}");
         }
-    }"#;
+    }
 
     #[test]
-    fn scrubs_underscore_headers_password_variants_and_structured_cookie_paths() -> Result<()> {
-        let dir = TestDir::new("r18-scrub")?;
-        let path = dir.join("reset.har");
-        std::fs::write(&path, UNDERSCORE_AND_PASSWORD_VARIANTS_HAR)?;
-
-        let scrubbed = scrub_file(&path, true)?;
-        let saved = std::fs::read_to_string(&path)?;
-
-        for secret in [
-            "exampleOnly123",
-            "exampleOnly456",
-            "exampleOnly789",
-            "sampleApiKey123",
-            "samplePrivKey123",
-            "respApiKey123",
-            "reqCookieVal",
-            "reqPathSecret123",
-            "respCookieVal",
-            "samplePath123",
-            "bodyPass1",
-            "bodyPass2",
-            "bodyPassConfirm",
-            "bodyPwd1",
-            "bodyPassConf",
+    fn detects_session_headers_and_secrets_in_markup() {
+        for (text, kind) in [
+            (
+                r#"{"headers":[{"name":"X-Session-Id","value":"sessionCanary"}]}"#,
+                "secret-header",
+            ),
+            ("X-Session-Id: sessionCanary", "secret-header"),
+            ("<login><password>xmlCanary</password></login>", "xml-secret-field"),
+            (
+                r#"<input type="hidden" name="csrf_token" value="htmlCanary">"#,
+                "html-secret-field",
+            ),
+            (
+                r#"{"text":"<login><password>xmlCanary</password></login>"}"#,
+                "xml-secret-field",
+            ),
+            (
+                r#"{"mimeType":"text/html","text":"<input type=\"hidden\" name=\"csrf_token\" value=\"htmlCanary\">"}"#,
+                "html-secret-field",
+            ),
         ] {
-            assert!(!saved.contains(secret), "saved HAR leaked `{secret}`:\n{saved}");
+            assert_eq!(contains_secret_leak(text), Some(kind), "{text}");
         }
-        assert!(saved.contains("page=1"), "benign query param lost:\n{saved}");
-        assert!(saved.contains("req-keep-42"), "benign header lost:\n{saved}");
-        assert!(saved.contains(r#""path": "/oauth/token=<redacted>""#), "{saved}");
-        assert!(saved.contains(r#""path": "/app""#), "benign cookie path lost:\n{saved}");
-        assert_eq!(
-            scrubbed.secret_url_params_for(0),
-            ["password1", "password2", "password_confirmation"]
-        );
-        assert_eq!(contains_secret_leak(&saved), None);
-        Ok(())
     }
 
     #[test]
@@ -3686,58 +1829,6 @@ mod tests {
             ),
             Some("secret-url-param")
         );
-    }
-
-    const NESTED_PARAMS_AND_JSON_PAIRS_HAR: &str = r#"{
-        "log": {
-            "version": "1.2",
-            "entries": [{
-                "request": {
-                    "method": "GET",
-                    "url": "https://app.example/data?account%5Bsid%5D=syntheticSession123&users%5B0%5D%5Bsession%5D=syntheticSess456&auth.code=syntheticCode789&filter%5Bstatus_code%5D=200&page=1",
-                    "queryString": [
-                        {"name": "account[sid]", "value": "syntheticSession123"},
-                        {"name": "users[0][session]", "value": "syntheticSess456"},
-                        {"name": "auth.code", "value": "syntheticCode789"},
-                        {"name": "filter[status_code]", "value": "200"},
-                        {"name": "page", "value": "1"}
-                    ]
-                },
-                "response": {
-                    "status": 200,
-                    "content": {
-                        "size": 128,
-                        "mimeType": "application/json",
-                        "text": "[{\"name\":\"password\",\"value\":\"syntheticPassword123\"},{\"name\":\"password\",\"type\":\"hidden\",\"value\":\"syntheticHiddenPass456\"},{\"key\":\"account[sid]\",\"value\":\"syntheticPairSid789\"},{\"name\":\"username\",\"value\":\"alice\"}]"
-                    }
-                }
-            }]
-        }
-    }"#;
-
-    #[test]
-    fn scrubs_nested_param_names_and_json_name_value_pairs() -> Result<()> {
-        let scrubbed = scrub_json("nested", NESTED_PARAMS_AND_JSON_PAIRS_HAR)?;
-        let json = scrubbed.to_json_pretty()?;
-        for secret in [
-            "syntheticSession123",
-            "syntheticSess456",
-            "syntheticCode789",
-            "syntheticPassword123",
-            "syntheticHiddenPass456",
-            "syntheticPairSid789",
-        ] {
-            assert!(!json.contains(secret), "leaked `{secret}` in:\n{json}");
-        }
-        assert!(json.contains("filter%5Bstatus_code%5D=200"), "{json}");
-        assert!(json.contains("page=1"), "{json}");
-        assert!(json.contains("alice"), "benign JSON pair value lost:\n{json}");
-        assert_eq!(
-            scrubbed.secret_url_params_for(0),
-            ["account[sid]", "auth.code", "users[0][session]"]
-        );
-        assert_eq!(contains_secret_leak(&json), None);
-        Ok(())
     }
 
     #[test]
@@ -3778,77 +1869,6 @@ mod tests {
         );
     }
 
-    const JSON_KEYS_AND_TUPLES_HAR: &str = r#"{
-        "log": {
-            "version": "1.2",
-            "entries": [{
-                "request": {
-                    "method": "POST",
-                    "url": "https://app.example/batch",
-                    "postData": {
-                        "mimeType": "application/json",
-                        "text": "{\"urls\":{\"https://app.example/cb?token=keyUrlTok111&page=1\":{\"status\":200},\"https://keyUser:keyPass@app.example/items\":{\"ok\":true},\"/reset/$TEST_TOKEN?api_key=keyRelApi222\":{\"ok\":true},\"https://app.example/frag#access_token=keyFrag333\":1,\"https://app.example/clean?page=2\":{\"keep\":\"benign-url-val\"}},\"headers\":[[\"Authorization\",\"rawTupleAuth444\"],[\"X-Api-Key\",\"rawTupleApiKey555\"],[\"Proxy-Authorization\",\"Basic dXNlcjpwYXNz\"],[\"Cookie\",\"sid=rawTupleCookie666\"],[\"Set-Cookie\",\"sid=rawTupleSetCookie777; Path=/\"],[\"password\",\"rawTuplePass888\"],[\"account[sid]\",\"rawTupleNestedSid999\"],[\"token\",null],[\"Location\",\"https://app.example/next?token=tupleLocTok000&page=3\"],[\"X-Request-Id\",\"req-tuple-keep-42\"],[\"Access-Control-Allow-Origin\",\"*\"]]}"
-                    }
-                },
-                "response": {
-                    "status": 200,
-                    "content": {
-                        "size": 64,
-                        "mimeType": "application/json",
-                        "text": "{\"GET https://respUser:respPass@app.example/me?token=respKeyTok123\":\"ok\",\"pairs\":[[\"Authorization\",\"Bearer respTupleBearer456\"],[\"$TEST_TOKEN\",\"respTupleSecretLabel789\"]]}"
-                    }
-                }
-            }]
-        }
-    }"#;
-
-    #[test]
-    fn scrubs_json_object_key_urls_and_two_element_credential_tuples_in_retained_har() -> Result<()> {
-        let raw = JSON_KEYS_AND_TUPLES_HAR.replace("$TEST_TOKEN", TEST_TOKEN);
-        let dir = TestDir::new("json-key-tuple")?;
-        let path = dir.join("batch.har");
-        std::fs::write(&path, &raw)?;
-
-        let _scrubbed = scrub_file(&path, true)?;
-        let saved = std::fs::read_to_string(&path)?;
-
-        for secret in [
-            "keyUrlTok111",
-            "keyUser:keyPass",
-            TEST_TOKEN,
-            "keyRelApi222",
-            "keyFrag333",
-            "rawTupleAuth444",
-            "rawTupleApiKey555",
-            "dXNlcjpwYXNz",
-            "rawTupleCookie666",
-            "rawTupleSetCookie777",
-            "rawTuplePass888",
-            "rawTupleNestedSid999",
-            "tupleLocTok000",
-            "respUser:respPass",
-            "respKeyTok123",
-            "respTupleBearer456",
-            "respTupleSecretLabel789",
-        ] {
-            assert!(!saved.contains(secret), "retained HAR leaked `{secret}`:\n{saved}");
-        }
-        assert!(
-            saved.contains("https://app.example/cb?token=<redacted>&page=1"),
-            "{saved}"
-        );
-        assert!(saved.contains("https://<redacted>@app.example/items"), "{saved}");
-        assert!(saved.contains("benign-url-val"), "benign key value lost:\n{saved}");
-        assert!(saved.contains("req-tuple-keep-42"), "benign tuple lost:\n{saved}");
-        assert!(saved.contains("Access-Control-Allow-Origin"), "{saved}");
-        assert!(
-            saved.contains("page=3"),
-            "benign query param in tuple URL lost:\n{saved}"
-        );
-        assert_eq!(contains_secret_leak(&saved), None);
-        Ok(())
-    }
-
     #[test]
     fn detects_json_object_key_url_and_two_element_tuple_leaks() {
         assert_eq!(
@@ -3883,5 +1903,50 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_nested_password_pair_in_a_string_is_detected() {
+        for text in [
+            r#"{"content":{"text":"[{\"name\":\"password\",\"value\":\"syntheticPassword123\"}]"}}"#,
+            r#"{"content":{"text":"[{\"name\":\"password\",\"type\":\"hidden\",\"value\":\"syntheticPassword123\"}]"}}"#,
+        ] {
+            assert!(contains_secret_leak(text).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn free_text_is_scrubbed_of_secrets_in_urls_and_a_scrubbed_url_stays_the_same() {
+        const SHORT: &str = "ghp_SYNTHETIC_ONLY";
+        let app = "https://app.example";
+        for (url, want) in [
+            (format!("{app}/open?next={SHORT}"), "/open?next=<redacted>"),
+            (format!("{app}/open?token=abc&page=1"), "/open?token=<redacted>&page=1"),
+            (format!("{app}/open?{SHORT}"), "/open?<redacted>"),
+            (format!("{app}/open?{SHORT}=1"), "/open?<redacted>=<redacted>"),
+            (format!("{app}/open#{SHORT}"), "/open#<redacted>"),
+            (format!("{app}/open#next={SHORT}"), "/open#next=<redacted>"),
+            (format!("{app}/open#{SHORT}=1"), "/open#<redacted>"),
+            (format!("{app}/open/{SHORT}/rows"), "/open/<redacted>/rows"),
+            (format!("{app}/open/rows;{SHORT}"), "/open/rows;<redacted>"),
+            (format!("{app}/open/id:{SHORT}"), "/open/id:<redacted>"),
+            (format!("{app}/open/next={SHORT}"), "/open/next=<redacted>"),
+            (
+                format!("{app}/app#/callback?code=abc"),
+                "/app#/callback?code=<redacted>",
+            ),
+            (format!("{app}/open?page=2"), "/open?page=2"),
+        ] {
+            let once = scrub_free_text(&format!("went to {url} twice"));
+            assert_eq!(once, format!("went to {app}{want} twice"));
+            let scrubbed = scrub_url_string(&url);
+            assert_eq!(contains_secret_leak(&scrubbed), None, "{scrubbed}");
+            assert_eq!(scrub_url_string(&scrubbed), scrubbed);
+        }
+        assert_eq!(
+            scrub_free_text("https://me:pass@app.example/open"),
+            "https://<redacted>@app.example/open"
+        );
+        assert_eq!(scrub_free_text("/cb?token=abc&page=1"), "/cb?token=<redacted>&page=1");
     }
 }

@@ -1,6 +1,5 @@
 use crate::config::{ProviderKind, RepoConfig};
 use crate::db::StoreAccess;
-use crate::har::PUBLIC_FINDING_ASK_KIND;
 use crate::model::AskRecord;
 use anyhow::Result;
 use drover_har::redact::{prose_secret_leak, redact_lines};
@@ -8,6 +7,7 @@ use drover_leakscan::scan_labeled_texts;
 use serde_json::json;
 
 const EVENT_HELD: &str = "text-held";
+const PUBLIC_FINDING_ASK_KIND: &str = "security-finding";
 const SECURITY_WORDS: [&str; 16] = [
     "credentials",
     "csrf",

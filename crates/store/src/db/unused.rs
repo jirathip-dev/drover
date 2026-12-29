@@ -14,8 +14,6 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS unused_lanes (
 /// A lane that started for an issue but got no work, and that Shed could not close.
 pub struct UnusedLane<'a> {
     pub name: &'a str,
-    /// The checkout to clear of captures once the lane is gone, or empty.
-    pub cwd: String,
     /// The stage the spawn claimed, and the stage and waiting text from before.
     pub claimed: IssueStage,
     pub back_to: (IssueStage, Option<String>),
@@ -28,15 +26,13 @@ pub struct UnusedLane<'a> {
 pub struct KeptLane {
     pub lane: String,
     pub issue: u64,
-    /// The checkout to clear of captures once the lane is gone, or empty.
-    pub cwd: String,
 }
 
-fn track(entry: &mut QueueEntry, lane: &str, cwd: String, (stage, waiting): (IssueStage, Option<String>)) {
+fn track(entry: &mut QueueEntry, lane: &str, (stage, waiting): (IssueStage, Option<String>)) {
     entry.lane = Some(lane.into());
     entry.workflow.stopping = Some(LaneStop {
         lane: lane.into(),
-        cwd,
+        cwd: String::new(),
         why: StopReason::Unused { stage, waiting },
     });
     entry.waiting = Some("closing a lane that got no work".into());
@@ -53,10 +49,10 @@ impl Store {
                 } else {
                     (entry.stage, entry.waiting.clone())
                 };
-                track(&mut entry, lane.name, lane.cwd, back_to);
+                track(&mut entry, lane.name, back_to);
                 s.queue_upsert(&entry)?;
             } else {
-                s.keep_unused(repo, issue, lane.name, &lane.cwd)?;
+                s.keep_unused(repo, issue, lane.name)?;
             }
             let data = json!({"lane": lane.name, "note": lane.note});
             s.append_event(repo, Some(issue), "lane-unclosed", actor, &data)?;
@@ -64,10 +60,10 @@ impl Store {
         })
     }
 
-    fn keep_unused(&self, repo: &str, issue: u64, lane: &str, cwd: &str) -> Result<()> {
+    fn keep_unused(&self, repo: &str, issue: u64, lane: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO unused_lanes (lane, repo, issue, cwd) VALUES (?1, ?2, ?3, ?4)",
-            params![lane, repo, i64::try_from(issue)?, cwd],
+            "INSERT OR REPLACE INTO unused_lanes (lane, repo, issue, cwd) VALUES (?1, ?2, ?3, '')",
+            params![lane, repo, i64::try_from(issue)?],
         )?;
         Ok(())
     }
@@ -77,8 +73,7 @@ impl Store {
         let Some(stop) = entry.as_ref().and_then(QueueEntry::stopping) else {
             return Ok(());
         };
-        let captures = stop.lane.ends_with("-verify");
-        self.keep_unused(repo, issue, &stop.lane, if captures { &stop.cwd } else { "" })
+        self.keep_unused(repo, issue, &stop.lane)
     }
 
     /// The lanes to close that no entry tracks. An issue that is queued again without a lane first gets its own back.
@@ -94,7 +89,7 @@ impl Store {
                     s.forget_unused(&kept.lane)?;
                 } else if let Some(mut entry) = entry.filter(|e| e.lane.is_none()) {
                     let back_to = (entry.stage, entry.waiting.clone());
-                    track(&mut entry, &kept.lane, kept.cwd, back_to);
+                    track(&mut entry, &kept.lane, back_to);
                     s.queue_upsert(&entry)?;
                     s.forget_unused(&kept.lane)?;
                 } else {
@@ -108,12 +103,12 @@ impl Store {
     fn kept_lanes(&self, repo: &str) -> Result<Vec<KeptLane>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT lane, issue, cwd FROM unused_lanes WHERE repo = ?1 ORDER BY lane")?;
-        let rows = stmt.query_map(params![repo], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get(2)?)))?;
+            .prepare_cached("SELECT lane, issue FROM unused_lanes WHERE repo = ?1 ORDER BY lane")?;
+        let rows = stmt.query_map(params![repo], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)))?;
         rows.map(|row| {
-            let (lane, issue, cwd) = row?;
+            let (lane, issue) = row?;
             let issue = u64::try_from(issue)?;
-            Ok(KeptLane { lane, issue, cwd })
+            Ok(KeptLane { lane, issue })
         })
         .collect()
     }
@@ -132,10 +127,9 @@ mod tests {
     use crate::test_support::queue_entry;
     use anyhow::anyhow;
 
-    fn track(store: &Store, name: &str, cwd: &str, claimed: IssueStage) -> Result<()> {
+    fn track(store: &Store, name: &str, claimed: IssueStage) -> Result<()> {
         let lane = UnusedLane {
             name,
-            cwd: cwd.into(),
             claimed,
             back_to: (IssueStage::Checking, Some("disk".into())),
             note: "busy".into(),
@@ -155,7 +149,7 @@ mod tests {
             let mut entry = queue_entry("demo", 1, 1, now);
             entry.waiting = Some("owner".into());
             store.queue_upsert(&entry)?;
-            track(&store, "fix", "/tmp/x", IssueStage::Fix)?;
+            track(&store, "fix", IssueStage::Fix)?;
             let kept = store.queue_get("demo", 1)?.ok_or_else(|| anyhow!("gone"))?;
             assert_eq!((kept.stage, kept.lane.as_deref()), (now, Some("fix")));
             let (stage, waiting) = back;
@@ -169,13 +163,12 @@ mod tests {
 
     #[test]
     fn issue_148_a_lane_whose_issue_left_the_queue_is_kept_until_it_is_forgotten() -> Result<()> {
-        for (name, cwd) in [("drv-demo-1-verify", "/tmp/x"), ("drv-demo-1-impl", "")] {
+        for name in ["drv-demo-1-verify", "drv-demo-1-impl"] {
             let store = Store::open_memory()?;
-            track(&store, name, cwd, IssueStage::Verify)?;
+            track(&store, name, IssueStage::Verify)?;
             let kept = vec![KeptLane {
                 lane: name.into(),
                 issue: 1,
-                cwd: cwd.into(),
             }];
             assert_eq!(store.unused_lanes("demo")?, kept);
             assert_eq!(store.unused_lanes("other")?, []);
@@ -183,7 +176,7 @@ mod tests {
             store.queue_upsert(&queue_entry("demo", 1, 1, IssueStage::Queued))?;
             assert_eq!(store.unused_lanes("demo")?, [], "its issue tracks it again");
             let entry = store.queue_get("demo", 1)?.ok_or_else(|| anyhow!("gone"))?;
-            assert_eq!(entry.stopping().map(|s| s.cwd.as_str()), Some(cwd));
+            assert_eq!(entry.stopping().map(|s| s.lane.as_str()), Some(name));
 
             assert!(store.queue_remove("demo", 1, "t")?);
             assert_eq!(store.unused_lanes("demo")?, kept, "a dequeue does not lose it");

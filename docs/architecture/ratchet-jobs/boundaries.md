@@ -2,7 +2,7 @@
 
 ## Modules
 
-The ratchet, HAR and setup modules are in `crates/ratchet/src/features/`, `needs.rs` and `jobs.rs` are in
+The ratchet and setup modules are in `crates/ratchet/src/features/`, `needs.rs` and `jobs.rs` are in
 `crates/base/src/`, and the doctor is in `crates/core/src/features/doctor/`.
 
 | Module | Owns | May call | Called by |
@@ -10,7 +10,6 @@ The ratchet, HAR and setup modules are in `crates/ratchet/src/features/`, `needs
 | `ratchet/recipe.rs` | language detection, `resolve` | `needs` (paths), the checkout's files | `jobs`, `ratchet/measure`, `setup_scan` (the optional recipe gap) |
 | `ratchet/measure.rs` | interleaved runs, medians, band | `runner` (the only process door), `gate_clock`, `heavy` | the `ratchet` check part, `jobs` (weekly head measure), `drover ratchet measure` |
 | `ratchet/link.rs` | `Idea: #N` and `Whole goal:` in the PR body → `Link`, `WholeGoal` | `events` (read `ratchet-filed`, lanes, merges) | `gate` (merge), the check part (which metrics), `turn done` (`RATCHET_AIM`) |
-| `har.rs` | parse, `scrub`, `numbers`, `findings` (pure but for reading the HAR folder) | `security::file` (filing), `signal` (public tracker) | `ratchet/measure` (network metrics), verify and explore ends (scan their HAR folder) |
 | `ratchet/verdict.rs` | `verdict(&Row) -> Verdict`, `Refusal` | nothing (pure; a proptest law in S1: monotone in head, symmetric in `Better`) | `gate` (merge), the check part |
 | `ratchet/store.rs` | `Held` projection, the `ratchet-*` events | `events` | `jobs`, `gate` (writes `ratchet-moved` at merge), `api` (read only) |
 | `ratchet/file.rs` | `drover ratchet file`, `place(&Share)` | `hygiene::file`, `queue`, `curator::propose` (removal), the ask path | `cli` |
@@ -26,7 +25,6 @@ Rules:
 - `jobs` never runs a tool's `setup --json` itself. The `setup` job's check is the `drover setup scan` command,
   so the job mechanism stays generic.
 - `ratchet/verdict` is pure and the only place a "worse" is decided; merge, check and the weekly run share it.
-- Nothing reads a HAR but through `har::Scrubbed`; a raw HAR is never kept, attached or counted.
 - Only `ratchet/store` writes `ratchet-*` events; only `setup_scan` writes `setup-scanned`.
 - No module reads `.drover/`, `.gatekeeper/` or `.agents/` by a literal path but through `needs::path`. A suite
   test enforces it.

@@ -1,8 +1,7 @@
 use crate::config::{Config, RepoConfig};
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
-use crate::ratchet::measure::NetworkAb;
-use crate::ratchet::recipe::{parse, Metric, Network, Resolved};
+use crate::ratchet::recipe::{parse, Metric, Resolved};
 use anyhow::Result;
 use std::collections::BTreeMap;
 
@@ -11,10 +10,8 @@ pub struct FakeLab {
     pub values: BTreeMap<String, (f64, f64)>,
     pub changed: Vec<String>,
     pub measured: Vec<String>,
-    /// Doors that fail: `"base"`, `"changed"`, `"network"`, and `"stopped"` for a stop during any measurement.
+    /// Doors that fail: `"base"`, `"changed"`, and `"stopped"` for a stop during any measurement.
     pub broken: Vec<&'static str>,
-    /// Optional pre-baked `[network]` A/B outcome for tests.
-    pub network_ab: Option<NetworkAb>,
     pub law_change: Option<LawListChange>,
 }
 
@@ -47,7 +44,6 @@ impl Lab for FakeLab {
                 Resolved::Recipe {
                     from: crate::ratchet::recipe::Source::Repo,
                     metrics: parsed.metrics,
-                    network: parsed.network.map(Box::new),
                 }
             }
             None => Resolved::Skip("no recipe".into()),
@@ -61,13 +57,6 @@ impl Lab for FakeLab {
         self.measure(metric.name.clone())?;
         let (b, h) = self.values.get(&metric.name).copied().unwrap_or((1.0, 1.0));
         Ok((vec![b], vec![h]))
-    }
-    fn ab_network(&mut self, job: &str, _net: &Network) -> Result<NetworkAb> {
-        self.measure(format!("{job}[network]"))?;
-        self.door("network")?;
-        self.network_ab
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("no network_ab configured"))
     }
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         Ok(self.law_change.clone())

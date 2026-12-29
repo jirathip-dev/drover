@@ -1012,31 +1012,6 @@ fn job_eviction_rechecks_git_after_claiming_the_worktree() -> Result<()> {
 }
 
 #[test]
-fn budget_trim_counts_sibling_captures_freed_with_a_checkout() -> Result<()> {
-    let tmp = crate::scratch::ScratchDir::new("disk-budget-har")?;
-    let mut cfg = disk_fixture(&tmp);
-    cfg.min_free_disk_gb = Some(0);
-    let older = managed_worktree(&cfg.work_dir, "demo", "issue-1")?;
-    let newer = managed_worktree(&cfg.work_dir, "demo", "issue-2")?;
-    let har = cfg.work_dir.join("demo/issue-1-har");
-    std::fs::create_dir_all(&har)?;
-    std::fs::write(har.join("capture.har"), vec![0_u8; 4 << 20])?;
-    set_mtime(&older, fake_now())?;
-    set_mtime(&newer, fake_now() + Duration::from_secs(60))?;
-    let store = Store::open_memory()?;
-    store.queue_add("demo", 1, None, None, "test")?;
-    store.queue_add("demo", 2, None, None, "test")?;
-    let budget = crate::disk::usage::dir_size_bytes(&cfg.work_dir).saturating_sub(2 << 20);
-    let svc = budget_service(cfg, store);
-    let report = svc.housekeep_with_budget_for_test("test", budget, &mut |_| {}, &mut |_| {})?;
-    assert_eq!(report.removed_worktrees.len(), 1, "{report:?}");
-    assert!(!older.exists() && !har.exists());
-    assert!(newer.exists(), "evicted past the budget");
-    assert!(report.bytes_after <= budget);
-    Ok(())
-}
-
-#[test]
 fn housekeeping_reports_the_disk_wait_from_the_final_free_space() -> Result<()> {
     let tmp = crate::scratch::ScratchDir::new("disk-settle")?;
     let now = fake_now();

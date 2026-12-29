@@ -1,4 +1,3 @@
-pub mod har;
 pub mod hotspots;
 pub mod lessons;
 pub mod ratchet;

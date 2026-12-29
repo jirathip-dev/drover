@@ -2,10 +2,7 @@ pub(super) mod repeat;
 
 use super::batch::BatchCheck;
 use super::remote::{scrubbed, where_ran, Finished, Remote, Repeat, Request};
-use super::{
-    file_har_findings_for_drive, record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess,
-    WorktreeManager,
-};
+use super::{record_failed_head, DriveReport, ExpectedPrState, RepoHost, Store, StoreAccess, WorktreeManager};
 use crate::check_runner::{Need, Offers, Runner, FELL_BACK, REST_HERE};
 use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
@@ -538,34 +535,13 @@ impl Check {
 
     fn deliver(
         &self,
-        cfg: &RepoConfig,
         store: StoreAccess<'_>,
-        host: &dyn RepoHost,
         outcome: &Outcome,
         actor: &str,
         opened: &mut Vec<AskRecord>,
         report: &mut DriveReport,
     ) -> Result<bool> {
         let part = self.part();
-        if !outcome.network_findings.is_empty() {
-            let delivered = file_har_findings_for_drive(
-                part.repo,
-                cfg,
-                store,
-                host,
-                &outcome.network_findings,
-                actor,
-                report,
-                opened,
-            );
-            if let Some(base) = outcome.network_base_sha.as_deref() {
-                store.with(|s| {
-                    crate::ratchet::store::record_network_findings_delivered(
-                        s, part.repo, part.issue, &self.head, base, &delivered, actor,
-                    )
-                })?;
-            }
-        }
         crate::ratchet::invariants::handle_check_law_change(store, &part, outcome, actor, opened, &mut report.actions)
     }
 
@@ -581,7 +557,7 @@ impl Check {
         report: &mut DriveReport,
     ) -> Result<()> {
         let law_waiting = match &result.ratchet {
-            Some(outcome) => self.deliver(cfg, store, host, outcome, actor, opened, report)?,
+            Some(outcome) => self.deliver(store, outcome, actor, opened, report)?,
             None => false,
         };
         let ResultAtHead {

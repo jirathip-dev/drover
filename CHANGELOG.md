@@ -486,6 +486,15 @@ All notable changes to this project are documented here. The format follows
   on either name fails config validation. Rename any custom job using those names, or move its measurement into
   `.drover/ratchet/<job>.toml`.
 
+### Removed
+
+- Drover no longer reads browser network captures (HAR files); no repo used this. Gone are the command
+  `drover ratchet har`, the `[network]` table of a `speed-app` recipe with its `net-requests`, `net-bytes`, `net-dupes`
+  and `net-slow` numbers, the variable `$DROVER_HAR_DIR`, the search for captures after a verify or second review, and
+  the `har-finding` event. A recipe that still has a `[network]` table is refused as invalid.
+  Capture folders beside a worktree (`<worktree>-har`) are no longer read or deleted. No saved data changes. The search
+  for secrets in text that is posted or sent stays as it is (#472).
+
 ## [0.1.0]
 
 The first version: a lean orchestrator that drives agent lanes from issue to merged pull request.

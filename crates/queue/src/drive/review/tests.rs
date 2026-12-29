@@ -464,7 +464,6 @@ fn a_cut_counts_characters_and_what_is_left() {
     assert!(long.ends_with("é [drover: cut here, 7 more characters]"), "{long}");
 }
 
-mod captures;
 mod delivery;
 mod errored;
 mod late_claim;

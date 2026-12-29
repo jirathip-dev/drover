@@ -77,7 +77,6 @@ impl WorktreeManager for RatchetWorktree {
             changed,
             measured: vec![],
             broken: vec![],
-            network_ab: None,
             law_change: self.law_change.clone(),
         }))
     }
@@ -391,7 +390,7 @@ fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     let metric = metrics.first().ok_or_else(|| anyhow!("no metric"))?;
     assert_eq!(lab.ab(metric)?, (vec![100.0], vec![60.0]));
     assert!(root.join("issue-5-ratchet-base/n.txt").exists());
-    let slow = ShellRunner::default().exec_within(&head, "sleep 5; echo 1", std::time::Duration::from_millis(50), &[]);
+    let slow = ShellRunner::default().exec_within(&head, "sleep 5; echo 1", std::time::Duration::from_millis(50));
     assert!(slow.is_err_and(|e| e.to_string().contains("past its budget")));
     Ok(())
 }

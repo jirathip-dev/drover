@@ -19,7 +19,6 @@ pub enum Eviction {
     Budget,
     Job,
     Orphan(u64),
-    Har(u64),
     Subagent,
     Output(PathBuf),
     Merged(Vec<PathBuf>),
@@ -116,11 +115,6 @@ pub fn sweep_leftovers(root: &Path) {
     }
 }
 
-pub(super) fn har_sibling(wt: &Path) -> Option<PathBuf> {
-    let har = crate::har::default_har_dir(wt);
-    (crate::har::is_issue_worktree_dir(wt) && crate::har::is_verified_issue_har_dir(&har)).then_some(har)
-}
-
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -182,8 +176,7 @@ impl Candidate {
                 .map(|dir| crate::disk::usage::dir_size_bytes(&dir))
                 .sum();
         }
-        let har = har_sibling(&self.path).map_or(0, |har| crate::disk::usage::dir_size_bytes(&har));
-        crate::disk::usage::dir_size_bytes(&self.path).saturating_add(har)
+        crate::disk::usage::dir_size_bytes(&self.path)
     }
 
     /// Move a candidate that belongs to no merged issue aside, under its Cargo locks.
@@ -193,11 +186,6 @@ impl Candidate {
 
     pub(super) fn discard_owned(&self, merged: bool, trash: &mut Trash) -> Verdict {
         match &self.kind {
-            Eviction::Har(_) if !crate::har::is_verified_issue_har_dir(&self.path) => {
-                Verdict::held("unverified capture directory")
-            }
-            Eviction::Har(_) if trash.take(&self.path) => Verdict::Removed,
-            Eviction::Har(_) => Verdict::held(STUCK),
             Eviction::Output(profile) => self.discard_output(profile, merged, trash),
             Eviction::Merged(profiles) => merged::discard(self, profiles, trash),
             Eviction::Elsewhere => elsewhere::discard(self, trash),
@@ -212,7 +200,6 @@ impl Candidate {
             Ok(locks) => locks,
             Err(why) => return Verdict::held(why),
         };
-        let har = har_sibling(&self.path);
         let moved = trash.slot().filter(|slot| {
             let (from, to) = (self.path.to_string_lossy(), slot.to_string_lossy());
             git::ok(&self.base, &["worktree", "move", &from, &to])
@@ -222,9 +209,6 @@ impl Candidate {
         };
         drop(fs::remove_file(slot.join(".git")));
         crate::worktree::hold::prune_git_worktrees(&self.base);
-        if let Some(har) = har {
-            trash.take(&har);
-        }
         Verdict::Removed
     }
 

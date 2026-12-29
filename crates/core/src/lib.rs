@@ -16,8 +16,8 @@ use drover_mirrors::outbound;
 pub use drover_mirrors::{mirror_sync, mirror_watch};
 pub use drover_queue::{amend, bundle, drive, flow, liveness, spike, trust, waiting, workflow};
 use drover_queue::{ask_images, rethink};
-pub use drover_ratchet::{har, lessons, repo_ctx, setup_scan};
 use drover_ratchet::{hotspots, setup_runner};
+pub use drover_ratchet::{lessons, repo_ctx, setup_scan};
 use drover_runners::check_runner;
 pub use drover_store::db;
 use drover_store::{records, service_api};
@@ -54,7 +54,6 @@ mod tests {
     mod cloud_lanes;
     mod drive_concurrency;
     mod external_prs;
-    mod har;
     mod heavy_slots;
     mod housekeep;
     mod housekeep_budget;

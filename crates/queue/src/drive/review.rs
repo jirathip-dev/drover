@@ -481,7 +481,7 @@ fn harvest_no_verdict(
     max_rounds: u32,
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
-) -> Result<bool> {
+) -> Result<()> {
     let (stage, why) = (entry.stage.as_str(), "no verdict emitted");
     let data = json!({"lane": lane_name, "stage": stage, "note": why, "round": entry.round.saturating_add(1)});
     let ev = ("lane-ended", data);
@@ -494,7 +494,7 @@ fn harvest_no_verdict(
     if saved.is_none() {
         report.actions.push(not_saved(entry, stage, lane_name));
     }
-    Ok(saved.is_some())
+    Ok(())
 }
 
 #[allow(
@@ -512,7 +512,7 @@ pub(super) fn harvest_verdict(
     cfg: &RepoConfig,
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
-) -> Result<bool> {
+) -> Result<()> {
     let stage = entry.stage.as_str();
     let verdict = parse_review_verdict(out);
     if let Some(why) = error.filter(|_| verdict != Some("FAIL")) {
@@ -542,13 +542,13 @@ pub(super) fn harvest_verdict(
     })?;
     if saved.is_none() {
         report.actions.push(not_saved(entry, stage, lane_name));
-        return Ok(false);
+        return Ok(());
     }
     report
         .actions
         .push(format!("{repo_name}#{}: harvested {stage} verdict {v}", entry.issue));
     if v != "FAIL" || findings.is_empty() {
-        return Ok(true);
+        return Ok(());
     }
     let at = reviewed_at(entry);
     let heading = format!("### {stage} verdict: FAIL{at}\n\nThe next fix round gets these findings.");
@@ -565,7 +565,7 @@ pub(super) fn harvest_verdict(
         report,
         opened_asks,
     )?;
-    Ok(true)
+    Ok(())
 }
 
 mod comment;

@@ -43,14 +43,6 @@ pub fn evict<L: Into<Live>>(
         return Ok(Verdict::InUse);
     }
     let hold = match kind {
-        Eviction::Har(n) => {
-            let owner = format!("issue-{n}");
-            let wt = root.join(&owner);
-            if wt.try_exists()? || inventory.in_use(&wt, &owner) {
-                return Ok(Verdict::InUse);
-            }
-            None
-        }
         Eviction::Subagent => {
             if claude_worktree_is_live(root, base, path, &inventory.protected, SystemTime::now()) {
                 return Ok(Verdict::InUse);
@@ -68,7 +60,7 @@ pub fn evict<L: Into<Live>>(
     Ok(hold.map_or_else(|| candidate.discard_owned(merged, trash), Verdict::Held))
 }
 
-/// Remove a finished checkout and its captures while holding its Cargo locks. The error says why it was kept.
+/// Remove a finished checkout while holding its Cargo locks. The error says why it was kept.
 pub fn remove_checkout(base: &Path, wt: &Path, merged: bool) -> Result<(), &'static str> {
     if let Some(why) = merged.then(|| super::merged::busy(wt)).flatten() {
         return Err(why);
@@ -79,9 +71,6 @@ pub fn remove_checkout(base: &Path, wt: &Path, merged: bool) -> Result<(), &'sta
     }
     if wt.exists() {
         drop(std::fs::remove_dir_all(wt));
-    }
-    if let Some(har) = super::evict::har_sibling(wt) {
-        drop(std::fs::remove_dir_all(har));
     }
     prune_git_worktrees(base);
     if wt.exists() {

@@ -57,78 +57,6 @@ fn one() -> u32 {
     1
 }
 
-fn three() -> u32 {
-    3
-}
-
-fn default_unbounded_bytes() -> u64 {
-    crate::har::DEFAULT_UNBOUNDED_BYTES
-}
-
-fn default_n_plus_one_threshold() -> usize {
-    crate::har::DEFAULT_N_PLUS_ONE_THRESHOLD
-}
-
-/// `[network]` table in a `speed-app` recipe (ADR `docs/architecture/ratchet-jobs`, S9 / `#3214`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Network {
-    /// `sh` command in the checkout; writes `$DROVER_HAR_DIR/<screen>.har`. `{drover}` is this drover binary.
-    pub capture: String,
-    /// Threshold in milliseconds above which a request counts as slow (`net-slow`).
-    pub slow_ms: u64,
-    /// Allowed hosts (exact match or `*.domain` wildcard). When non-empty, every host outside this list is an `UnknownHost` finding (including the inferred origin); when empty, only the inferred app origin is allowed.
-    #[serde(default)]
-    pub allow_hosts: Vec<String>,
-    /// Number of capture runs per measurement (default 3).
-    #[serde(default = "three")]
-    pub runs: u32,
-    /// Noise floor of the band, in percent (default 0).
-    #[serde(default)]
-    pub noise_pct: f64,
-    /// Optional per-capture timeout in seconds, capped by `ratchet_measure_max_minutes`.
-    #[serde(default)]
-    pub budget_secs: Option<u64>,
-    /// Optional hard budget: maximum total requests across captured screens.
-    #[serde(default)]
-    pub max_requests: Option<u64>,
-    /// Optional hard budget: maximum total bytes transferred across captured screens.
-    #[serde(default)]
-    pub max_bytes: Option<u64>,
-    /// Optional hard budget: maximum duplicate requests across captured screens.
-    #[serde(default)]
-    pub max_dupes: Option<u64>,
-    /// Optional hard budget: maximum slow requests across captured screens.
-    #[serde(default)]
-    pub max_slow: Option<u64>,
-    /// Optional hard budget: maximum waterfall wall span (ms) on any screen.
-    #[serde(default)]
-    pub max_waterfall_ms: Option<u64>,
-    /// Single-response payload threshold above which a request flags `UnboundedResponse` (default 2 MiB).
-    #[serde(default = "default_unbounded_bytes")]
-    pub unbounded_bytes: u64,
-    /// Distinct parameterized calls to one endpoint template within a screen that flag `NPlusOne` (default 5).
-    #[serde(default = "default_n_plus_one_threshold")]
-    pub n_plus_one_threshold: usize,
-}
-
-impl Network {
-    #[must_use]
-    pub fn analysis_config(&self) -> crate::har::AnalysisConfig {
-        crate::har::AnalysisConfig {
-            slow_ms: self.slow_ms,
-            allow_hosts: self.allow_hosts.clone(),
-            unbounded_bytes: self.unbounded_bytes,
-            n_plus_one_threshold: self.n_plus_one_threshold,
-            max_requests: self.max_requests,
-            max_bytes: self.max_bytes,
-            max_dupes: self.max_dupes,
-            max_slow: self.max_slow,
-            max_waterfall_ms: self.max_waterfall_ms,
-        }
-    }
-}
-
 /// One measured number of a job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,14 +92,11 @@ pub struct Metric {
 struct RecipeFile {
     #[serde(default)]
     metric: Vec<Metric>,
-    #[serde(default)]
-    network: Option<Network>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedRecipe {
     pub metrics: Vec<Metric>,
-    pub network: Option<Network>,
 }
 
 /// Where a resolved recipe came from.
@@ -184,11 +109,7 @@ pub enum Source {
 /// A job's recipe after resolution.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Resolved {
-    Recipe {
-        from: Source,
-        metrics: Vec<Metric>,
-        network: Option<Box<Network>>,
-    },
+    Recipe { from: Source, metrics: Vec<Metric> },
     Skip(String),
 }
 
@@ -332,48 +253,7 @@ pub(crate) fn detect(tree: &dyn Tree) -> Vec<Lang> {
 pub fn parse(text: &str, origin: &str) -> Result<ParsedRecipe> {
     let file: RecipeFile = toml::from_str(text).with_context(|| format!("{origin}: not a ratchet recipe"))?;
     check_metrics(&file.metric, origin)?;
-    if let Some(net) = &file.network {
-        check_network(net, origin)?;
-        check_network_metric_conflicts(&file.metric, origin)?;
-    }
-    Ok(ParsedRecipe {
-        metrics: file.metric,
-        network: file.network,
-    })
-}
-
-fn check_network_metric_conflicts(metrics: &[Metric], origin: &str) -> Result<()> {
-    for m in metrics {
-        if m.name.starts_with("net-") {
-            bail!(
-                "{origin}: metric `{}` conflicts with `[network]` (`net-*` metric names are reserved when `[network]` is configured)",
-                m.name
-            );
-        }
-    }
-    Ok(())
-}
-
-fn check_network(net: &Network, origin: &str) -> Result<()> {
-    if net.capture.trim().is_empty() {
-        bail!("{origin}: [network].capture must not be empty");
-    }
-    if net.capture.replace("{drover}", "").contains('{') {
-        bail!("{origin}: [network].capture may use only the `{{drover}}` placeholder");
-    }
-    if net.runs == 0 {
-        bail!("{origin}: [network].runs must be at least 1");
-    }
-    if !net.noise_pct.is_finite() || net.noise_pct < 0.0 {
-        bail!("{origin}: [network].noise_pct must be a number >= 0");
-    }
-    if net.n_plus_one_threshold < 2 {
-        bail!("{origin}: [network].n_plus_one_threshold must be at least 2");
-    }
-    if net.unbounded_bytes == 0 {
-        bail!("{origin}: [network].unbounded_bytes must be > 0");
-    }
-    Ok(())
+    Ok(ParsedRecipe { metrics: file.metric })
 }
 
 fn check_metrics(metrics: &[Metric], origin: &str) -> Result<()> {
@@ -458,40 +338,29 @@ pub(crate) fn resolve_with(tree: &dyn Tree, job: &str, builtins: &[Builtin]) -> 
     let own = repo_recipe_path(job);
     if let Some(text) = tree.read_recipe(&own)? {
         let parsed = parse(&text, &own)?;
-        if parsed.network.is_some() && job != "speed-app" {
-            bail!("{own}: [network] is only allowed in speed-app recipes");
-        }
         return Ok(Resolved::Recipe {
             from: Source::Repo,
             metrics: parsed.metrics,
-            network: parsed.network.map(Box::new),
         });
     }
     let langs = detect(tree);
     let has_any_anchor = !langs.is_empty() || tree.exists(crate::needs::path(crate::needs::Need::GatekeeperConfig));
     let mut used = Vec::new();
     let mut metrics: Vec<Metric> = Vec::new();
-    let mut network: Option<Network> = None;
     for lang in langs.iter().copied().chain(has_any_anchor.then_some(Lang::Any)) {
         for b in builtins.iter().filter(|b| b.job == job && b.lang == lang) {
             let origin = format!("roles/ratchet/{job}/{}.toml", lang.as_str());
             let mut parsed = parse(b.text, &origin)?;
-            if parsed.network.is_some() && job != "speed-app" {
-                bail!("{origin}: [network] is only allowed in speed-app recipes");
-            }
             if lang == Lang::Ts {
                 parsed.metrics = filter_ts_pm_scripts(tree, parsed.metrics)?;
             }
-            if !parsed.metrics.is_empty() || parsed.network.is_some() {
+            if !parsed.metrics.is_empty() {
                 metrics.extend(parsed.metrics);
-                if parsed.network.is_some() {
-                    network = parsed.network;
-                }
                 used.push(lang);
             }
         }
     }
-    if metrics.is_empty() && network.is_none() {
+    if metrics.is_empty() {
         let langs = if langs.is_empty() {
             "no detected language".to_string()
         } else {
@@ -501,13 +370,9 @@ pub(crate) fn resolve_with(tree: &dyn Tree, job: &str, builtins: &[Builtin]) -> 
     }
     let merged_origin = format!("built-in {job} recipes");
     check_metrics(&metrics, &merged_origin)?;
-    if network.is_some() {
-        check_network_metric_conflicts(&metrics, &merged_origin)?;
-    }
     Ok(Resolved::Recipe {
         from: Source::Builtin(used),
         metrics,
-        network: network.map(Box::new),
     })
 }
 
@@ -577,11 +442,10 @@ noise_pct = 3
             lang: Lang::Rust,
             text: "[[metric]]\nname = \"other\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"true\"\n",
         }];
-        let Resolved::Recipe { from, metrics, network } = resolve_with(&tree, "speed-app", &builtin)? else {
+        let Resolved::Recipe { from, metrics } = resolve_with(&tree, "speed-app", &builtin)? else {
             bail!("expected a recipe");
         };
         assert_eq!(from, Source::Repo);
-        assert!(network.is_none());
         assert_eq!(
             metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
             ["idle-pass-mem"]
@@ -605,11 +469,10 @@ noise_pct = 3
             text,
         };
         let builtins = [b(Lang::Rust, RUST), b(Lang::Ts, TS), b(Lang::Go, GO), b(Lang::Any, ANY)];
-        let Resolved::Recipe { from, metrics, network } = resolve_with(&tree, "shrink", &builtins)? else {
+        let Resolved::Recipe { from, metrics } = resolve_with(&tree, "shrink", &builtins)? else {
             bail!("expected a recipe");
         };
         assert_eq!(from, Source::Builtin(vec![Lang::Rust, Lang::Ts, Lang::Any]));
-        assert!(network.is_none());
         let names: Vec<_> = metrics.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["src-lines-rust", "src-lines-ts", "total"]);
         Ok(())
@@ -626,38 +489,6 @@ noise_pct = 3
             resolve_with(&files(&[]), "shrink", &[])?,
             Resolved::Skip("no recipe for no detected language (add .drover/ratchet/shrink.toml)".into())
         );
-        Ok(())
-    }
-
-    #[test]
-    fn speed_app_network_recipe_parses_and_rejects_other_jobs() -> Result<()> {
-        const NET: &str = r#"
-[network]
-capture = "pnpm exec playwright test e2e/screens --reporter=line"
-slow_ms = 800
-allow_hosts = ["api.example.dev", "cdn.example.dev"]
-runs = 3
-noise_pct = 2
-max_requests = 40
-max_bytes = 2000000
-"#;
-        let tree = files(&[("package.json", "{}"), (".drover/ratchet/speed-app.toml", NET)]);
-        let Resolved::Recipe { from, metrics, network } = resolve_with(&tree, "speed-app", &[])? else {
-            bail!("expected network recipe");
-        };
-        assert_eq!(from, Source::Repo);
-        assert_eq!(metrics, Vec::<Metric>::new());
-        let net = network.ok_or_else(|| anyhow::anyhow!("missing network table"))?;
-        assert_eq!(net.slow_ms, 800);
-        assert_eq!(net.runs, 3);
-        assert_eq!(net.allow_hosts, ["api.example.dev", "cdn.example.dev"]);
-        assert_eq!(net.max_requests, Some(40));
-        assert_eq!(net.max_bytes, Some(2_000_000));
-
-        let bad_job = files(&[(".drover/ratchet/shrink.toml", NET)]);
-        assert!(resolve_with(&bad_job, "shrink", &[])
-            .err()
-            .is_some_and(|e| e.to_string().contains("only allowed in speed-app")));
         Ok(())
     }
 
@@ -685,10 +516,9 @@ max_bytes = 2000000
         assert!(parse(brace, "f").is_err());
         let upper = "[[metric]]\nname = \"T\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"true\"\n";
         assert!(parse(upper, "f").is_err());
-        let bad_net = "[network]\ncapture = \"\"\nslow_ms = 800\n";
-        assert!(parse(bad_net, "f").is_err());
-        let bad_net_runs = "[network]\ncapture = \"true\"\nslow_ms = 800\nruns = 0\n";
-        assert!(parse(bad_net_runs, "f").is_err());
+        assert!(parse(&SPEED.replace("idle-pass-mem", "net-requests"), "f").is_ok());
+        let removed = parse("[network]\ncapture = \"true\"\nslow_ms = 800\n", "f").map_err(|e| format!("{e:#}"));
+        assert!(removed.is_err_and(|e| e.contains("unknown field `network`")));
     }
 
     #[test]
@@ -714,10 +544,7 @@ max_bytes = 2000000
         for b in BUILTINS {
             let origin = format!("roles/ratchet/{}/{}.toml", b.job, b.lang.as_str());
             let parsed = parse(b.text, &origin)?;
-            assert!(
-                !parsed.metrics.is_empty() || parsed.network.is_some(),
-                "{origin} has no metrics or network"
-            );
+            assert!(!parsed.metrics.is_empty(), "{origin} has no metrics");
             registered.insert((b.job.to_string(), b.lang.as_str().to_string()));
         }
         assert_eq!(registered, on_disk, "BUILTINS and roles/ratchet/ must stay in sync");
@@ -971,58 +798,6 @@ max_bytes = 2000000
                 "expected quoted {{drover}} to parse: {measure}"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn network_recipe_rejects_conflicting_net_metric_names() -> Result<()> {
-        for bad_name in ["net-requests", "net-bytes", "net-dupes", "net-slow", "net-custom"] {
-            let text = format!(
-                "[[metric]]\nname = \"{bad_name}\"\nunit = \"req\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n\n\
-                 [network]\ncapture = \"./cap.sh\"\nslow_ms = 500\n"
-            );
-            let err = parse(&text, ".drover/ratchet/speed-app.toml")
-                .err()
-                .ok_or_else(|| anyhow::anyhow!("expected `{bad_name}` alongside [network] to be rejected"))?;
-            let msg = err.to_string();
-            assert!(
-                msg.contains(bad_name) && msg.contains("conflicts with `[network]`"),
-                "unexpected error for `{bad_name}`: {msg}"
-            );
-        }
-
-        let builtins = [
-            Builtin {
-                job: "speed-app",
-                lang: Lang::Rust,
-                text: "[[metric]]\nname = \"net-requests\"\nunit = \"req\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n",
-            },
-            Builtin {
-                job: "speed-app",
-                lang: Lang::Ts,
-                text: "[network]\ncapture = \"./cap.sh\"\nslow_ms = 500\n",
-            },
-        ];
-        let tree = files(&[("Cargo.toml", ""), ("package.json", "{}")]);
-        let merged_err = resolve_with(&tree, "speed-app", &builtins)
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("expected merged built-in conflict to fail"))?;
-        assert!(
-            merged_err.to_string().contains("conflicts with `[network]`"),
-            "{merged_err:#}"
-        );
-
-        let mixed = "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n\n\
-                     [network]\ncapture = \"./cap.sh\"\nslow_ms = 500\n";
-        let parsed = parse(mixed, ".drover/ratchet/speed-app.toml")?;
-        assert_eq!(parsed.metrics.len(), 1);
-        assert!(parsed.network.is_some());
-
-        let plain_net =
-            "[[metric]]\nname = \"net-requests\"\nunit = \"req\"\nbetter = \"lower\"\nmeasure = \"echo 1\"\n";
-        let parsed_plain = parse(plain_net, ".drover/ratchet/speed-app.toml")?;
-        assert_eq!(parsed_plain.metrics.len(), 1);
-        assert!(parsed_plain.network.is_none());
         Ok(())
     }
 

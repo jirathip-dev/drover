@@ -9,8 +9,7 @@ use crate::process::{
 };
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
-use crate::ratchet::measure::NetworkAb;
-use crate::ratchet::recipe::{Metric, Network, Resolved};
+use crate::ratchet::recipe::{Metric, Resolved};
 use crate::worktree::{manager::WorktreeManager, Bounds};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -484,10 +483,6 @@ impl Lab for ReadingLab {
         self.lab.changed_files()
     }
     fn ab(&mut self, _metric: &Metric) -> Result<(Vec<f64>, Vec<f64>)> {
-        self.must_measure = true;
-        bail!("measured by the local check worker")
-    }
-    fn ab_network(&mut self, _job: &str, _net: &Network) -> Result<NetworkAb> {
         self.must_measure = true;
         bail!("measured by the local check worker")
     }
