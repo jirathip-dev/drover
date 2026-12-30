@@ -1,3 +1,5 @@
+mod lower_counts;
+
 use super::jobs_api::job_off;
 use super::{acted, demo_service_with, finish, set_pr_head, DummyWorktree};
 use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
@@ -36,6 +38,7 @@ impl RatchetWorktree {
 }
 
 const SPEED: &str = "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 42\"\n";
+const PROOFS: &str = "[[metric]]\nname = \"kani-proofs\"\nunit = \"proofs\"\nbetter = \"higher\"\nmeasure = \"echo 1\"\nruns = 1\nguard = \"pr\"\npaths = [\"**/*.rs\"]\n";
 const SPEED_BUILD: &str = "[[metric]]\nname = \"build-rust-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 100\"\nruns = 5\nnoise_pct = 5\n";
 
 impl WorktreeManager for RatchetWorktree {
@@ -57,20 +60,17 @@ impl WorktreeManager for RatchetWorktree {
         _cwd: &Path,
         _fixed_bugs: std::collections::BTreeSet<u64>,
     ) -> Option<Box<dyn Lab>> {
-        let recipes = if self.law_change.is_some() {
-            BTreeMap::new()
+        let (recipes, changed) = if self.law_change.is_some() {
+            (BTreeMap::new(), vec![".gatekeeper/gates/law-new.toml".into()])
         } else {
-            [
-                ("speed-app".to_string(), SPEED.to_string()),
-                ("speed-build".to_string(), SPEED_BUILD.to_string()),
-            ]
-            .into_iter()
-            .collect()
-        };
-        let changed = if self.law_change.is_some() {
-            vec![".gatekeeper/gates/law-new.toml".into()]
-        } else {
-            vec![]
+            let jobs = [
+                ("speed-app", SPEED),
+                ("speed-build", SPEED_BUILD),
+                ("invariants", PROOFS),
+            ];
+            let recipes = jobs.map(|(job, recipe)| (job.to_string(), recipe.to_string()));
+            let changed = self.values.contains_key("kani-proofs").then(|| "src/lib.rs".into());
+            (recipes.into(), changed.into_iter().collect())
         };
         Some(Box::new(FakeLab {
             recipes,

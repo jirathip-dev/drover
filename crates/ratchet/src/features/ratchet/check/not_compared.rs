@@ -14,7 +14,7 @@ pub struct NotCompared {
 }
 
 impl Outcome {
-    pub(super) fn missed(&mut self, job: &str, what: &str, err: anyhow::Error) -> Result<()> {
+    pub(crate) fn missed(&mut self, job: &str, what: &str, err: anyhow::Error) -> Result<()> {
         let err = unless_stopped(err)?;
         let why = format!("{err:#}");
         if err.is::<BaseOnly>() {

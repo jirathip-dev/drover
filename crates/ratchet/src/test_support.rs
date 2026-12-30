@@ -1,6 +1,7 @@
 use crate::config::{Config, RepoConfig};
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
+use crate::ratchet::lower_counts::Names;
 use crate::ratchet::measure::BaseOnly;
 use crate::ratchet::recipe::{parse, Metric, Resolved};
 use anyhow::{Context, Result};
@@ -39,7 +40,7 @@ impl Lab for FakeLab {
         "mini".into()
     }
     fn mask(&self, text: &str) -> String {
-        text.replace("before", "***")
+        text.replace("before", "***").replace("earlier", "***")
     }
     fn resolve(&mut self, job: &str) -> Result<Resolved> {
         Ok(match self.recipes.get(job) {
@@ -63,6 +64,12 @@ impl Lab for FakeLab {
         self.door("before").context(BaseOnly)?;
         let (b, h) = self.values.get(&metric.name).copied().unwrap_or((1.0, 1.0));
         Ok((vec![b], vec![h]))
+    }
+    fn names(&mut self, metric: &Metric) -> Result<Option<Names>> {
+        let (base, head) = self.values.get(&metric.name).copied().unwrap_or((1.0, 1.0));
+        let lost = (1_u32..).take_while(|n| f64::from(*n) <= base - head);
+        let gone = lost.map(|n| format!("{} {n}", metric.name)).collect();
+        Ok(Some(Names { gone, new: vec![] }))
     }
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         Ok(self.law_change.clone())

@@ -50,5 +50,19 @@ fn a_managed_lane_cannot_read_or_answer_an_intake_ask() -> Result<()> {
     assert!(!refused.status.success());
     assert!(String::from_utf8(refused.stderr)?.contains("only the owner"));
     assert!(run(false, &["asks", "answer", "q1", "Copy"])?.status.success());
+
+    let counts = [
+        "asks",
+        "new",
+        "app",
+        "--kind",
+        "lower-counts",
+        "--question",
+        "may they go?",
+    ];
+    assert!(run(false, &counts)?.status.success());
+    let refused = run(true, &["asks", "answer", "q2", "approve"])?;
+    assert!(!refused.status.success() && String::from_utf8(refused.stderr)?.contains("only the owner"));
+    assert!(run(false, &["asks", "answer", "q2", "approve"])?.status.success());
     Ok(())
 }

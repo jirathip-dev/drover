@@ -1,16 +1,18 @@
 use super::invariants::LawListChange;
 use super::link;
+use super::lower_counts::{self, Lowered, Names};
 use super::recipe::{Guard, Metric, Resolved};
 use super::share::RATCHET_JOBS;
-use super::store::{self, LawApproval, RowAt};
+use super::store::{self, RowAt};
 use super::verdict::{judge, Refusal};
 #[cfg(any(test, feature = "test-support"))]
 use crate::db::Store;
 use crate::db::StoreAccess;
-use crate::model::{notes::short_digest, AloneCode, ChecksAlone};
+use crate::model::{AloneCode, ChecksAlone};
 use anyhow::Result;
 use std::cell::Cell;
 
+mod laws;
 mod not_compared;
 pub use not_compared::NotCompared;
 
@@ -27,6 +29,9 @@ pub trait Lab {
     fn stop_when(&mut self, _stop: crate::process::Stop) {}
     fn compare_with(&mut self, _base: &str) -> Result<()> {
         anyhow::bail!("a fixed base is not supported on this lab")
+    }
+    fn names(&mut self, _metric: &Metric) -> Result<Option<Names>> {
+        Ok(None)
     }
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         Ok(None)
@@ -53,6 +58,12 @@ pub struct Outcome {
     pub law_change: Option<LawListChange>,
     /// True when the owner has not approved or rejected `law_change` yet, even if the ask for its digest is already open.
     pub needs_law_ask: bool,
+    /// The counts this PR lowers.
+    pub lowered: Vec<Lowered>,
+    /// Those of `lowered` that the owner still has to answer about.
+    pub open_counts: Vec<Lowered>,
+    /// The ask in which the owner said no to `lowered`.
+    pub rejected_counts: Option<String>,
 }
 
 impl Outcome {
@@ -63,6 +74,10 @@ impl Outcome {
     pub fn checks_alone(&self) -> Option<ChecksAlone> {
         if self.law_change.is_some() {
             return Some(ChecksAlone::new(AloneCode::Law, LAW_REASON));
+        }
+        if let Some(counts) = lower_counts::of_owner(self) {
+            let why = format!("only the owner can approve its lower counts: {counts}");
+            return Some(ChecksAlone::new(AloneCode::Ratchet, why));
         }
         if self.refusals.is_empty() {
             return self.failed_measurement();
@@ -231,27 +246,6 @@ pub fn run(store: &Store, pr: &Pr<'_>, lab: Option<&mut (dyn Lab + 'static)>, ac
     run_with_access(StoreAccess::Direct(store), pr, lab, actor)
 }
 
-fn assess_law_change(store: StoreAccess<'_>, pr: &Pr<'_>, lab: &mut dyn Lab, out: &mut Outcome) -> Result<()> {
-    let change = match lab.law_list_change() {
-        Ok(Some(c)) => c,
-        Ok(None) => return Ok(()),
-        Err(e) => {
-            out.errors.push(format!("the PR's `[law]` gate list: {e:#}"));
-            return Ok(());
-        }
-    };
-    match store.with(|s| store::law_approval(s, pr.repo, pr.issue, &change.head_digest))? {
-        LawApproval::Approved => {}
-        LawApproval::Rejected(note) => out.refusals.push(Refusal::OwnerApprove(format!(
-            "owner rejected the `[law]` gate list change (digest {}): {note}",
-            short_digest(&change.head_digest)
-        ))),
-        LawApproval::None => out.needs_law_ask = true,
-    }
-    out.law_change = Some(change);
-    Ok(())
-}
-
 struct Scope {
     job: Option<(String, Option<String>)>,
     ideas: link::Ideas,
@@ -364,7 +358,7 @@ pub fn run_with_access(
     let mut lab = lab;
     let wanted = match lab.as_deref_mut() {
         Some(lab) => {
-            assess_law_change(store, pr, lab, &mut out)?;
+            laws::assess_law_change(store, pr, lab, &mut out)?;
             wanted(lab, job_name, linked_job, &mut out.errors)
         }
         None => Wanted::new(),
@@ -388,10 +382,10 @@ pub fn run_with_access(
             out.refusals.push(Refusal::Aim(why));
         }
     }
-    if let Some(lab) = lab {
+    if let Some(lab) = lab.as_deref_mut() {
         measure_rows(store, pr, lab, &wanted, &mut out, actor)?;
     }
-    let rows: Vec<_> = out.rows.iter().map(|r| r.row.clone()).collect();
+    let rows = lower_counts::rows_to_judge(store, pr, lab, &wanted, &mut out)?;
     out.refusals
         .extend(judge(&rows, job_name, &linked.map(|l| l.is_some())));
     if let Some((j, playbook)) = &job {
@@ -399,6 +393,7 @@ pub fn run_with_access(
             .extend(no_baseline(j, playbook.as_deref(), &out, pr.head_sha));
     }
     out.ask_no_proof(job.as_ref().map(|(j, _)| j.as_str()));
+    lower_counts::settle(&mut out);
     Ok(out)
 }
 

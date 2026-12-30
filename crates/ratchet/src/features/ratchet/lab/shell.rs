@@ -37,6 +37,10 @@ impl ShellRunner {
         self
     }
 
+    pub(super) fn fixed_bugs(&self) -> Option<&BTreeSet<u64>> {
+        self.fixed_bugs.as_ref()
+    }
+
     #[must_use]
     pub fn leased(mut self, lease: Option<std::fs::File>) -> Self {
         self.lease = lease;

@@ -1121,6 +1121,9 @@ counted.
 - `Lab::compare_with` — Use commit `base` instead of the merge base from now on. Default: an error, so a lab that cannot do
   it never passes a batch on the wrong base.
 
+- `Lab::names` — What the count of `metric` finds only at the base and only at the head. `None` when the recipe is the
+  repo's own command, which gives a number and no names.
+
 - `Lab::law_list_change` — Law-gate `about` list diff between merge-base and head, when any `[law]` gate was added or reworded.
 
 ## [`crates/ratchet/src/features/ratchet/lab/shell.rs`](../crates/ratchet/src/features/ratchet/lab/shell.rs)
@@ -1550,8 +1553,13 @@ values in the harness (6 in fast mode, 13 in deep mode) is complete and sound wh
 
 Decide whether a PR triggers `RATCHET_WORSE` and/or `RATCHET_FLAT`.
 
-A worse metric is never overridden by an idea link or another improved metric. A ratchet job's PR with no
-improvement is refused `RATCHET_FLAT` unless linked to a valid filed idea.
+A worse metric is never overridden by an idea link or another improved metric, only by the owner's approval of a lower
+count. A ratchet job's PR with no improvement is refused `RATCHET_FLAT` unless linked to a valid filed idea.
+
+**`approval_covers`**
+
+An approval holds for a later commit of the same PR when the count is not below the approved number and the PR takes away
+no more than was approved. Staging can add tests in between, so the second part matters: 30 → 8 does not cover 33 → 8.
 
 ## [`crates/laws/src/stage.rs`](../crates/laws/src/stage.rs)
 

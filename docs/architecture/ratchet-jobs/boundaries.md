@@ -68,10 +68,14 @@ stateDiagram-v2
     Held --> Slipped: ratchet-slipped (a weekly run found it worse)
     Slipped --> Held: ratchet-moved (the restoring merge)
     Held --> Held: ratchet-seeded (host changed)
+    Held --> Recount: ratchet-recount (a merge with an approved lower count)
+    Slipped --> Recount: ratchet-recount
+    Recount --> Held: ratchet-seeded (the next weekly run)
 ```
 
 A held value never moves toward worse: only `ratchet-moved` changes it, and merge writes that only from a row
-whose verdict is `Better`.
+whose verdict is `Better`. After an approved lower count there is no held value until a weekly run counts again.
+From then on, an improvement of that count whose base is above the held value leads to a new count, not to a move.
 
 ## Statechart 3: one gap
 

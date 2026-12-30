@@ -80,7 +80,7 @@ impl Refusal {
     }
 }
 
-fn num(v: f64) -> String {
+pub(crate) fn num(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{v:.0}")
     } else {
@@ -146,7 +146,7 @@ pub(crate) fn judge(rows: &[Row], job: Option<&str>, link: &Result<bool, BadLink
     let of_job = |r: &&Row| job.is_some_and(|job| r.job == job);
     let any_better = rows.iter().filter(of_job).any(|r| verdict(r) == Verdict::Better);
     let outcome = drover_laws::ratchet::judge_summary(drover_laws::ratchet::JudgeInput {
-        has_worse: !worse_rows.is_empty(),
+        unapproved_worse: !worse_rows.is_empty(),
         any_better,
         is_job_pr: job.is_some(),
         valid_idea_link: link == &Ok(true),

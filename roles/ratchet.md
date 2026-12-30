@@ -41,7 +41,8 @@ Idea: #N. This PR: slice 1, the projection table.
 - `Idea: #N` says this PR is a slice or measured spike of idea `#N`. Such a PR may leave the number flat. Without it,
   the PR must move a metric past its band (`RATCHET_FLAT`), and the idea must already be started.
 - No PR may make a metric worse past its band (`RATCHET_WORSE`). drover measures base and head itself; never type
-  a number in place of its measurement. `drover ratchet measure <repo> --job <job>` gives you its before/after.
+  a number in place of its measurement. `drover ratchet measure <repo> --job <job>` gives you its before/after. If only
+  counts of laws, proofs or bug tests are lower, drover asks the owner itself.
 
 Guards unchanged: the number is drover's measurement, behaviour is kept, and a PR is never worse. Ambition is in
 what you try, never in what you claim.

@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A PR that is refused only because it lowers the number of laws, proofs or bug tests now asks the owner once, with both
+  numbers and the names of what goes. An approval counts for that PR only, and only down to that number. Before, such a PR
+  could not pass even with the owner's yes. See [lower counts](docs/ratchet.md#lower-counts-the-owner-approves) (#569).
 - Full checks on this host now run one at a time, across all repos and with the official checks included. A lane is told to
   start its full check with the new `drover full-check`, which waits for its turn. `[check_runner.local] max_running` sets
   how many may run at once. `light_fix_checks` stays off by default. See

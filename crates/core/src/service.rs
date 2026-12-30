@@ -1576,12 +1576,10 @@ impl DroverService {
         }
         if ask.kind == crate::signal::SIGNAL_ASK_KIND {
             self.apply_signal_ask_answer(&ask, actor);
-        } else if ask.kind == crate::ratchet::invariants::LAW_ASK_KIND {
-            crate::ratchet::invariants::apply_law_ask_answer(self, &ask, actor);
-        } else if ask.kind == crate::ratchet::file::REMOVAL_ASK_KIND {
-            crate::ratchet::file::apply_removal_ask_answer(self, &ask, actor);
         } else if ask.kind == crate::model::events::CI_EDIT_ASK_KIND {
             drop(self.with_store(|s| crate::ci_guard::apply_ci_edit_ask_answer(s, &ask, actor)));
+        } else {
+            crate::ratchet::apply_answer(self, &ask, actor);
         }
         self.send_webhooks(&Event::ask("ask.answered", &ask));
         self.apns_refresh();

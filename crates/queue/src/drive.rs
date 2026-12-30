@@ -1808,6 +1808,7 @@ impl HeavyTickTracker {
 }
 
 struct HeavyPlanCtx<'a> {
+    store: StoreAccess<'a>,
     worktrees: &'a dyn WorktreeManager,
     cfg: &'a RepoConfig,
     host: &'a dyn RepoHost,
@@ -2464,6 +2465,7 @@ pub fn drive_repo_with_context(
         let pr_files: HashMap<u64, Vec<String>> = pr_facts.iter().map(|(i, (_, f))| (*i, f.files.clone())).collect();
         let mut remaining = if let Some(slots) = heavy.as_deref() {
             let plan = HeavyPlanCtx {
+                store,
                 worktrees,
                 cfg,
                 host,
@@ -2732,7 +2734,7 @@ pub fn drive_repo_with_context(
 
         let checks = match &matched_pr {
             Some(pr) if !hold_wait && pr.state.eq_ignore_ascii_case("open") => {
-                match pr_body::status(cfg, host, worktrees, entry, pr, lane_live || !lanes_known) {
+                match ctx.checks((host, worktrees), entry, pr, lane_live || !lanes_known, &mut report) {
                     Ok(checks) => checks,
                     Err(err) => {
                         let what = (pr.number, "checks lookup");

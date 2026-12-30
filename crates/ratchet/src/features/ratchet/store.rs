@@ -1,8 +1,9 @@
 use super::fixed_bugs::IMPORTED;
 use super::link::{self, Idea, Ideas};
+use super::lower_counts::recount::rows_to_move;
 use super::recipe::Better;
 use super::share::Share;
-use super::verdict::{compare, verdict, Row, Verdict};
+use super::verdict::{compare, Row, Verdict};
 use crate::db::Store;
 use crate::jobs::JOB_SKIPPED;
 use crate::model::EventRecord;
@@ -13,6 +14,7 @@ use serde_json::{json, Value};
 pub const SEEDED: &str = "ratchet-seeded";
 pub const MOVED: &str = "ratchet-moved";
 pub const SLIPPED: &str = "ratchet-slipped";
+pub const RECOUNT: &str = "ratchet-recount";
 pub const RUN: &str = "ratchet-run";
 pub const ROW: &str = "ratchet-row";
 pub(crate) const FILED: &str = "ratchet-filed";
@@ -45,10 +47,9 @@ fn f(d: &Value, k: &str) -> Option<f64> {
 
 pub(crate) fn held_in(events: &[EventRecord], job: &str, metric: &str) -> Option<Held> {
     let mut held: Option<Held> = None;
-    for e in events
-        .iter()
-        .filter(|e| s(&e.data, "job") == job && s(&e.data, "metric") == metric)
-    {
+    let of_metric = |e: &&EventRecord| s(&e.data, "job") == job && s(&e.data, "metric") == metric;
+    for e in events.iter().filter(of_metric) {
+        held = held.filter(|_| e.kind != RECOUNT);
         let value = match e.kind.as_str() {
             SEEDED => f(&e.data, "value"),
             MOVED => f(&e.data, "to"),
@@ -75,7 +76,7 @@ pub(crate) fn held_in(events: &[EventRecord], job: &str, metric: &str) -> Option
 
 pub fn held(store: &Store, repo: &str, job: &str, metric: &str) -> Result<Option<Held>> {
     Ok(held_in(
-        &store.events_of_kinds(repo, &[SEEDED, MOVED, SLIPPED])?,
+        &store.events_of_kinds(repo, &[SEEDED, MOVED, SLIPPED, RECOUNT])?,
         job,
         metric,
     ))
@@ -484,10 +485,7 @@ pub fn on_merge(
     actor: &str,
 ) -> Result<Vec<String>> {
     let mut moved = Vec::new();
-    for at in rows_at(store, repo, issue, head_sha, None)? {
-        if verdict(&at.row) != Verdict::Better {
-            continue;
-        }
+    for at in rows_to_move(store, repo, (issue, pr), head_sha, actor)? {
         let r = &at.row;
         match held(store, repo, &r.job, &r.metric)? {
             Some(h) if h.host == at.host => {

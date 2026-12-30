@@ -10,6 +10,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod base;
+mod names;
 mod shell;
 
 pub use shell::ShellRunner;
@@ -330,6 +331,10 @@ impl Lab for GitLab {
         self.both_sides(|runner, base, head, limits| {
             measure::interleaved(runner, base, head, metric, &drover_exe(), limits)
         })
+    }
+
+    fn names(&mut self, metric: &Metric) -> Result<Option<super::lower_counts::Names>> {
+        self.names_between(metric)
     }
 
     fn law_list_change(&mut self) -> Result<Option<super::invariants::LawListChange>> {

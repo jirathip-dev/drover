@@ -1,7 +1,7 @@
 use super::prefix;
 use crate::ratchet::{
-    compare_metric, judge_summary, reaches_goal, share_ahead, share_fits, Better, GoalKind, MetricVerdict, ShareKind,
-    AHEAD_TIMES, WHOLE_PERCENT,
+    approval_covers, compare_metric, judge_summary, reaches_goal, share_ahead, share_fits, Better, CountDrop, GoalKind,
+    MetricVerdict, ShareKind, AHEAD_TIMES, WHOLE_PERCENT,
 };
 
 #[cfg(not(feature = "deep"))]
@@ -18,12 +18,12 @@ fn flip(v: MetricVerdict) -> MetricVerdict {
 }
 
 #[kani::proof]
-fn ratchet_judge_never_accepts_worse_or_unlinked_flat_job() {
+fn ratchet_judge_never_accepts_unapproved_worse_or_unlinked_flat_job() {
     let input: crate::ratchet::JudgeInput = kani::any();
 
     let out = judge_summary(input);
 
-    if input.has_worse {
+    if input.unapproved_worse {
         assert!(out.refuse_worse);
         assert!(!out.accepted());
     } else {
@@ -37,7 +37,23 @@ fn ratchet_judge_never_accepts_worse_or_unlinked_flat_job() {
         assert!(!out.refuse_flat);
     }
 
-    assert!(out.accepted() == (!input.has_worse && (!input.is_job_pr || input.any_better || input.valid_idea_link)));
+    assert!(
+        out.accepted() == (!input.unapproved_worse && (!input.is_job_pr || input.any_better || input.valid_idea_link))
+    );
+}
+
+#[kani::proof]
+fn ratchet_approval_never_covers_a_lower_count_or_a_larger_drop() {
+    let count = || CountDrop {
+        base: f64::from(kani::any::<u8>()),
+        head: f64::from(kani::any::<u8>()),
+    };
+    let (approved, now) = (count(), count());
+    if approval_covers(approved, now) {
+        assert!(now.head >= approved.head);
+        assert!(now.lost() <= approved.lost());
+    }
+    kani::cover!(approval_covers(approved, now));
 }
 
 #[kani::proof]

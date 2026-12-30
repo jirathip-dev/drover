@@ -111,7 +111,10 @@ fn a_pr_that_lowers_a_guarded_count_goes_alone_with_a_reason() -> Result<()> {
         (&json!("ratchet"), &json!(entry.pr_number), &json!(entry.head_sha))
     );
     let reason = event["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("RATCHET_WORSE: property-tests-rust 1 → 0"), "{reason}");
+    assert!(
+        reason.contains("only the owner can approve its lower counts: property-tests-rust 1 → 0"),
+        "{reason}"
+    );
     assert_eq!(rig.runs(), 0, "a check ran before the refused PR was left out");
     let alone = shown(&rig, lower)?.checks_alone;
     assert_eq!(

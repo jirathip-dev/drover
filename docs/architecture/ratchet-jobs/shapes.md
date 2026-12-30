@@ -188,6 +188,7 @@ pub enum WholeGoal {
 |---|---|---|
 | `ratchet-seeded` | `job, metric, value, unit, sha, host, why: "first" \| "host"` | the job's run |
 | `ratchet-moved` | `job, metric, from, to, sha, pr` | `drover merge`, from the head's row |
+| `ratchet-recount` | `job, metric, base, head, sha, pr` | `drover merge`, for an approved lower count |
 | `ratchet-slipped` | `job, metric, held, value, band_pct, sha, prs` | the job's run |
 | `ratchet-filed` | `kind, job, from: <issue>, issue, title, share` (+ undo) | `drover ratchet file` |
 | `job-skipped` | `job, why` (once per changed why) | `jobs::run` |

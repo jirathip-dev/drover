@@ -474,7 +474,10 @@ impl Check {
         report: &mut DriveReport,
     ) -> Result<bool> {
         let part = self.part();
-        crate::ratchet::invariants::handle_check_law_change(store, &part, outcome, actor, opened, &mut report.actions)
+        let actions = &mut report.actions;
+        let laws = crate::ratchet::invariants::handle_check_law_change(store, &part, outcome, actor, opened, actions)?;
+        let counts = crate::ratchet::lower_counts::ask_owner(store, &part, outcome, actor, opened, actions)?;
+        Ok(laws || counts)
     }
 
     pub fn publish(

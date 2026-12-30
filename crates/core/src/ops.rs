@@ -976,24 +976,20 @@ fn apply_ratchet_event(state: &mut RatchetJobState, ev: &EventRecord) {
     use crate::ratchet::store as rs;
 
     match ev.kind.as_str() {
-        rs::SEEDED => {
-            let (Some(metric), Some(value)) = (
-                non_empty_str(&ev.data, "metric"),
-                ev.data.get("value").and_then(Value::as_f64),
-            ) else {
-                return;
-            };
-            record_held_metric(state, metric, value, None, &ev.data, false);
-        }
-        rs::MOVED => {
-            let (Some(metric), Some(value)) = (
-                non_empty_str(&ev.data, "metric"),
-                ev.data.get("to").and_then(Value::as_f64),
-            ) else {
+        rs::SEEDED | rs::MOVED => {
+            let moved = ev.kind == rs::MOVED;
+            let value = ev.data.get(if moved { "to" } else { "value" }).and_then(Value::as_f64);
+            let (Some(metric), Some(value)) = (non_empty_str(&ev.data, "metric"), value) else {
                 return;
             };
             let from = ev.data.get("from").and_then(Value::as_f64);
-            record_held_metric(state, metric, value, from, &ev.data, true);
+            record_held_metric(state, metric, value, from, &ev.data, moved);
+        }
+        rs::RECOUNT => {
+            if let Some(metric) = non_empty_str(&ev.data, "metric") {
+                state.metrics.remove(&metric);
+                state.metric_order.retain(|m| *m != metric);
+            }
         }
         rs::SLIPPED => {
             if let Some(acc) = non_empty_str(&ev.data, "metric").and_then(|m| state.metrics.get_mut(&m)) {
@@ -1067,10 +1063,9 @@ fn hydrate_ratchet_row_meta(store: &Store, repo: &str, by_job: &mut HashMap<Stri
 fn collect_ratchet_repo_state(store: &Store, repo: &str) -> Result<HashMap<String, RatchetJobState>> {
     use crate::ratchet::store as rs;
 
-    let events = store.events_of_kinds(
-        repo,
-        &[rs::SEEDED, rs::MOVED, rs::SLIPPED, rs::RUN, crate::jobs::JOB_SKIPPED],
-    )?;
+    let held = [rs::SEEDED, rs::MOVED, rs::SLIPPED, rs::RECOUNT];
+    let kinds = [&held[..], &[rs::RUN, crate::jobs::JOB_SKIPPED]].concat();
+    let events = store.events_of_kinds(repo, &kinds)?;
     let mut by_job: HashMap<String, RatchetJobState> = HashMap::new();
     for ev in &events {
         let Some(job) = non_empty_str(&ev.data, "job") else {

@@ -9,6 +9,7 @@ use crate::process::{
 };
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
+use crate::ratchet::lower_counts::Names;
 use crate::ratchet::recipe::{Metric, Resolved};
 use crate::worktree::{manager::WorktreeManager, Bounds};
 use anyhow::{bail, ensure, Context, Result};
@@ -503,6 +504,9 @@ impl Lab for ReadingLab {
     fn ab(&mut self, _metric: &Metric) -> Result<(Vec<f64>, Vec<f64>)> {
         self.must_measure = true;
         bail!("measured by the local check worker")
+    }
+    fn names(&mut self, metric: &Metric) -> Result<Option<Names>> {
+        self.lab.names(metric)
     }
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         self.lab.law_list_change()

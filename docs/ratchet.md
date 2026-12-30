@@ -114,12 +114,12 @@ A refusal makes the check red, so it comes back as an ordinary fix round with th
 
 | Refusal | When |
 |---|---|
-| `RATCHET_WORSE` | a metric is past its band in the wrong direction (any PR the part runs on) |
+| `RATCHET_WORSE` | a metric is past its band in the wrong direction (any PR the part runs on). Only a [lower count](#lower-counts-the-owner-approves) can be approved |
 | `RATCHET_FLAT` | a ratchet job's PR moved no metric of that job past its band and names no idea, or names one that isn't a filed idea of this repo |
 | `RATCHET_AIM` | a ratchet job's PR has no valid `Whole goal:` line (below) |
 | `RATCHET_LANE` | `drover ratchet file` called from a non-ratchet or closed issue, or with a kind that job may not file (`removal` is `shrink`-only; `counterexample` is `bug-tests`/`invariants`-only) |
 | `NO_BASELINE` | a `playbook = "perf"` job's PR has no ratchet row at its head |
-| `OWNER_APPROVE` | a PR adds or rewords `[law]` gate `about` lines without owner approval of the law-list digest |
+| `OWNER_APPROVE` | a PR adds or rewords `[law]` gate `about` lines without owner approval of the law-list digest, or the owner said no to its lower counts |
 
 A PR naming `Idea: #N` may leave every metric flat. A worse row still blocks the PR. At merge, an improved row
 moves its held value (`ratchet-moved`) only if it also meets or beats the target on the same host. A partial
@@ -132,11 +132,43 @@ keeps the original list of contributing merges available to the weekly run. An `
 When any PR adds or rewords a `[law]` gate's `about` line in `.gatekeeper/gates/*.toml`, drover computes the sha256
 digest of the sorted `about` lines and opens one `law-list` owner ask (`[approve]` / `[reject]`) showing the diff.
 Approval is keyed by digest: further commits keeping the same law list wait for the same card, rewording opens a
-new card, and rejection marks the head failed so the lane comes back for a fix round. Deleting a `[law]` gate is
-refused directly by `RATCHET_WORSE` on the `laws` metric.
+new card, and rejection marks the head failed so the lane comes back for a fix round. Deleting a `[law]` gate lowers the
+`laws` count, see below.
 
 If no check recorded a law-list change at the head, drover compares the list in the PR's commit with the merge base just
 before it merges. The merge waits when either list cannot be read, and is tried again on the next pass.
+
+### Lower counts the owner approves
+
+A PR that removes code often removes its laws, proofs and tests too. No fix can make such a PR pass, so Drover asks the
+owner when lower counts are the **only** thing it would refuse. This holds for counts of the `invariants` and `bug-tests`
+jobs where more is better: one run, no noise band. Speed, memory, build time and size are never asked about.
+
+- The other checks have passed by then. One `lower-counts` owner ask (`[approve]` / `[reject]`) names each count, both
+  numbers, and all that goes, however long the list is. A phone notification cuts a long question off, the dashboard and
+  `drover asks ls` show all of it. A recipe that is the repo's own command gives only the numbers.
+- An approval counts for this PR only, down to the approved number, and for the names in the question. A later commit asks
+  again if the count is lower still, or if something else goes. No new check is needed after an approval.
+- Each name comes with its file. If the base has several with one name in one file, as with TypeScript tests, which are
+  counted by file, the name also carries a short code of that file's new text. The approval then holds only while the
+  file stays as it is. A name of a count or test with a private word in it is masked, so the
+  approval for it holds for that commit only.
+- A rejection comes back as a fix round, also when the host cannot take the red status at that moment. Drover posts it
+  again on each pass until the host has it. It asks again only when less goes, or other counts.
+- One question per PR is open at a time. If the numbers change in the meantime, the next question comes after the answer.
+- The PR cannot merge before the answer, and it never joins a batch.
+- At merge Drover drops the held value of that count (`ratchet-recount`) and does not calculate a new one. The next weekly
+  run counts it afresh. Until then no merge sets it, and `drover ratchet ls` and the jobs page do not show it. Later, an
+  improvement that started from a higher count than the held value may not have the drop yet: that also counts afresh.
+- When a commit was checked for another issue or PR and lowered a count, a PR at the same commit needs its own finished
+  check. Drover runs it even if the host shows that commit as green, and asks the owner for this PR.
+
+Nothing in the PR text counts as an approval, only the answer to an ask that Drover opened. A lane may not answer it.
+An agent outside a lane may, because the owner also answers through one. Drover gives no agent key to a lane.
+
+Like every ratchet number, a count is measured against the commit the PR started from, and not again just before the
+merge. Two PRs that were both approved can therefore land together, and the total is then lower than in either question.
+Only what was named and approved is gone.
 
 ## The PR body
 

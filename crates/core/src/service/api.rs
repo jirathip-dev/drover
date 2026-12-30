@@ -124,7 +124,11 @@ impl DroverService {
 
     /// Fails when only the owner may answer ask `id`, as for issues from the GitHub mirror.
     pub fn check_agent_may_answer(&self, id: &str) -> Result<()> {
-        intake::check_agent_may_answer(self, id)
+        intake::check_agent_may_answer(self, id)?;
+        if std::env::var_os("DROVER_MANAGED_LANE").is_some() {
+            self.with_read_store(|s| crate::ratchet::lower_counts::check_lane_may_answer(s, id))?;
+        }
+        Ok(())
     }
 
     /// Fails unless ask `id` is of one of the `kinds` a key may answer.

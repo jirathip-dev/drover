@@ -6,7 +6,7 @@ use super::recipe::Lang;
 use super::store::{self, LawApproval};
 use crate::db::{Store, StoreAccess};
 use crate::model::notes::short_digest;
-use crate::model::AskRecord;
+use crate::model::{AskRecord, QueueEntry};
 use crate::service_api::ServiceApi;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -132,7 +132,7 @@ pub(crate) fn law_list_digest(abouts: &[String]) -> String {
         .collect()
 }
 
-fn multiset_diff(base: &[String], head: &[String]) -> (Vec<String>, Vec<String>) {
+pub(super) fn multiset_diff(base: &[String], head: &[String]) -> (Vec<String>, Vec<String>) {
     let mut counts: BTreeMap<&str, isize> = BTreeMap::new();
     for a in base {
         *counts.entry(a.as_str()).or_insert(0) -= 1;
@@ -349,12 +349,14 @@ pub fn handle_check_law_change(
     Ok(opened_id.is_some())
 }
 
+/// Why this head may not merge yet: the owner has not approved its `[law]` gate list or its lower counts.
 pub fn merge_law_refusal(store: &Store, repo: &str, issue: u64, head_sha: &str) -> Result<Option<String>> {
+    let lower_counts = || super::lower_counts::merge_refusal(store, repo, issue, head_sha);
     let Some(digest) = store::latest_law_digest_at_head(store, repo, issue, head_sha)? else {
-        return Ok(None);
+        return lower_counts();
     };
     match store::law_approval(store, repo, issue, &digest)? {
-        LawApproval::Approved => Ok(None),
+        LawApproval::Approved => lower_counts(),
         LawApproval::Rejected(note) => Ok(Some(format!(
             "REFUSED OWNER_APPROVE: owner rejected the `[law]` gate list (digest {}): {note}",
             short_digest(&digest)
@@ -411,7 +413,7 @@ fn record_law_ask_decision(
     if approved {
         return Ok(None);
     }
-    let Some(mut entry) = s.queue_get(&ask.repo, issue)? else {
+    let Some(entry) = s.queue_get(&ask.repo, issue)? else {
         return Ok(None);
     };
     let msg = format!(
@@ -419,24 +421,30 @@ fn record_law_ask_decision(
         short_digest(digest),
         ask.id
     );
+    reject_at_head(s, &ask.repo, entry, &msg, "law list rejected by owner", actor)
+}
+
+pub(super) fn reject_at_head(
+    s: &Store,
+    repo: &str,
+    mut entry: QueueEntry,
+    msg: &str,
+    waiting: &str,
+    actor: &str,
+) -> Result<Option<String>> {
     let head = entry.head_sha.clone();
-    crate::model::notes::record_findings(&mut entry, head.as_deref(), &msg);
-    entry.waiting = Some("law list rejected by owner".into());
+    crate::model::notes::record_findings(&mut entry, head.as_deref(), msg);
+    entry.waiting = Some(waiting.into());
     entry.updated_at = Store::now_ts();
     s.queue_save_drive(&entry)?;
     if let Some(ref head_sha) = head {
-        s.append_event(
-            &ask.repo,
-            Some(issue),
-            "checks-fail",
-            actor,
-            &json!({ "pr": entry.pr_number, "head_sha": head_sha, "tail": msg }),
-        )?;
+        let data = json!({ "pr": entry.pr_number, "head_sha": head_sha, "tail": msg });
+        s.append_event(repo, Some(entry.issue), "checks-fail", actor, &data)?;
     }
     Ok(head)
 }
 
-pub fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
+pub(crate) fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
     let (Some(issue), Some(answer), Some(digest)) = (
         ask.issue,
         ask.answer.as_deref().map(str::trim),
@@ -551,7 +559,7 @@ fc.assert(fc.property(fc.integer(), (n) => n === n));
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let own = scan_invariants(&repo_root, Some(Lang::Rust))?;
         assert_eq!(own.laws_count, 3, "{own:?}");
-        assert_eq!(own.kani_count, 27, "{own:?}");
+        assert_eq!(own.kani_count, 28, "{own:?}");
         Ok(())
     }
 

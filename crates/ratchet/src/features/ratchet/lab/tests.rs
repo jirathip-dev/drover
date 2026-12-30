@@ -57,6 +57,83 @@ fn init_s7s8_repo(head: &Path) -> Result<()> {
 }
 
 #[test]
+fn issue_569_the_built_in_counts_name_what_goes_and_a_repos_own_command_does_not() -> Result<()> {
+    let root = ScratchDir::new("ratchet-names")?;
+    let head = root.join("issue-7");
+    init_s7s8_repo(&head)?;
+    std::fs::remove_file(head.join(gates_dir()).join("law-a.toml"))?;
+    std::fs::write(head.join("src/lib.rs"), "#[kani::proof]\nfn p2() {}\n")?;
+    sh(
+        &head,
+        "git add -A && git -c user.email=t@t -c user.name=t commit -qm remove",
+    )?;
+
+    let mut lab = GitLab::new(&head, "staging", 1, 10);
+    let mut seen = Vec::new();
+    for job in ["invariants", "bug-tests"] {
+        let Resolved::Recipe { mut metrics, .. } = lab.resolve(job)? else {
+            return Err(anyhow!("{job} built-in did not resolve"));
+        };
+        for metric in &mut metrics {
+            if let Some(names) = lab.names(metric)? {
+                seen.push((metric.name.clone(), names.gone.join(","), names.new.join(",")));
+            }
+            metric.measure = "echo 3".into();
+            assert_eq!(lab.names(metric)?, None);
+        }
+    }
+    let of = |metric: &str| {
+        seen.iter()
+            .find(|s| s.0 == metric)
+            .map(|s| (s.1.as_str(), s.2.as_str()))
+    };
+    let gate = |about: &str, file: &str| format!("{about} in {}/{file}", gates_dir());
+    let laws = (gate("L1: base law", "law-a.toml"), gate("L2: new law", "law-b.toml"));
+    assert_eq!(of("laws"), Some((laws.0.as_str(), laws.1.as_str())));
+    assert_eq!(of("kani-proofs"), Some(("p1 in src/lib.rs", "p2 in src/lib.rs")));
+    assert_eq!(of("bugs-covered-rust"), Some(("bug_1_base (bug 1) in src/lib.rs", "")));
+    assert_eq!(of("mutant-survivors-rust"), None);
+    Ok(())
+}
+
+#[test]
+fn issue_569_two_counted_tests_with_one_name_are_told_apart_by_the_file_that_stays() -> Result<()> {
+    let root = ScratchDir::new("ratchet-same-names")?;
+    let head = root.join("issue-7");
+    std::fs::create_dir_all(&head)?;
+    let commit = "git add -A && git -c user.email=t@t -c user.name=t commit -qm next";
+    let (one, two) = ("fc.assert(one);\n", "fc.assert(two);\n");
+    std::fs::write(head.join("package.json"), "{}")?;
+    std::fs::write(head.join("tsconfig.json"), "{}")?;
+    std::fs::write(head.join("a.test.ts"), [one, two].concat())?;
+    std::fs::write(head.join("b.test.ts"), one)?;
+    let base = "git update-ref refs/remotes/origin/staging HEAD && git checkout -qb drover/issue-7";
+    sh(&head, &format!("git init -q -b staging && {commit} && {base}"))?;
+    let gone = |left: Option<&str>, file: &str| -> Result<String> {
+        match left {
+            Some(text) => std::fs::write(head.join(file), text)?,
+            None => std::fs::remove_file(head.join(file))?,
+        }
+        sh(&head, commit)?;
+        let mut lab = GitLab::new(&head, "staging", 1, 10);
+        let Resolved::Recipe { metrics, .. } = lab.resolve("invariants")? else {
+            return Err(anyhow!("no recipe"));
+        };
+        let of_ts = metrics.iter().find(|m| m.name == "property-tests-ts");
+        let names = lab.names(of_ts.context("no metric")?)?.context("no names")?;
+        Ok(names.gone.join(", "))
+    };
+    let without_one = gone(Some(two), "a.test.ts")?;
+    let without_two = gone(Some(one), "a.test.ts")?;
+    assert!(without_one.starts_with("one in a.test.ts (file now "), "{without_one}");
+    assert_ne!(without_one, without_two);
+    let both = "one in a.test.ts (file gone), one in a.test.ts (file gone)";
+    assert_eq!(gone(None, "a.test.ts")?, both);
+    assert_eq!(gone(None, "b.test.ts")?, format!("{both}, one in b.test.ts"));
+    Ok(())
+}
+
+#[test]
 fn git_lab_resolves_builtin_bug_tests_and_invariants_and_diffs_law_gates() -> Result<()> {
     let root = ScratchDir::new("ratchet-s7s8")?;
     let head = root.join("issue-7");

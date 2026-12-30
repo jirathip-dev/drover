@@ -984,7 +984,7 @@ fn classify_heavy_case(
     prs: &[HostPr],
     asked: &std::collections::HashSet<u64>,
     in_flight: usize,
-) -> crate::dispatch::DispatchClass {
+) -> anyhow::Result<crate::dispatch::DispatchClass> {
     use crate::model::LaneInfo;
     use std::collections::{HashMap, HashSet};
     let lane_map = HashMap::from([(
@@ -998,7 +998,9 @@ fn classify_heavy_case(
     let (empty_done, empty_facts) = (HashSet::new(), HashMap::new());
     let running = super::machines::Running::default();
     let small_files = HashMap::from([(12u64, vec!["a.rs".into()])]);
+    let store = crate::db::Store::open_memory()?;
     let plan = super::HeavyPlanCtx {
+        store: crate::db::StoreAccess::Direct(&store),
         worktrees: &StubWt(HashMap::new()),
         cfg,
         host,
@@ -1017,7 +1019,7 @@ fn classify_heavy_case(
         effective_cap: 2,
         now: 100,
     };
-    super::classify_entry_for_heavy_plan(target, &plan)
+    Ok(super::classify_entry_for_heavy_plan(target, &plan))
 }
 
 #[test]
@@ -1039,25 +1041,25 @@ fn classify_entry_for_heavy_plan_guards() -> anyhow::Result<()> {
     );
     (blocked.blocked_by, live.lane) = (vec![99], Some("live".into()));
     assert_eq!(
-        classify_heavy_case(&host, &entry(IssueStage::Parked), &cfg, &prs, &empty_asked, 0),
+        classify_heavy_case(&host, &entry(IssueStage::Parked), &cfg, &prs, &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &prs, &HashSet::from([12u64]), 0),
+        classify_heavy_case(&host, &q, &cfg, &prs, &HashSet::from([12u64]), 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(
-        classify_heavy_case(&host, &blocked, &cfg, &prs, &empty_asked, 0),
+        classify_heavy_case(&host, &blocked, &cfg, &prs, &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(
-        classify_heavy_case(&host, &live, &cfg, &prs, &empty_asked, 0),
+        classify_heavy_case(&host, &live, &cfg, &prs, &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(host.with_state(|s| s.pr_checks_calls)?, 0);
     let calls_before = host.with_state(|s| s.pr_checks_calls)?;
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &[draft_pr], &empty_asked, 0),
+        classify_heavy_case(&host, &q, &cfg, &[draft_pr], &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(host.with_state(|s| s.pr_checks_calls)?, calls_before);
@@ -1077,20 +1079,20 @@ fn classify_entry_for_heavy_plan_classes() -> anyhow::Result<()> {
     host.with_state(|s| s.checks.insert(def_pr.head_sha.clone(), CheckState::None))?;
     let (prs, q) = (vec![def_pr], entry(IssueStage::Queued));
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &prs, &empty_asked, 0),
+        classify_heavy_case(&host, &q, &cfg, &prs, &empty_asked, 0)?,
         DispatchClass::FastCheck
     );
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &[], &empty_asked, 1),
+        classify_heavy_case(&host, &q, &cfg, &[], &empty_asked, 1)?,
         DispatchClass::DeferrableBuild
     );
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &[], &empty_asked, 2),
+        classify_heavy_case(&host, &q, &cfg, &[], &empty_asked, 2)?,
         DispatchClass::NonHeavy
     );
     let paused = RepoConfig { paused: true, ..cfg };
     assert_eq!(
-        classify_heavy_case(&host, &q, &paused, &[], &empty_asked, 0),
+        classify_heavy_case(&host, &q, &paused, &[], &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     Ok(())

@@ -3,11 +3,13 @@ use super::{
     auto_adopt_candidates_trusted, is_first_impl_candidate, match_default_branch_pr, match_eligible_pr_for_entry,
 };
 use super::{checks, is_open_ready_same_repo_pr, pr_body, sync_snapshot_entry};
-use super::{DriveReport, ExpectedPrState, HeavyPlanCtx, LaneCtx, PrSnapshot};
+use super::{DriveReport, ExpectedPrState, HeavyPlanCtx, LaneCtx, PrSnapshot, WorktreeManager};
 use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
 use crate::flow::{in_flight_limit, next_pre_impl_stage, takes_place, FlowAction};
+use crate::host::RepoHost;
 use crate::model::{CheckState, HostPr, InFlight, IssueStage, QueueEntry, CAP_WAIT};
+use crate::ratchet::lower_counts;
 use crate::records::pr_match::default_impl_branch;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -17,8 +19,18 @@ impl HeavyPlanCtx<'_> {
         let Some(pr) = pr.filter(|pr| is_open_ready_same_repo_pr(pr)) else {
             return Ok(CheckState::None);
         };
-        pr_body::status(self.cfg, self.host, self.worktrees, entry, pr, !self.lanes_known)
+        let posted = pr_body::status(self.cfg, self.host, self.worktrees, entry, pr, !self.lanes_known)?;
+        with_answers(self.store, entry, pr, posted)
     }
+}
+
+fn with_answers(store: StoreAccess<'_>, entry: &QueueEntry, pr: &HostPr, posted: CheckState) -> Result<CheckState> {
+    if posted != CheckState::Pass {
+        return Ok(posted);
+    }
+    let instead =
+        store.with(|s| lower_counts::instead_of_pass(s, &entry.repo, (entry.issue, pr.number), &pr.head_sha))?;
+    Ok(instead.unwrap_or(posted))
 }
 
 pub(super) fn hands_over_to_ci(entry: &QueueEntry, pr: Option<&HostPr>) -> bool {
@@ -101,6 +113,28 @@ fn cap_reason(in_flight: usize, cfg: &RepoConfig, report: &DriveReport) -> Strin
 }
 
 impl LaneCtx<'_> {
+    pub(super) fn checks(
+        &self,
+        (host, worktrees): (&dyn RepoHost, &dyn WorktreeManager),
+        entry: &QueueEntry,
+        pr: &HostPr,
+        busy: bool,
+        report: &mut DriveReport,
+    ) -> Result<CheckState> {
+        let posted = pr_body::status(self.cfg, host, worktrees, entry, pr, busy)?;
+        let checks = with_answers(self.store, entry, pr, posted)?;
+        if checks == CheckState::Fail && posted == CheckState::Pass && !self.cfg.uses_host_ci() {
+            let again = host.post_commit_status(&pr.head_sha, "failure", "drover/checks", lower_counts::REJECTED);
+            if let Err(err) = again {
+                report.actions.push(format!(
+                    "{}#{}: failed to post the owner's no on PR #{}, retrying next tick: {err:#}",
+                    self.repo_name, entry.issue, pr.number
+                ));
+            }
+        }
+        Ok(checks)
+    }
+
     pub(super) fn gives_place_back(
         &self,
         entry: &mut QueueEntry,
