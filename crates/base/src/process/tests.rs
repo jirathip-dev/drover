@@ -1,7 +1,6 @@
 use super::{
-    call_until, collect, feed_stdin, is_timeout, pipe::read_while, run_capture, run_group, run_group_stdout,
-    run_last_lines, run_until, run_with_stdin, running::Unsettled, spawn_and_wait, Clock, Limit, Stderr, Stopped,
-    Until, WAITING_ENV,
+    call_until, collect, is_timeout, pipe::read_while, run_capture, run_group, run_group_stdout, run_last_lines,
+    run_until, run_with_stdin, running::Unsettled, spawn_and_wait, Clock, Limit, Stderr, Stopped, Until, WAITING_ENV,
 };
 use crate::lockfile::{self, Mode};
 use anyhow::{anyhow, Context, Result};
@@ -174,22 +173,6 @@ fn run_last_lines_keeps_only_whole_lines_at_the_end_of_stderr() -> Result<()> {
         assert!(out.stdout.is_empty(), "stdout was kept: {} bytes", out.stdout.len());
         assert_eq!(out.status.code() == Some(75), script.ends_with("75"), "{script}");
     }
-    Ok(())
-}
-
-#[test]
-fn feed_stdin_writes_input_and_discards_output() -> Result<()> {
-    let dir = scratch("feed")?;
-    let sink = dir.join("got");
-    let script = format!(
-        "cat > {}; head -c 4000000 /dev/zero; head -c 4000000 /dev/zero >&2",
-        sink.display()
-    );
-    let (status, written) = feed_stdin(Command::new("sh").args(["-c", &script]), b"payload")?;
-    written?;
-    assert!(status.success());
-    assert_eq!(std::fs::read_to_string(&sink)?, "payload");
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 

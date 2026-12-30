@@ -1,3 +1,4 @@
+use super::AutoAnswer;
 use serde::{Deserialize, Serialize};
 
 /// How the review and fix rounds of a PR go.
@@ -9,6 +10,9 @@ pub struct RoundsConfig {
     /// Fix lanes of a Gatekeeper repo rerun the failed gates, the core gates and related tests, not the full check (default: off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub light_fix_checks: bool,
+    /// Routine asks Drover may answer itself (`[[repo.<name>.auto_answer]]`), each up to its limit. Empty asks the owner everything.
+    #[serde(default, rename = "auto_answer", skip_serializing_if = "Vec::is_empty")]
+    pub auto_answers: Vec<AutoAnswer>,
 }
 
 impl Default for RoundsConfig {
@@ -16,6 +20,7 @@ impl Default for RoundsConfig {
         Self {
             blockers_only_from_round: default_blockers_only_from_round(),
             light_fix_checks: false,
+            auto_answers: Vec::new(),
         }
     }
 }

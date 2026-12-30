@@ -1,6 +1,7 @@
 mod agent_keys;
 mod apns;
 mod ask_images;
+mod auto_answer;
 mod batch;
 mod bundle;
 mod cloud;
@@ -21,7 +22,7 @@ use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::stage::{stage_feedback_key, PreImplStage};
 use crate::model::{
     allocate_fresh_branch, claim_wait_reason, is_park_answer, match_offered_adopt_pr, offered_adopt_prs,
-    resolve_ask_choice, AgentKeyInfo, AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem,
+    resolve_ask_choice, AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem,
     SpikeDecision, SpikeState, WorkflowState, APPROVE_STAGE_OPTION, BODY_ASK_KIND, DEFAULT_CLAIM_TTL_SECS, FLEET_SCOPE,
     MERGE_ASK_KIND, PARK_OPTION, REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS,
     ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
@@ -30,7 +31,6 @@ use crate::records::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
@@ -39,7 +39,7 @@ use std::sync::Mutex;
 /// Most events one [`Store::list_events`] call returns.
 pub const MAX_EVENTS_PAGE: usize = 500;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,7 +118,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         token_hash TEXT NOT NULL UNIQUE,
         created_at INTEGER NOT NULL,
         revoked_at INTEGER,
-        read_only INTEGER NOT NULL DEFAULT 0
+        read_only INTEGER NOT NULL DEFAULT 0,
+        answers TEXT NOT NULL DEFAULT '[]'
     );
 
     CREATE TABLE IF NOT EXISTS followup_seen (
@@ -335,6 +336,7 @@ impl Store {
                 add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
                 add_column_if_missing(&conn, "lane_watch", "is_job", "INTEGER NOT NULL DEFAULT 0")?;
                 add_column_if_missing(&conn, "agent_keys", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
+                add_column_if_missing(&conn, "agent_keys", "answers", "TEXT NOT NULL DEFAULT '[]'")?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
         }
@@ -3110,53 +3112,6 @@ impl Store {
         Ok(owned.flatten().is_some_and(|o| o != 0))
     }
 
-    pub fn create_agent_key(&self, name: &str, read_only: bool) -> Result<String> {
-        let now = Self::now_ts();
-        let raw_token = agent_keys::generate_token()?;
-        let hash = hash_token(&raw_token);
-        self.conn.execute(
-            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at, read_only)
-             VALUES (?1, ?2, ?3, NULL, ?4)
-             ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at,
-                revoked_at = NULL, read_only = excluded.read_only",
-            params![name, hash, now, read_only],
-        )?;
-        Ok(raw_token)
-    }
-
-    pub fn verify_agent_key(&self, token: &str) -> Result<Option<AgentKeyInfo>> {
-        let hash = hash_token(token);
-        self.conn
-            .query_row(
-                "SELECT name, created_at, revoked_at, read_only FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
-                params![hash],
-                agent_key,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name, created_at, revoked_at, read_only FROM agent_keys ORDER BY name ASC")?;
-        let rows = stmt.query_map([], agent_key)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
-        let now = Self::now_ts();
-        let n = self.conn.execute(
-            "UPDATE agent_keys SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
-            params![now, name],
-        )?;
-        Ok(n > 0)
-    }
-
     /// Adds or replaces the subscription for its endpoint.
     pub fn push_subscribe(&self, sub: &PushSubscription) -> Result<PushSubscription> {
         let now = Self::now_ts();
@@ -3604,17 +3559,6 @@ fn is_retry_impl_answer(answer: &str) -> bool {
     answer.trim().eq_ignore_ascii_case(RETRY_IMPL_OPTION)
 }
 
-fn hash_token(token: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(token.as_bytes());
-    let bytes = h.finalize();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 fn row_str<'a>(r: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<&'a str> {
     r.get_ref(idx)?
         .as_str()
@@ -3633,15 +3577,6 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
         kind: r.get(4)?,
         actor: r.get(5)?,
         data: crate::records::mirror::public_data(row_str(r, 4)?, data),
-    })
-}
-
-fn agent_key(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentKeyInfo> {
-    Ok(AgentKeyInfo {
-        name: r.get(0)?,
-        created_at: r.get(1)?,
-        revoked_at: r.get(2)?,
-        read_only: r.get(3)?,
     })
 }
 

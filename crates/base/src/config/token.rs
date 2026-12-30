@@ -1,5 +1,5 @@
-use super::{expand_tilde, filled_text, RepoConfig};
-use anyhow::{ensure, Context, Result};
+use super::{expand_tilde, RepoConfig};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::fs::{Metadata, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -17,6 +17,20 @@ impl RepoConfig {
 fn read_token(file: &Path) -> Result<String> {
     let path = expand_tilde(file);
     filled_text("token_file", &path, &read_own_file("token_file", &path)?)
+}
+
+pub(super) fn read_private_file(key: &str, file: &Path) -> Result<String> {
+    let path = expand_tilde(file);
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("reading {key} {}", path.display()))?;
+    filled_text(key, &path, &raw)
+}
+
+fn filled_text(key: &str, path: &Path, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("{key} {} is empty", path.display()));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub(super) fn read_own_file(key: &str, file: &Path) -> Result<String> {

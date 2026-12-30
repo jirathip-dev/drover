@@ -1,4 +1,5 @@
 mod allowed_hosts;
+mod auto_answer;
 pub mod backup;
 mod bundle;
 pub mod cloud;
@@ -14,6 +15,7 @@ pub mod rounds;
 pub mod runners;
 mod token;
 
+pub use crate::config::auto_answer::AutoAnswer;
 pub use crate::config::backup::BackupConfig;
 pub use crate::config::bundle::BundleConfig;
 use crate::config::cloud::CloudConfig;
@@ -21,6 +23,7 @@ pub use crate::config::names::{scrub_names, OutsideMask, PRIVATE_NAMES_ENV};
 pub use crate::config::playbook::Playbook;
 pub use crate::config::remote::RemoteHostConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};
+use crate::config::token::read_private_file;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -193,20 +196,6 @@ impl WebhookConfig {
             None => Ok(Some(self.secret.clone()).filter(|s| !s.is_empty())),
         }
     }
-}
-
-fn read_private_file(key: &str, file: &Path) -> Result<String> {
-    let path = expand_tilde(file);
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("reading {key} {}", path.display()))?;
-    filled_text(key, &path, &raw)
-}
-
-fn filled_text(key: &str, path: &Path, raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("{key} {} is empty", path.display()));
-    }
-    Ok(trimmed.to_string())
 }
 
 pub fn parse_without_values<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
@@ -1033,6 +1022,7 @@ impl Config {
                 anyhow::bail!("repo.{name}.batch_max must be at least 1 (1 or unset turns batching off)");
             }
             resolve::validate(name, r)?;
+            auto_answer::validate(name, r)?;
             validate_repo_jobs(name, r, &mut seen_job_lanes)?;
         }
         if let Some(r) = &self.ui_sync_repo {

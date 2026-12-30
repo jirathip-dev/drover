@@ -953,6 +953,39 @@ drops it, and the new head or PR gets its own review.
 ended without a result while nobody had claimed the issue. A repair by someone else is not counted, so it never brings
 the question closer. "Give one more fix round" gives one back, and the review round still goes on from where it was.
 
+## Answers Drover may give itself
+
+Without rules, Drover asks you everything. A rule lets it give one routine answer itself, so that no ask opens:
+
+```toml
+[[repo.my-repo.auto_answer]]
+kind = "merge-stuck"
+answer = "Retry the merge"
+limit = 1                      # default 1, counted per PR
+
+[[repo.my-repo.auto_answer]]
+kind = "escalate"
+answer = "Give one more fix round"
+```
+
+These are the only rules there are:
+
+| `kind` | `answer` | Given when |
+| --- | --- | --- |
+| `merge-stuck` | `Retry the merge` | Checks and review passed at the current head, and Git shows no conflict. The merge gets one more try |
+| `escalate` | `Give one more fix round` | The last fix round changed the code, and it now fails in another way |
+| `escalate` | `Rebase in another fix round` | The same, for a conflict |
+
+- Everything else goes to you: plans, laws, ratchet baselines, promotion to main, spending, dependencies and deletions. A
+  rule for another kind or answer is a config error, and so is `limit = 0`.
+- Once a PR used up `limit`, the next ask opens as usual. So does one whose conditions do not hold or cannot be known.
+- A merge by Drover of the integration branch into the PR is not a change of the code.
+- A failure is another one when it is of another kind (a check, a review, a conflict), names other conflicting files, or
+  has other words in its report. Numbers do not count, so a new duration or line number is no difference. A review that
+  puts the same finding in other words does count as another failure.
+- Each answer records an `ask-auto-answered` event with `pr`, `kind`, `answer`, `times`, `limit` and the `evidence`: the
+  heads, the failures and the tries it was based on.
+
 ## Stalled lanes and account rotation
 
 ```toml
@@ -1250,7 +1283,15 @@ has a `note` that says so. See [private names in what Drover sends](#private-nam
   repeats the event name.
 - The address and secret are kept out of logs, status, errors and process arguments. Config errors give the line
   number and never quote the line.
-- An event is sent once, with an 8 second limit. A failed delivery is not retried or recorded.
+- A delivery counts when the receiver answers with a 2xx code within 8 seconds. Redirects are not followed. A failed one
+  is tried again after 5 seconds, 30 seconds and 2 minutes, and then given up. When Drover stops or a CLI command ends,
+  the tries that are left follow at once, for at most 10 seconds.
+- Each failed try records a `webhook-failed` event with `webhook` (the number of the hook in the file, from 1), `event`,
+  `try`, `of` and `error`. A later success records `webhook-delivered`. Neither holds the address, the secret or the
+  body. `drover events` shows them.
+- The same event can arrive twice, for example when the first answer was lost, and a retried one can arrive late. Read
+  the ask by its id before you act on it.
+- To let a woken agent answer, give it a [key for some ask kinds](mcp.md#keys-that-may-answer-some-asks).
 
 ### Watch what needs you
 

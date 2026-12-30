@@ -43,6 +43,7 @@ the actor is `mcp:<key name>`.
 ```sh
 drover key create my-agent        # prints the key once; only its sha256 is stored
 drover key create watcher --read-only   # can list and read, cannot change anything
+drover key create woken --answers merge-stuck,escalate   # can also answer asks of these kinds
 drover key revoke my-agent        # the key stops working at once
 ```
 
@@ -70,6 +71,18 @@ key under an existing name replaces the old key and its access.
 
 The limit holds for `/mcp` only. The REST API under `/api/v1` asks for no key, so do not give a watcher on another
 machine access to that.
+
+### Keys that may answer some asks
+
+A key made with `--answers <kind,…>` is a read-only key that can also call `drover_ask_answer`, for asks of the listed
+kinds only. Any other ask is refused, so an agent that a [webhook](configuration.md#outgoing-webhooks) woke cannot approve
+an owner decision. Use it like this:
+
+1. The hook sends `ask.opened` with `ask_id` and `ask_kind`.
+2. The agent reads the ask with `drover_asks_list`.
+3. It answers with `drover_ask_answer`, or leaves the ask to the owner.
+
+An older Drover treats such a key as read-only. As above, the limit holds for `/mcp` and not for the REST API.
 
 ## Watch Drover from any tool
 

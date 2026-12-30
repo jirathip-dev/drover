@@ -2817,9 +2817,9 @@ pub fn drive_repo_with_context(
         if turn.checking.iter().any(|c| c.owns(entry, facts.pr.as_ref())) {
             continue;
         }
-        let decided = decide(&facts, can_start_new, &done_issues);
-        let decided = name_limit(decided, others, cfg, &report);
-        let decided = stuck_merge::route(&facts, decided);
+        let decide = |f: &IssueFacts| decide(f, can_start_new, &done_issues);
+        let decided = ctx.decide_round(entry, &mut expected_pr, &mut facts, decide, actor, &mut report)?;
+        let decided = stuck_merge::route(&facts, name_limit(decided, others, cfg, &report));
         let decided = lane_push::fix_leak(&facts, decided);
         let decided = crate::bundle::limit_size(&ctx, worktrees, &facts, decided)?;
         let decided = crate::bundle::hold_closed(&ctx, host, entry.issue, decided)?;
@@ -3836,6 +3836,7 @@ pub fn drive_repo_with_context(
     Ok(Some(report))
 }
 
+mod auto_answer;
 pub mod batch;
 pub mod body_gate;
 pub mod checks;

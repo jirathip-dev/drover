@@ -1,3 +1,4 @@
+mod agent_key;
 mod checked;
 mod claim;
 pub mod events;
@@ -218,6 +219,7 @@ impl IssueStage {
     }
 }
 
+pub use agent_key::AgentKeyInfo;
 pub use checked::FailedInput;
 pub use in_flight::{InFlight, CAP_WAIT};
 pub use lane::{LaneError, LaneInfo, LaneStep};
@@ -774,15 +776,6 @@ pub struct LandHold {
     pub reason: String,
     pub actor: String,
     pub since: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentKeyInfo {
-    pub name: String,
-    pub created_at: i64,
-    pub revoked_at: Option<i64>,
-    /// The key can list and read over MCP and is refused by every tool that changes something.
-    pub read_only: bool,
 }
 
 /// An open PR on a repo's host not currently tracked by any active `queue_items` row (e.g. a draft or ready PR opened by T3, Claude, Codex, or by hand).

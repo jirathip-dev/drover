@@ -6,7 +6,7 @@ use crate::model::{AskRecord, HostIssue, QueueEntry};
 use crate::schedule::Schedule;
 use crate::service_api::ServiceApi;
 use crate::{mirror_watch::intake, outbound};
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use drover_mirrors::mirror_sync::MirrorSyncResult;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -125,6 +125,18 @@ impl DroverService {
     /// Fails when only the owner may answer ask `id`, as for issues from the GitHub mirror.
     pub fn check_agent_may_answer(&self, id: &str) -> Result<()> {
         intake::check_agent_may_answer(self, id)
+    }
+
+    /// Fails unless ask `id` is of one of the `kinds` a key may answer.
+    pub fn check_ask_kind(&self, id: &str, kinds: &[String]) -> Result<()> {
+        let ask = self.with_read_store(|s| s.get_ask(id))?;
+        let kind = ask.map(|a| a.kind).with_context(|| format!("ask `{id}` not found"))?;
+        ensure!(
+            kinds.contains(&kind),
+            "ask `{id}` is refused: this agent key may answer only {}, not `{kind}`",
+            kinds.join(", ")
+        );
+        Ok(())
     }
 
     pub fn deliver_outbound_ci(&self) -> Result<()> {

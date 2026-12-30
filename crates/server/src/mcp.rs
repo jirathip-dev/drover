@@ -1,3 +1,5 @@
+mod caller;
+
 use crate::api::AppState;
 use anyhow::Result;
 use axum::extract::State;
@@ -10,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
+
+pub use caller::Caller;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -63,48 +67,6 @@ impl RpcResponse {
     }
 }
 
-/// Who sent a request, and whether the key it came with can only read.
-pub struct Caller {
-    pub actor: String,
-    pub read_only: bool,
-    /// The process has its own copy of the config, so each call reads `paused` from the file first.
-    pub follows_file: bool,
-}
-
-impl Caller {
-    #[must_use]
-    pub fn full(actor: &str) -> Self {
-        Self {
-            actor: actor.into(),
-            read_only: false,
-            follows_file: false,
-        }
-    }
-
-    fn catch_up(&self, svc: &DroverService, name: &str) -> Result<()> {
-        if !self.follows_file {
-            return Ok(());
-        }
-        match svc.follow_config_file() {
-            Err(err) if TOOL_SPECS.iter().any(|t| t.0 == name && t.1 == Effect::Changes) => {
-                anyhow::bail!("nothing was done, because the config file cannot be read: {err:#}")
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn can_use(&self, tool: &ToolSpec) -> bool {
-        !self.read_only || tool.1 == Effect::Reads
-    }
-
-    fn check(&self, name: &str) -> Result<()> {
-        if self.read_only && !TOOL_SPECS.iter().any(|t| t.0 == name && self.can_use(t)) {
-            anyhow::bail!("`{name}` is refused: this agent key can only read");
-        }
-        Ok(())
-    }
-}
-
 pub fn router() -> Router<AppState> {
     Router::new().route("/mcp", post(mcp_http))
 }
@@ -135,10 +97,11 @@ async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
     };
 
     let svc = Arc::clone(&st.service);
-    let is_mutation = req.method == "tools/call" && !key.read_only;
+    let is_mutation = req.method == "tools/call" && !(key.read_only && key.answers.is_empty());
     let caller = Caller {
         actor: format!("mcp:{}", key.name),
         read_only: key.read_only,
+        answers: key.answers,
         follows_file: false,
     };
     let res = tokio::task::spawn_blocking(move || handle_request(&svc, &caller, &req)).await;
@@ -365,6 +328,7 @@ fn call_tool(svc: &Arc<DroverService>, caller: &Caller, name: &str, raw: &Value)
         "drover_ask_answer" => {
             let id = a.req_str("id")?;
             svc.check_agent_may_answer(id)?;
+            caller.check_answer(svc, id)?;
             to_val(svc.answer_ask(id, a.req_str("choice")?, actor)?)
         }
         "drover_events" => to_val(svc.recent_events(a.opt_str("repo"), a.opt_usize("limit", 40).min(500))?),
@@ -663,7 +627,7 @@ mod tests {
         Caller {
             actor: "mcp:watcher".into(),
             read_only: true,
-            follows_file: false,
+            ..Caller::full("")
         }
     }
 
@@ -718,6 +682,39 @@ mod tests {
         assert!(call(&svc, &watcher(), "drover_unlisted", &args).contains("can only read"));
         assert_eq!(tool_definitions(&Caller::full("mcp:agent")).len(), TOOL_SPECS.len());
         assert!(call(&svc, &Caller::full("mcp:agent"), "drover_ask_answer", &args).contains("answered"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_for_some_ask_kinds_reads_and_answers_only_those() -> Result<()> {
+        let svc = quiet_service(speed_app_only_config(), FakeLaneRunner::new())?;
+        let key = svc.verify_agent_key(&svc.create_answer_key("woken", &["merge-stuck".into()])?)?;
+        let key = key.ok_or_else(|| anyhow::anyhow!("no key"))?;
+        assert!(key.read_only, "an older Drover must not take it for a full key");
+        let woken = Caller {
+            read_only: key.read_only,
+            answers: key.answers,
+            ..Caller::full("mcp:woken")
+        };
+        let answer = |kind: &str| -> Result<String> {
+            let ask = svc.create_ask("demo", None, kind, "Go?", &["Yes".into()], "test")?;
+            Ok(call(
+                &svc,
+                &woken,
+                "drover_ask_answer",
+                &json!({ "id": ask.id, "choice": "Yes" }),
+            ))
+        };
+        assert!(answer("merge-stuck")?.contains("answered"));
+        for kind in ["law", "owner", "escalate"] {
+            assert!(answer(kind)?.contains("may answer only merge-stuck"), "{kind}");
+        }
+        assert_eq!(svc.list_asks(None, true)?.len(), 3);
+        let args = json!({ "repo": "demo", "issue": 1, "question": "?", "kind": "merge-stuck", "paused": true });
+        for tool in ["drover_ask_create", "drover_queue_remove", "drover_repo_pause"] {
+            assert!(call(&svc, &woken, tool, &args).contains("is refused"), "{tool}");
+        }
+        assert!(svc.create_answer_key("woken", &[" ".into()]).is_err());
         Ok(())
     }
 

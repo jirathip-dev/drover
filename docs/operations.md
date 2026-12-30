@@ -150,7 +150,8 @@ A merge that fails leaves its reason in `drover waiting` and one `merge-refused`
   instead.
 
 After three failed tries for a PR, Drover asks the owner once, naming the PR and the reason. "Retry the merge" starts
-with three new tries. An update made by Drover keeps the count; any other new commit starts it again.
+with three new tries. An update made by Drover keeps the count; any other new commit starts it again. A
+[rule](configuration.md#answers-drover-may-give-itself) can allow one more try before you are asked.
 
 Drover ignores curl configuration and refuses redirects. It saves the reviewed PR, branch, commit and
 target before sending a merge. If the response is lost, the next drive can confirm that exact merge

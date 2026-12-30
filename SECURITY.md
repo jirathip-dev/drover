@@ -23,7 +23,7 @@ run with the owner's shell, credentials and git identity. Know what it does and 
   protects against web pages in your browser. It does not stop a program that can reach the port.
 - MCP over HTTP (`/mcp`) needs a Bearer agent key (`drover key create`). Only the key's sha256 is stored, a key is
   shown once, and `drover key revoke` ends it at once. Every change made over MCP is logged under the key's name. Give an
-  agent that only watches a `--read-only` key.
+  agent that only watches a `--read-only` key, and one that may answer routine asks an `--answers` key.
 - Inbound webhooks (`/api/v1/hooks/{repo}`) are checked against `X-Anvil-Signature-256` (HMAC-SHA256 over the
   raw body) when the repo sets `hook_secret`; set one whenever the port is reachable by anything but the forge.
 

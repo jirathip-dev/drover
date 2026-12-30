@@ -2356,6 +2356,10 @@ impl DroverService {
         self.with_store(|s| s.create_agent_key(name, read_only))
     }
 
+    pub fn create_answer_key(&self, name: &str, kinds: &[String]) -> Result<String> {
+        self.with_store(|s| s.create_answer_key(name, kinds))
+    }
+
     pub fn verify_agent_key(&self, token: &str) -> Result<Option<AgentKeyInfo>> {
         self.with_read_store(|s| s.verify_agent_key(token))
     }

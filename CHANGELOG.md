@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `[[repo.<name>.auto_answer]]` lets Drover give a routine answer itself, up to a limit per PR: retry a stuck merge, or
+  give one more fix round after a round that made progress. Nothing else can be answered by a rule. Each answer records an
+  `ask-auto-answered` event with its evidence. Off by default. See
+  [answers Drover may give itself](docs/configuration.md#answers-drover-may-give-itself) (#349).
+- A webhook delivery that fails is tried up to three more times, and each failed try records a `webhook-failed` event.
+  See [outgoing webhooks](docs/configuration.md#outgoing-webhooks) (#349).
+- `drover key create <name> --answers <kind,…>` makes a key that can read, and answer only asks of those kinds. See
+  [keys that may answer some asks](docs/mcp.md#keys-that-may-answer-some-asks) (#349).
 - `resolve_files` under `[repo.<name>]` names the files `resolve_cmd` rebuilds. Two PRs that conflict only in these files
   no longer wait for each other's review. An older Drover ignores that key. See
   [configuration](docs/configuration.md#conflicts-in-generated-files) (#508).

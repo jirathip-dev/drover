@@ -44,17 +44,23 @@ pub(super) struct Receiver {
 
 impl Receiver {
     pub(super) fn start() -> Result<Self> {
+        Self::answering(&[])
+    }
+
+    fn answering(first: &'static [u16]) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}/{TOKEN}", listener.local_addr()?);
         let (tx, got) = mpsc::channel();
         std::thread::spawn(move || {
+            let mut codes = first.iter().copied().chain(std::iter::repeat(204));
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let Ok(received) = receive(&stream) else { continue };
                 if tx.send(received).is_err() {
                     return;
                 }
-                drop(stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"));
+                let code = codes.next().unwrap_or(204);
+                drop(write!(stream, "HTTP/1.1 {code} Said\r\nConnection: close\r\n\r\n"));
             }
         });
         Ok(Self { url, got })
@@ -142,9 +148,40 @@ fn drive_to_ask((svc, host, lanes): &Demo) -> Result<(u64, Vec<DriveReport>)> {
     Ok((issue.number, svc.drive_now(Some("demo"), "test")?))
 }
 
-fn skipped(svc: &DroverService) -> Result<Vec<String>> {
-    let events = svc.with_store(|s| s.list_events(None, None, &["webhook-skipped".into()], 10))?;
+fn recorded(svc: &DroverService, kind: &str) -> Result<Vec<String>> {
+    let events = svc.with_store(|s| s.list_events(None, None, &[kind.into()], 10))?;
     Ok(events.iter().map(|e| e.data.to_string()).collect())
+}
+
+#[test]
+fn a_failed_delivery_is_recorded_and_tried_again_a_few_times() -> Result<()> {
+    for (codes, failed, delivered) in [(&[500, 302][..], 2, 1), (&[503; 9], 4, 0)] {
+        let receiver = Receiver::answering(codes)?;
+        let hook = WebhookConfig {
+            url: receiver.url.clone(),
+            events: ask_events(),
+            ..WebhookConfig::default()
+        };
+        let (svc, ..) = demo(hook, one_round())?;
+        svc.create_ask("demo", Some(7), "owner", "Globex pays?", &[], "test")?;
+        let sent = receiver.all(&svc);
+        assert_eq!(sent.len(), failed + delivered);
+        assert!(sent.windows(2).all(|two| matches!(two, [a, b] if a.body == b.body)));
+        let told = recorded(&svc, "webhook-failed")?;
+        assert_eq!(
+            (told.len(), recorded(&svc, "webhook-delivered")?.len()),
+            (failed, delivered)
+        );
+        assert!(
+            told.last().is_some_and(|e| e.contains(&format!("HTTP {}", codes[0]))),
+            "{told:?}"
+        );
+        assert!(
+            !told.concat().contains(TOKEN) && !told.concat().contains("Globex"),
+            "{told:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -270,7 +307,7 @@ fn an_unusable_file_sends_nothing_and_the_drive_goes_on() -> Result<()> {
             let (_, reports) = drive_to_ask(&demo)?;
             assert!(acted(&reports, "escalated ask"), "{reports:?}");
             assert!(receiver.all(&demo.0).is_empty(), "{key} {why}: sent anyway");
-            let told = skipped(&demo.0)?;
+            let told = recorded(&demo.0, "webhook-skipped")?;
             assert!(
                 matches!(told.as_slice(), [one] if one.contains(key) && one.contains(why)),
                 "{told:?}"

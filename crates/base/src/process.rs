@@ -258,11 +258,6 @@ pub fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Result<(Output, std::i
     Ok((child.wait_with_output()?, written))
 }
 
-pub fn feed_stdin(cmd: &mut Command, input: &[u8]) -> Result<(ExitStatus, std::io::Result<()>)> {
-    let (mut child, written) = spawn_feeding(cmd.stdout(Stdio::null()).stderr(Stdio::null()), input)?;
-    Ok((child.wait()?, written))
-}
-
 fn spawn_feeding(cmd: &mut Command, input: &[u8]) -> Result<(Child, std::io::Result<()>)> {
     let mut child = cmd.stdin(Stdio::piped()).spawn()?;
     let written = child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(input));

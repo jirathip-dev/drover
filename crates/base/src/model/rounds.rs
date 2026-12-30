@@ -1,5 +1,7 @@
+use super::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use super::{IssueStage, QueueEntry, WorkflowState};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Starts the reason of a fix lane that goes on with uncommitted edits in the checkout.
 pub const RECOVER: &str = "Resume the interrupted fix in place.";
@@ -16,6 +18,9 @@ pub struct FixRound {
     /// Drover stopped the lane for a stall or an account at its limit, so the round is not over.
     #[serde(default)]
     pub interrupted: bool,
+    /// A fingerprint of the failed check or review at `head` that the round had to repair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 /// The rounds of a PR that `max_rounds` does not count.
@@ -60,6 +65,7 @@ impl QueueEntry {
 
     /// Start fix round `round` at `head`. It takes the place of a failed review at the same head.
     pub fn start_round(&mut self, round: u32, head: &str, reason: &str) {
+        let failure = self.failure_at(head);
         let rounds = &mut self.workflow.review_rounds;
         if rounds.unanswered.take().is_some_and(|h| h.eq_ignore_ascii_case(head)) {
             rounds.free = rounds.free.saturating_sub(1);
@@ -75,6 +81,7 @@ impl QueueEntry {
             head: head.into(),
             reason,
             interrupted: false,
+            failure,
         });
         self.round = round;
         self.workflow.start_fix_round();
@@ -101,6 +108,26 @@ impl QueueEntry {
         goes_on.then_some(fix.reason.as_str())
     }
 
+    fn failure_at(&self, head: &str) -> Option<String> {
+        let notes = &self.workflow.notes;
+        let here = notes.get(LAST_FAILURE_HEAD_NOTE)?.eq_ignore_ascii_case(head);
+        here.then(|| notes.get(LAST_FAILURE_NOTE).map(|text| fingerprint(text)))?
+    }
+
+    /// The last fix round, if `head` is a later one and `reason` there is known to be another failure than the round had to repair.
+    pub fn round_with_other_failure(&self, head: &str, reason: &str) -> Option<&FixRound> {
+        let fix = self.workflow.review_rounds.fix.as_ref()?;
+        let known = !fix.interrupted && fix.reason != FINISH && !fix.head.eq_ignore_ascii_case(head);
+        let what = |reason| str::split(reason, " in batch ").next().unwrap_or_default();
+        let other = if what(&fix.reason) == what(reason) {
+            let texts = fix.failure.as_ref().zip(self.failure_at(head));
+            what(reason).ends_with(" failed") && texts.is_some_and(|(before, now)| *before != now)
+        } else {
+            true
+        };
+        (known && other).then_some(fix)
+    }
+
     /// Give one round back to `max_rounds`. The PR keeps the rounds it had.
     pub fn grant_round(&mut self) {
         if self.round > 0 {
@@ -115,6 +142,18 @@ impl QueueEntry {
     }
 }
 
+fn fingerprint(text: &str) -> String {
+    let words: BTreeSet<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !w.contains(|c: char| c.is_ascii_digit()))
+        .collect();
+    let bytes = words.iter().flat_map(|w| w.bytes().chain(*b" "));
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
 impl WorkflowState {
     pub fn start_fix_round(&mut self) {
         self.merge_turn = None;
@@ -127,6 +166,7 @@ impl WorkflowState {
 #[cfg(test)]
 mod tests {
     use super::{FINISH, PUBLISH, RECOVER};
+    use crate::model::notes::record_findings;
     use crate::model::tests::queued_entry;
     use crate::model::{IssueStage, QueueEntry};
 
@@ -229,6 +269,41 @@ mod tests {
         }
         entry.forget_fix();
         assert_eq!(entry.interrupted_fix("bbb"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failure_is_another_one_only_when_both_are_known_and_differ() -> serde_json::Result<()> {
+        let slow = "check failed: parser drops a byte in 3.21s at 8f3e1";
+        for (before, now, other) in [
+            (
+                ("checks failed", slow),
+                ("checks failed", "check failed: lexer panics"),
+                true,
+            ),
+            (
+                ("checks failed", slow),
+                ("checks failed", &slow.replace("3.21", "4.7")),
+                false,
+            ),
+            (("checks failed", slow), ("checks failed in batch b1", slow), false),
+            (("checks failed", slow), ("review failed", slow), true),
+            (("checks failed", ""), ("checks failed", slow), false),
+            (("conflicts in a.rs", slow), ("conflicts in a.rs", "other text"), false),
+            (("conflicts in a.rs", ""), ("conflicts in b.rs", ""), true),
+            ((RECOVER, slow), ("review failed", "other text"), false),
+        ] {
+            let mut entry = queued_entry(&[])?;
+            record_findings(&mut entry, Some("aaa"), before.1);
+            entry.start_round(1, "aaa", before.0);
+            assert_eq!(entry.round_with_other_failure("AAA", now.0), None, "unchanged code");
+            record_findings(&mut entry, Some("bbb"), now.1);
+            assert_eq!(
+                entry.round_with_other_failure("bbb", now.0).is_some(),
+                other,
+                "{before:?} {now:?}"
+            );
+        }
         Ok(())
     }
 

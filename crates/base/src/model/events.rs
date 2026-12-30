@@ -6,6 +6,8 @@ pub const BUNDLE_RETURNED_EVENT: &str = "bundle-returned";
 
 pub const BUNDLE_CLOSED_EVENT: &str = "bundle-closed";
 
+pub const ESCALATE_ASK_KIND: &str = "escalate";
+
 pub const CI_EDIT_ASK_KIND: &str = "ci-edit";
 
 pub const INTAKE_ASK_KIND: &str = "mirror-intake";

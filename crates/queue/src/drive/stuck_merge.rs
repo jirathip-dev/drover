@@ -92,14 +92,16 @@ impl Merging<'_> {
             }
         }
         let (repo, cfg) = (self.ctx.repo_name, self.ctx.cfg);
-        let conflicts = self
-            .worktrees
-            .conflicts_with_integration(repo, cfg, &self.pr.head_sha)
-            .unwrap_or_else(|err| {
-                self.say(entry, report, &format!("conflict check failed: {err:#}"));
-                false
-            });
+        let conflicts = self.worktrees.conflicts_with_integration(repo, cfg, &self.pr.head_sha);
+        let clean = matches!(conflicts, Ok(false));
+        let conflicts = conflicts.unwrap_or_else(|err| {
+            self.say(entry, report, &format!("conflict check failed: {err:#}"));
+            false
+        });
         if retry.tries >= MERGE_TRIES && (!conflicts || retry.update_error.is_some()) {
+            if clean && self.retry_by_rule(entry, expected, &retry, report)? {
+                return Ok(Gate::Go);
+            }
             self.ask(entry, expected, &retry, report, opened_asks)?;
             return Ok(Gate::Wait);
         }
@@ -216,6 +218,28 @@ impl Merging<'_> {
             "{}#{}: PR #{} {what}",
             self.ctx.repo_name, entry.issue, self.pr.number
         ));
+    }
+
+    fn retry_by_rule(
+        &self,
+        entry: &mut QueueEntry,
+        expected: &ExpectedPrState,
+        retry: &MergeRetry,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
+        let offered = [RETRY_STUCK_MERGE_OPTION.to_string()];
+        let Some(rule) = self.ctx.cfg.auto_answer(MERGE_ASK_KIND, &offered) else {
+            return Ok(false);
+        };
+        let evidence = json!({"head_sha": retry.head, "checks": "pass", "review": "pass", "conflicts": false,
+            "tries": retry.tries, "reason": retry.note()});
+        let mut answered = entry.clone();
+        answered.workflow.merge_retry = Some(MergeRetry {
+            tries: MERGE_TRIES - 1,
+            ..retry.clone()
+        });
+        self.ctx
+            .answer_by_rule(rule, (entry, answered), expected, &evidence, self.actor, report)
     }
 
     fn ask(

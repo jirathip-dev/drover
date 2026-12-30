@@ -6,6 +6,7 @@
 
 mod backup;
 mod held;
+mod key;
 mod promote;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -354,7 +355,7 @@ enum Cmd {
     #[command(about = "Manage revocable Bearer agent keys for Streamable HTTP /mcp")]
     Key {
         #[command(subcommand)]
-        sub: KeyCmd,
+        sub: key::KeyCmd,
     },
 }
 
@@ -837,22 +838,6 @@ enum AsksCmd {
     Answer {
         id: String,
         choice: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum KeyCmd {
-    Create {
-        name: String,
-        #[arg(
-            long,
-            help = "The key can list and read, and is refused by every tool that changes something"
-        )]
-        read_only: bool,
-    },
-    Ls,
-    Revoke {
-        name: String,
     },
 }
 
@@ -2477,19 +2462,7 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Mcp => drover_server::mcp::serve_stdio(&svc)?,
-        Cmd::Key { sub } => match sub {
-            KeyCmd::Create { name, read_only } => println!("{}", svc.create_agent_key(&name, read_only)?),
-            KeyCmd::Ls => emit(json, &svc.list_agent_keys()?, |keys| {
-                for k in keys {
-                    let access = if k.read_only { "read-only" } else { "full" };
-                    println!(
-                        "{:<20} created={} revoked={:?} access={access}",
-                        k.name, k.created_at, k.revoked_at
-                    );
-                }
-            })?,
-            KeyCmd::Revoke { name } => println!("revoked={}", svc.revoke_agent_key(&name)?),
-        },
+        Cmd::Key { sub } => key::run(sub, &svc, json)?,
         Cmd::Heavy { sub: HeavyCmd::Status } => print_heavy_status(svc.status()?.heavy, &bind_default)?,
         Cmd::Init
         | Cmd::Heavy {
