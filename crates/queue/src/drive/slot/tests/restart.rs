@@ -94,7 +94,7 @@ fn run_until_killed(dir: &Path, name: &str) -> Result<()> {
         trees.run_checks_limited(&cwd, work, &env, Some(lease), &bounds)?;
     } else if batch {
         let tree = trees.batch_tree().context("no batch tree")?;
-        tree.check(&cwd, &work, &env, Some(lease), None)?;
+        tree.check(&cwd, &work, &env, Some(lease), &Bounds::default())?;
     } else if name == "issue-7" {
         trees.run_checks_limited(&cwd, &work, &env, Some(lease), &Bounds::default())?;
     } else {

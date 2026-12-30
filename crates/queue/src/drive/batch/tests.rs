@@ -8,7 +8,6 @@ use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage};
-use crate::process::Limit;
 use crate::records::batch::{Batch, Phase};
 use crate::scratch::ScratchDir;
 use crate::shed::FakeLaneRunner;
@@ -61,6 +60,9 @@ impl BatchTree for Tree {
     fn checkout(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
         Ok(std::env::temp_dir())
     }
+    fn premerge_checkout(&self, repo: &str, cfg: &RepoConfig, commit: &str) -> Result<PathBuf> {
+        self.checkout(repo, cfg, commit)
+    }
     fn switch(&self, _: &RepoConfig, _: &Path, _: &str) -> Result<()> {
         Ok(())
     }
@@ -73,7 +75,7 @@ impl BatchTree for Tree {
         _: &str,
         _: &BTreeMap<String, String>,
         _: Option<&File>,
-        _: Option<Limit>,
+        _: &crate::worktree::Bounds<'_>,
     ) -> Result<CheckRun> {
         self.checks.fetch_add(1, SeqCst);
         Ok(CheckRun {

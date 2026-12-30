@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `premerge_cmd` under `[repo.<name>]` is a quick check of the tree a merge would create, run right before Drover merges a
+  PR or a batch. If it fails, the PR is not merged and gets a fix round with the output. If the integration branch moves
+  meanwhile, it runs again. `premerge_timeout_secs` is its time limit. Off by default; an older Drover ignores both keys.
+  See [configuration](docs/configuration.md#a-quick-check-right-before-a-merge) (#352).
 - A PR that is refused only because it lowers the number of laws, proofs or bug tests now asks the owner once, with both
   numbers and the names of what goes. An approval counts for that PR only, and only down to that number. Before, such a PR
   could not pass even with the owner's yes. See [lower counts](docs/ratchet.md#lower-counts-the-owner-approves) (#569).

@@ -254,8 +254,8 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             &format!("conflicts with `origin/{}` in {files}", facts.integration),
         );
     }
-    if let Some(batch) = e.workflow.batch_mark.as_ref().and_then(|m| m.failed_at(&pr.head_sha)) {
-        return checks_failed(facts, pr, format!("checks failed in batch {batch}"));
+    if let Some(reason) = e.workflow.failed_landing(pr) {
+        return checks_failed(facts, pr, reason);
     }
     if !pr.mergeable {
         return fix_or_escalate(

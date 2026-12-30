@@ -1,6 +1,7 @@
 mod form;
 mod land;
 mod merging;
+mod premerge;
 pub(super) mod rounds;
 
 use crate::records::batch::{numbers, short, Batch, Member, Phase, Step, BRANCH_PREFIX, MEMBER_WAIT, RUNNING};
@@ -9,7 +10,7 @@ pub(crate) use form::Pool;
 pub(crate) use merging::MERGING;
 use merging::{clock, Seen};
 
-use super::checks::{gate_invocation, record_failure, Reservation, Work};
+use super::checks::{gate_invocation, Reservation, Work};
 use super::full_turn::{admit_batch, CAPACITY_WAIT};
 use super::slot::Slot;
 use super::{pr_body, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost, WorktreeManager};
@@ -122,7 +123,7 @@ fn check_alone(
     record_left_out(store, repo, actor, m, why)
 }
 
-fn one_line(why: &str) -> String {
+pub(super) fn one_line(why: &str) -> String {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     why.chars().take(WHY_CHARS).collect()
 }
@@ -683,31 +684,21 @@ impl BatchCtx<'_> {
                 self.cfg().integration
             )
         };
-        let findings = format!(
-            "The combined check of batch {} failed once this PR was added {context}:\n```\n{}\n```",
-            batch.id,
-            batch.log.trim()
-        );
+        let failed = premerge::Failed {
+            findings: format!(
+                "The combined check of batch {} failed once this PR was added {context}:\n```\n{}\n```",
+                batch.id,
+                batch.log.trim()
+            ),
+            tail: batch.log.clone(),
+            check: batch.failed.clone(),
+        };
         batch.bad = None;
         batch.phase = Phase::Landing;
         let id = batch.id.clone();
         self.tx(|s| {
             release(s, self.repo(), &rest)?;
-            save_member(s, self.repo(), culprit.issue, |e| {
-                if e.head_sha.as_deref() != Some(culprit.head.as_str()) {
-                    return;
-                }
-                e.workflow.batch_mark = Some(BatchMark::culprit(&culprit.head, &id));
-                e.waiting = Some(format!("checks failed in batch {id}"));
-                record_failure(e, culprit.pr, &culprit.head, &findings, &batch.failed);
-            })?;
-            self.event(
-                s,
-                Some(culprit.issue),
-                "batch-culprit",
-                &json!({"batch": id, "pr": culprit.pr, "head_sha": culprit.head, "after": batch.members.iter()
-                    .map(|m| m.issue).collect::<Vec<_>>(), "tail": batch.log}),
-            )?;
+            self.send_back(s, &id, &culprit, &batch.members, &failed)?;
             if batch.members.is_empty() {
                 s.batch_delete(self.repo(), &id)
             } else {

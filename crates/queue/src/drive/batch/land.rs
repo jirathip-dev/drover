@@ -8,6 +8,7 @@ use crate::drive::{
 use crate::flow::{batch_grant, unresolved_blockers};
 use crate::host::MergeDeferred;
 use crate::model::{HostPr, IssueStage};
+use crate::process::Stopped;
 use crate::records::batch::{Batch, Member, Phase};
 use crate::records::part::PrText;
 use crate::same_tree;
@@ -172,6 +173,9 @@ impl BatchCtx<'_> {
             Gate::Hold(why) => return self.note(batch, &why),
             Gate::Stale(why) => return self.dissolve(batch, &why, false, report),
         }
+        if !self.passes_premerge(batch, report)? {
+            return Ok(());
+        }
         let (title, body) = match self.text_now(batch)? {
             Ok(text) => text,
             Err(why) => return self.dissolve(batch, &why, true, report),
@@ -191,7 +195,21 @@ impl BatchCtx<'_> {
         self.merge(batch, pr.number, report)
     }
 
-    pub(super) fn merge(&self, batch: &mut Batch, number: u64, report: &mut DriveReport) -> Result<()> {
+    pub(super) fn merge_again(&self, batch: &mut Batch, number: u64, report: &mut DriveReport) -> Result<()> {
+        match self.gate(batch)? {
+            Gate::Go(_) => {}
+            Gate::Hold(why) => return self.note(batch, &why),
+            Gate::Stale(why) => return self.only_look(batch, number, &why),
+        }
+        match self.fails_premerge_again(batch) {
+            Err(err) if err.is::<Stopped>() => Ok(()),
+            Err(err) => Err(err),
+            Ok(Some(why)) => self.only_look(batch, number, &why),
+            Ok(None) => self.merge(batch, number, report),
+        }
+    }
+
+    fn merge(&self, batch: &mut Batch, number: u64, report: &mut DriveReport) -> Result<()> {
         let grant = match self.gate(batch)? {
             Gate::Go(grant) => grant,
             Gate::Hold(why) => return self.note(batch, &why),

@@ -203,4 +203,16 @@ mod tests {
         assert_eq!(out(&dir, &["log", "-1", "--format=%s"])?, "original");
         Ok(())
     }
+
+    #[test]
+    fn git_wrappers_trim_and_report_failures() -> Result<()> {
+        let dir = ScratchDir::new("git-wrappers")?;
+        assert!(ok(&dir, &["init", "-q"]));
+        assert_eq!(out(&dir, &["rev-parse", "--is-inside-work-tree"])?, "true");
+        assert_eq!(raw(&dir, &["rev-parse", "--is-inside-work-tree"])?, "true\n");
+        let err = out(&dir, &["rev-parse", "--verify", "no-such-ref"]).err();
+        assert!(err.is_some_and(|e| e.to_string().starts_with("git rev-parse --verify no-such-ref failed")));
+        assert!(!ok(&dir, &["rev-parse", "--verify", "no-such-ref"]));
+        Ok(())
+    }
 }

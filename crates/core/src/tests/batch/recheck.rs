@@ -14,7 +14,7 @@ fn anvil(batch_max: Option<usize>, gate: &str) -> Result<Rig> {
     Ok(rig)
 }
 
-fn end_lanes(rig: &Rig) -> Result<()> {
+pub(super) fn end_lanes(rig: &Rig) -> Result<()> {
     let live = rig.lanes.with_state(|s| {
         let running = s.lanes.values().filter(|l| l.state == "running");
         running.map(|l| (l.name.clone(), l.role.clone())).collect::<Vec<_>>()

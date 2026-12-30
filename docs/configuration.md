@@ -715,6 +715,51 @@ Batches do not use the command. Their members are already reviewed, so a file re
 without a review. A member that conflicts drops out as before. Once the batch lands, that PR is updated on its own,
 where the command runs and the result is reviewed.
 
+## A quick check right before a merge
+
+Two PRs can each pass the full check against the same integration branch and still be wrong together, without a text
+conflict: a migration that is older than one that just landed, or a generated file with a stamp over many sources. A
+command of the repo can look for that on the tree the merge would create:
+
+```toml
+[repo.my-repo]
+premerge_cmd = "node scripts/premerge.mjs"   # unset (the default): no such check
+premerge_timeout_secs = 60                   # default 60; a run past it blocks the merge
+```
+
+Right before Drover merges a PR, it merges the PR's head into the current integration branch in the scratch worktree
+`<work_dir>/<repo>/premerge` and runs the command there with `sh -lc`, with the same environment as the check. The
+merge is the checked-out commit, and `origin/<integration>` is the branch it lands on. Nothing is installed there and
+nothing is pushed.
+
+| Result | What Drover does |
+|---|---|
+| Exit 0 | Merges, if the integration branch is still at the same commit. |
+| The integration branch moved during the run | Runs it again on the new tree, up to three times. After that the merge waits for the next pass. |
+| Any other exit | Does not merge. The PR gets a fix round with the command's output, and a `premerge-failed` event. |
+| No result: it timed out, was killed, could not start (exit 126 or 127), or the disk is full | Does not merge and blames no PR. `drover waiting` shows why. It tries again like a [failed merge](operations.md#anvil-reviewed-merges) and asks you after three tries. |
+| The PR conflicts with the integration branch | Does not run the command. The PR is updated, like after a merge the host refused. |
+
+The command is not a review and does not replace `drover/checks`, which must still pass on the PR's exact head. It does
+not run while landing is paused, or for a merge you make yourself.
+
+A [batch](#batches-of-reviewed-pull-requests) is judged on the combined commit it would land, after its check passed. If
+the command fails there, Drover runs it on the batch with one PR, then two, and so on, to find the PR that breaks it.
+Only that PR gets a fix round. The batch is dissolved, and the others form a new one that is checked again. If the
+integration branch moved, the batch is dissolved as usual. No result counts as a host error of the landing.
+
+When the host did not answer a merge request for a batch, the command runs again before Drover repeats the request. If it
+fails then, Drover does not ask again. It waits to see whether the first request still lands, and after 30 minutes it
+dissolves the batch, so each PR is checked and judged alone.
+
+The run happens inside the drive pass, and other repos wait for it. Use it for checks that take seconds. It takes no
+heavy slot itself: with `heavy_commands` on a `heavy` repo, a build tool inside it waits for a slot like in a lane, and
+that time counts toward the limit. If it gets no slot, for example with `max_heavy_in_flight = 0`, the run gives no result
+and no PR is blamed.
+
+Hosts offer no merge that pins the base, so a push by someone else in the moment between the last look and the merge is
+not judged.
+
 ## Batches of reviewed pull requests
 
 When checks are the slow part, several reviewed PRs can share one check run and land together:

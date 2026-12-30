@@ -348,10 +348,20 @@ fn the_settings_are_off_by_default_and_refuse_empty_values() -> Result<()> {
     let orphan = "resolve_files = [\"gen/a.txt\"]".to_string();
     let paths = ["", "/a", "./a", "../a", "gen/"].map(|bad| files(&format!("[\"{bad}\"]")));
     let empty = ["resolve_cmd = \" \"", "resolve_timeout_secs = 0"].map(String::from);
-    for bad in paths.iter().chain(&empty).chain([&orphan]) {
+    let premerge = ["premerge_cmd = \" \"", "premerge_timeout_secs = 0"].map(String::from);
+    for bad in paths.iter().chain(&empty).chain([&orphan]).chain(&premerge) {
         let err = parse(bad).err().map_or_default(|e| e.to_string());
-        ensure!(err.contains("repo.demo.resolve_"), "{bad}: {err}");
+        let key = if premerge.contains(bad) {
+            "premerge_"
+        } else {
+            "resolve_"
+        };
+        ensure!(err.contains(&format!("repo.demo.{key}")), "{bad}: {err}");
     }
+    let quick = |repo: &RepoConfig| (repo.rebuild.premerge_cmd.clone(), repo.rebuild.premerge_timeout_secs);
+    assert_eq!(quick(&parse("")?), (None, 60));
+    let set = parse("premerge_cmd = \"make dates\"\npremerge_timeout_secs = 5")?;
+    assert_eq!(quick(&set), (Some("make dates".into()), 5));
     Ok(())
 }
 

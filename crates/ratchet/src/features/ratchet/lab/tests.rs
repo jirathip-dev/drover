@@ -171,3 +171,15 @@ fn git_lab_resolves_builtin_bug_tests_and_invariants_and_diffs_law_gates() -> Re
     assert_eq!(default_inv.trim(), "3");
     Ok(())
 }
+
+#[test]
+fn ratchet_measure_rejects_invalid_utf8_output() -> Result<()> {
+    let dir = ScratchDir::new("measure-utf8")?;
+    let res = ShellRunner::default().run(&dir, "printf '1\\377'", 30);
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.to_string().ends_with("its output is not UTF-8")),
+        "expected a UTF-8 error: {res:?}"
+    );
+    Ok(())
+}

@@ -28,6 +28,7 @@ fn retry(rig: &Rig, tries: u32, update_error: Option<&str>) -> Result<()> {
             unconfirmed: false,
             refresh: false,
             update_error: update_error.map(String::from),
+            fix: false,
         });
     })
 }

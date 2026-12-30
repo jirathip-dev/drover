@@ -1,7 +1,7 @@
 use super::{fact, ran_on, rows, Plan, HYGIENE};
 use crate::config::{runners::RunnerName, PRIVATE_NAMES_ENV};
 use crate::git_push::Frozen;
-use crate::heavy::commands::Call;
+use crate::heavy::commands::{Call, NO_RESULT};
 use crate::needs::{self, Need};
 use crate::process::{self, Stopped};
 use crate::scratch::ScratchDir;
@@ -79,10 +79,7 @@ pub fn send(call: &Call<'_>, stop: &dyn Fn() -> bool) -> Result<i32> {
 }
 
 fn lost(why: &anyhow::Error) -> i32 {
-    drop(writeln!(
-        std::io::stderr(),
-        "drover: infrastructure error, not a result of the command: {why:#}. Run it again."
-    ));
+    drop(writeln!(std::io::stderr(), "{NO_RESULT}: {why:#}. Run it again."));
     LOST
 }
 

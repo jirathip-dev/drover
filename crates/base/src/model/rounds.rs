@@ -157,6 +157,7 @@ fn fingerprint(text: &str) -> String {
 impl WorkflowState {
     pub fn start_fix_round(&mut self) {
         self.merge_turn = None;
+        self.merge_retry = self.merge_retry.take().filter(|r| !r.fix);
         if let Some(failed) = self.failed_check.as_mut() {
             failed.round_counted = false;
         }

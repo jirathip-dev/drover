@@ -419,9 +419,7 @@ fn multi_caller_tool_gap_files_once_on_tool_fleet_and_closes_when_all_callers_cl
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("tool-fleet")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let app1_host = hosts.get("app1").ok_or_else(|| anyhow!("missing app1 host"))?;
     let (broken, clean) = gk_rule_runners();
 
@@ -499,33 +497,34 @@ fn bug_199_a_private_scanned_repo_is_not_named_on_the_tracker_of_a_tool() -> Res
     Ok(())
 }
 
+fn with_lint_gap_job(cmd: String) -> RepoConfig {
+    let setup = ScheduledJobConfig {
+        enabled: false,
+        ..setup_scan::job_config(&RepoConfig::default())
+    };
+    let lint_gap = ScheduledJobConfig {
+        kind: "command".into(),
+        interval_secs: Some(60),
+        cmd: Some(cmd),
+        close_gone: Some(true),
+        ..ScheduledJobConfig::default()
+    };
+    RepoConfig {
+        job: BTreeMap::from([("setup".into(), setup), ("lint-gap".into(), lint_gap)]),
+        ..RepoConfig::default()
+    }
+}
+
 #[test]
 fn generic_close_gone_command_job_files_and_auto_closes_items() -> Result<()> {
     let wt = Arc::new(DirWorktree::new("cmd-close-gone")?);
     let marker = wt.root.join("trigger.txt");
     std::fs::write(&marker, "on")?;
 
-    let mut rcfg = RepoConfig::default();
-    rcfg.job.insert(
-        "setup".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..setup_scan::job_config(&RepoConfig::default())
-        },
-    );
-    rcfg.job.insert(
-        "lint-gap".into(),
-        ScheduledJobConfig {
-            kind: "command".into(),
-            interval_secs: Some(60),
-            cmd: Some(format!(
-                "if [ -f '{}' ]; then printf '{{\"item\":\"rust-fmt\",\"report\":\"run cargo fmt\"}}\\n'; fi",
-                marker.display()
-            )),
-            close_gone: Some(true),
-            ..ScheduledJobConfig::default()
-        },
-    );
+    let rcfg = with_lint_gap_job(format!(
+        "if [ -f '{}' ]; then printf '{{\"item\":\"rust-fmt\",\"report\":\"run cargo fmt\"}}\\n'; fi",
+        marker.display()
+    ));
 
     let (svc, host, _lanes) = demo_service_with(rcfg, wt_arc(&wt))?;
     let _ = svc.run_due_jobs(true, Some("demo"), "test")?;
@@ -631,6 +630,12 @@ fn gk_outage_runners() -> Vec<(&'static str, FakeToolRunner)> {
     ]
 }
 
+fn gk_host_of(hosts: &BTreeMap<String, FakeHost>) -> Result<&FakeHost> {
+    hosts
+        .get("gatekeeper")
+        .ok_or_else(|| anyhow!("missing gatekeeper host"))
+}
+
 fn first_open_number(host: &FakeHost) -> Result<u64> {
     Ok(host
         .list_issues(true)?
@@ -647,9 +652,7 @@ fn tool_failure_timeout_missing_and_bad_jsonl_do_not_close_real_open_gaps() -> R
         wt_arc(&wt),
     )?;
     let demo_host = hosts.get("demo").ok_or_else(|| anyhow!("missing demo host"))?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let cwd = wt.root.join("demo-job-setup");
     std::fs::create_dir_all(&cwd)?;
 
@@ -785,9 +788,7 @@ fn removed_repo_from_config_does_not_keep_tool_gap_active_forever() -> Result<()
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("removed-repo-tool-gap")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let (broken, clean) = gk_rule_runners();
 
     let _ = run_setup_job(&svc, "app1", &dir1, true, &broken, "test")?;
@@ -831,27 +832,10 @@ fn malformed_close_gone_command_output_returns_error_and_keeps_issues_open() -> 
     let mode = wt.root.join("mode.txt");
     std::fs::write(&mode, "good")?;
 
-    let mut rcfg = RepoConfig::default();
-    rcfg.job.insert(
-        "setup".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..setup_scan::job_config(&RepoConfig::default())
-        },
-    );
-    rcfg.job.insert(
-        "lint-gap".into(),
-        ScheduledJobConfig {
-            kind: "command".into(),
-            interval_secs: Some(60),
-            cmd: Some(format!(
-                "if [ \"$(cat '{}')\" = 'good' ]; then printf '{{\"item\":\"rust-fmt\",\"report\":\"run cargo fmt\"}}\\n'; else printf 'corrupt-line\\n'; fi",
-                mode.display()
-            )),
-            close_gone: Some(true),
-            ..ScheduledJobConfig::default()
-        },
-    );
+    let rcfg = with_lint_gap_job(format!(
+        "if [ \"$(cat '{}')\" = 'good' ]; then printf '{{\"item\":\"rust-fmt\",\"report\":\"run cargo fmt\"}}\\n'; else printf 'corrupt-line\\n'; fi",
+        mode.display()
+    ));
 
     let (svc, host, _lanes) = demo_service_with(rcfg, wt_arc(&wt))?;
     let _ = svc.run_due_jobs(true, Some("demo"), "test")?;
@@ -998,13 +982,17 @@ fn app_and_gk_fixture(name: &str) -> Result<(Arc<DirWorktree>, DroverService, Fa
         wt_arc(&wt),
     )?;
     let app_host = hosts.get("app").ok_or_else(|| anyhow!("missing app host"))?.clone();
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?
-        .clone();
+    let gk_host = gk_host_of(&hosts)?.clone();
     let cwd = wt.root.join("app-job-setup");
     std::fs::create_dir_all(&cwd)?;
     Ok((wt, svc, app_host, gk_host, cwd))
+}
+
+fn file_old_pin(svc: &DroverService, app_host: &FakeHost, cwd: &Path, runner: &FakeToolRunner) -> Result<u64> {
+    write_gatekeeper_pin(cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
+    let filed = run_setup_job(svc, "app", cwd, true, runner, "scheduler")?.filed;
+    assert_eq!(filed.len(), 1);
+    first_open_number(app_host)
 }
 
 fn old_gk_unknown_subcmd_runner() -> FakeToolRunner {
@@ -1140,9 +1128,7 @@ fn old_gatekeeper_pin_on_one_repo_does_not_block_tool_closures_across_fleet() ->
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("old-pin-fleet-closure")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let (broken, clean) = gk_rule_runners();
 
     write_gatekeeper_pin(&dir1, "[pin]\nversion = \"1.15.0\"\n", true)?;
@@ -1227,9 +1213,7 @@ fn old_gatekeeper_pin_selectively_retires_pre_upgrade_no_setup_json_issue() -> R
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("retire-pre-upgrade-no-setup-json")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let app2_host = hosts.get("app2").ok_or_else(|| anyhow!("missing app2 host"))?;
     let (_, clean) = gk_rule_runners();
 
@@ -1278,14 +1262,7 @@ fn malformed_gatekeeper_config_and_failed_wrapper_preserve_pin_issue() -> Result
     let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("malformed-pin-preserve")?;
     let (_, clean_runner) = gk_rule_runners();
 
-    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
-    assert_eq!(
-        run_setup_job(&svc, "app", &cwd, true, &old_gk_unknown_subcmd_runner(), "scheduler")?
-            .filed
-            .len(),
-        1
-    );
-    let pin_num = first_open_number(&app_host)?;
+    let pin_num = file_old_pin(&svc, &app_host, &cwd, &old_gk_unknown_subcmd_runner())?;
 
     write_gatekeeper_pin(&cwd, "[pin\nbroken = [\n", true)?;
     let parse_fail = FakeToolRunner::new(&[
@@ -1397,9 +1374,7 @@ fn unrelated_wrapper_error_does_not_file_pin_gap_or_retire_tool_gap() -> Result<
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("wrapper-error-no-retire")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let app2_host = hosts.get("app2").ok_or_else(|| anyhow!("missing app2 host"))?;
 
     write_gatekeeper_pin(&dir2, "packs = []\n", true)?;
@@ -1478,12 +1453,7 @@ fn malformed_leading_zero_semver_preserves_pin_issue() -> Result<()> {
     let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("leading-zero-semver")?;
     let (_, clean) = gk_rule_runners();
 
-    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
-    assert_eq!(
-        run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?.filed.len(),
-        1
-    );
-    let pin_num = first_open_number(&app_host)?;
+    let pin_num = file_old_pin(&svc, &app_host, &cwd, &clean)?;
 
     let cfg = svc.config_snapshot()?;
     for bad_ver in ["1.015.0", "01.15.0", "1.15.00", "+1.15.0", "1.15.0-01", "1.15"] {
@@ -1559,12 +1529,7 @@ fn checkout_config_reads_reject_symlinks_and_oversized_files() -> Result<()> {
     let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("bounded-config-reads")?;
     let (_, clean) = gk_rule_runners();
 
-    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
-    assert_eq!(
-        run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?.filed.len(),
-        1
-    );
-    let pin_num = first_open_number(&app_host)?;
+    let pin_num = file_old_pin(&svc, &app_host, &cwd, &clean)?;
 
     let cfg = svc.config_snapshot()?;
     let gk_cfg = cwd.join(".gatekeeper/config.toml");
@@ -1631,9 +1596,7 @@ fn punctuated_argument_diagnostics_do_not_match_setup_json_or_retire_tool_gap() 
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("punctuated-arg-diag")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let (_, clean) = gk_rule_runners();
 
     write_gatekeeper_pin(&dir2, "packs = []\n", true)?;
@@ -1792,9 +1755,7 @@ fn wrapper_helper_and_unattributed_diagnostics_do_not_retire_tool_gap() -> Resul
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("helper-diag-no-retire")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let app2_host = hosts.get("app2").ok_or_else(|| anyhow!("missing app2 host"))?;
 
     write_gatekeeper_pin(&dir2, "packs = []\n", true)?;

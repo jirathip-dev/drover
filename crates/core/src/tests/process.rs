@@ -40,21 +40,6 @@ fn run_group_kills_background_children_when_the_child_exits() -> Result<()> {
 }
 
 #[test]
-fn git_wrappers_trim_and_report_failures() -> Result<()> {
-    let dir = scratch("git")?;
-    assert!(crate::git::ok(&dir, &["init", "-q"]));
-    assert_eq!(crate::git::out(&dir, &["rev-parse", "--is-inside-work-tree"])?, "true");
-    assert_eq!(
-        crate::git::raw(&dir, &["rev-parse", "--is-inside-work-tree"])?,
-        "true\n"
-    );
-    let err = crate::git::out(&dir, &["rev-parse", "--verify", "no-such-ref"]).err();
-    assert!(err.is_some_and(|e| e.to_string().starts_with("git rev-parse --verify no-such-ref failed")));
-    assert!(!crate::git::ok(&dir, &["rev-parse", "--verify", "no-such-ref"]));
-    Ok(())
-}
-
-#[test]
 fn setup_json_rejects_invalid_utf8_output() -> Result<()> {
     use crate::setup_runner::{SystemToolRunner, ToolRunner};
     let dir = scratch("setup-utf8")?;
@@ -65,19 +50,6 @@ fn setup_json_rejects_invalid_utf8_output() -> Result<()> {
     assert!(
         res.as_ref()
             .is_err_and(|e| e.to_string().ends_with("setup --json` stdout is not UTF-8")),
-        "expected a UTF-8 error: {res:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn ratchet_measure_rejects_invalid_utf8_output() -> Result<()> {
-    use crate::ratchet::measure::Runner;
-    let dir = scratch("measure-utf8")?;
-    let res = crate::ratchet::lab::ShellRunner::default().run(&dir, "printf '1\\377'", 30);
-    assert!(
-        res.as_ref()
-            .is_err_and(|e| e.to_string().ends_with("its output is not UTF-8")),
         "expected a UTF-8 error: {res:?}"
     );
     Ok(())

@@ -633,6 +633,8 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `BatchTree::base` — The integration branch's current commit on the host, fetched and present locally.
 - `BatchTree::checkout` — Resets the scratch worktree. Ignored build output is kept, everything else is dropped.
+- `BatchTree::premerge_checkout` — Like `checkout`, in a scratch worktree of its own, because a batch check may still run in
+  the other one. It first ends what a Drover that is gone left running there.
 - `BatchTree::merge` — `None`: the head conflicts, or the checkout already holds it.
 - `BatchTree::push` — Refuses to move a branch that exists at another commit.
 - `BatchTree::landed` — Whether the integration branch took the exact tree of the commit after `base`.
@@ -645,10 +647,26 @@ Default: none, so the part applies its rules to no measured rows.
   is sent, the PR is read from the host again.
 - `refresh` turns the next merge decision into the ordinary update, which owns the checks for local edits, conflicts
   and fix rounds. A failed update clears it and is named in the reason.
+- `fix` means that `premerge_cmd` failed for this PR at this head. The next decision is then a fix round, which clears it.
 - A PR known to conflict is never sent to the host again. If its update fails too, the tries still run out.
 - `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged". Every adapter
   returns `MergeDeferred` for a timeout, a rate limit, a server error and a success reply that does not confirm the merge.
 
+## [`crates/queue/src/drive/premerge.rs`](../crates/queue/src/drive/premerge.rs)
+
+- `premerge_cmd` judges the tree a merge would create. A result counts only if the integration branch is at the same commit
+  before and after the run, a failure too.
+- Every outcome except a pass on the current base leaves the PR unmerged. A run without a result (time limit, signal,
+  exit 126 or 127, a host fault) never blames the PR. A run that Drover stopped at shutdown counts as nothing.
+- A run without a result while an earlier merge request is unconfirmed keeps `pending_merge`, as for `MergeDeferred`.
+- It runs before every merge request, a repeated one too. A repeated request for a batch that fails it is not sent, and the
+  batch is not dissolved, because the first request may still land.
+- It gets the wrappers of a lane with the role `check`, not a permit. A wrapper that ends without a result prints
+  `heavy::commands::NO_RESULT`, and a run that fails with that text in its output gave no result.
+- It never sets a check status or a verdict, and it runs before the last look at the queue entry, so a change made while it
+  ran still stops the merge.
+- For a batch, the parts tried to find the PR that breaks it never passed `drover/checks`, so none of them lands. The batch
+  is dissolved first and the PR is marked after that.
 ## [`crates/queue/src/drive/lane_error.rs`](../crates/queue/src/drive/lane_error.rs)
 
 - An error from preparing a checkout or starting a lane is held on its issue in `WorkflowState::lane_errors`, one entry

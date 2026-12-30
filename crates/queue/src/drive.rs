@@ -3645,6 +3645,9 @@ pub fn drive_repo_with_context(
                     checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
                     continue;
                 }
+                if !merging.passes_premerge(entry, &expected_pr, &mut report, opened_asks)? {
+                    continue;
+                }
                 let target = crate::model::PendingMerge::reviewed(pr);
                 let pre_merge = store.with(|store| {
                     store.in_immediate_tx(|s| {
@@ -3823,6 +3826,7 @@ mod no_pr;
 mod old_copies;
 mod passing;
 mod pr_body;
+mod premerge;
 mod rebase;
 use drover_runners::remote;
 pub mod repair;

@@ -190,6 +190,7 @@ fn bug_381_only_a_known_moving_wait_holds_others() {
             unconfirmed: false,
             refresh: false,
             update_error: None,
+            fix: false,
         });
         entry.waiting = Some(waiting.into());
         can_land(&entry, &HashSet::new())

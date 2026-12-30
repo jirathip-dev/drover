@@ -159,6 +159,7 @@ impl Merging<'_> {
             unconfirmed,
             refresh: refresh && tries < MERGE_TRIES,
             update_error: before.and_then(|r| r.update_error),
+            fix: false,
         };
         let data = json!({"pr": retry.pr, "head_sha": retry.head, "reason": retry.reason, "try": tries,
             "retry_at": retry.retry_at});
@@ -219,7 +220,7 @@ impl Merging<'_> {
         Ok(())
     }
 
-    fn wait(&self, entry: &mut QueueEntry, expected: &ExpectedPrState, note: &str) -> Result<()> {
+    pub(super) fn wait(&self, entry: &mut QueueEntry, expected: &ExpectedPrState, note: &str) -> Result<()> {
         if entry.waiting.as_deref() != Some(note) {
             entry.waiting = Some(note.to_string());
             entry.updated_at = Store::now_ts();

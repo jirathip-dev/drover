@@ -1,3 +1,4 @@
+use super::premerge::MOVING_BASE;
 use super::slot::LEFTOVER_WAIT;
 use super::{body_gate, checks, is_open_ready_same_repo_pr, LaneCtx, PrSnapshot, LAND_HOLD_WAIT, SERIAL_WAIT};
 use crate::check_runner::{FELL_BACK, REST_HERE, RUNNER_WAIT, WORKER_WAIT};
@@ -10,7 +11,7 @@ use anyhow::Result;
 use std::collections::{HashSet, VecDeque};
 
 const IN_LINE: &str = "ready, merges after PR #";
-const MOVING: [&str; 15] = [
+const MOVING: [&str; 16] = [
     IN_LINE,
     "lane working (",
     checks::RUNNING,
@@ -26,6 +27,7 @@ const MOVING: [&str; 15] = [
     SERIAL_WAIT,
     LAND_HOLD_WAIT,
     body_gate::PUSH_WAIT,
+    MOVING_BASE,
 ];
 
 fn limit(cfg: &RepoConfig) -> Option<i64> {

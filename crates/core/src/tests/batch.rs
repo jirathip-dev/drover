@@ -1,9 +1,9 @@
 mod guards;
+mod premerge;
 mod recheck;
 mod rig;
 
-use crate::config::runners::RunnerName;
-use crate::config::ProviderKind;
+use crate::config::{runners::RunnerName, ProviderKind};
 use crate::db::Store;
 use crate::drive::batch::host_fault;
 use crate::host::RepoHost;

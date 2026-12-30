@@ -170,6 +170,10 @@ A merge that fails leaves its reason in `drover waiting` and one `merge-refused`
   merged, and it is asked for once more before another merge is sent. If the PR conflicts by then, it is updated
   instead.
 
+- **`premerge_cmd` gave no result**: tried again after 1 minute, then 2. See
+  [the quick check](configuration.md#a-quick-check-right-before-a-merge). When it fails, the PR goes to a fix round
+  instead, with one `premerge-failed` event.
+
 After three failed tries for a PR, Drover asks the owner once, naming the PR and the reason. "Retry the merge" starts
 with three new tries. An update made by Drover keeps the count; any other new commit starts it again. A
 [rule](configuration.md#answers-drover-may-give-itself) can allow one more try before you are asked.

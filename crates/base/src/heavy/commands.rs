@@ -19,6 +19,8 @@ pub use launch::{run, run_shim, wraps_tools, Call};
 pub use turns::{share_turns, TakenBack, Turns, CHECK, TURN_WAIT};
 
 pub const WAIT: &str = "waiting for heavy command capacity";
+/// Starts what a wrapper prints when the heavy command did not run or its result is lost.
+pub const NO_RESULT: &str = "drover: infrastructure error, not a result of the command";
 const PRIORITY_BURST: u8 = 2;
 
 #[derive(Clone, Debug)]

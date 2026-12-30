@@ -78,6 +78,16 @@ impl GitHost {
         pr
     }
 
+    pub(super) fn land_open_batch(&self) -> Result<()> {
+        let open = self.list_prs(true)?;
+        let pr = open.into_iter().find(|p| p.head_branch.starts_with("drover/batch-"));
+        let mut pr = pr.ok_or_else(|| anyhow!("no open batch PR"))?;
+        self.merge_in_git(&pr.head_sha, &pr.base_branch)?;
+        pr.state = "merged".into();
+        self.fake.with_state(|s| s.prs.insert(pr.number, pr))?;
+        Ok(())
+    }
+
     fn merge_in_git(&self, head: &str, base: &str) -> Result<()> {
         let branch = format!("refs/heads/{base}");
         let tip = git(&self.origin, &["rev-parse", &branch])?;

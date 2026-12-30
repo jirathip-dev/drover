@@ -169,7 +169,7 @@ fn every_check_leads_the_process_group_that_its_record_names() -> Result<()> {
             "watched",
             trees.run_checks_limited(&owner, cmd, &env, None, &watched)?.1,
         ),
-        ("batch", tree.check(&owner, cmd, &env, None, None)?.tail),
+        ("batch", tree.check(&owner, cmd, &env, None, &Bounds::default())?.tail),
     ] {
         let seen: Vec<_> = out.split_whitespace().collect();
         let [shell, group, recorded] = seen[..] else {

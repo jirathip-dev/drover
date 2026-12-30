@@ -16,7 +16,9 @@ impl Guards<'_> {
         let clock = self.clock.take();
         let fault = RefCell::new(None);
         let run = |command: &str, left| {
-            let run = self.tree.check(&check.cwd, command, env, self.lease, left)?;
+            let run = self
+                .tree
+                .check(&check.cwd, command, env, self.lease, &Bounds::within(left))?;
             let ok = run.code == Some(0);
             if let Some(why) = host_fault(&run, &check.cwd).filter(|_| !ok) {
                 fault.replace(Some(cfg.scrub(&why)));

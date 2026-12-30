@@ -26,6 +26,14 @@ fn add_claude_worktree(bare: &Path, name: &str) -> Result<PathBuf> {
     Ok(wt)
 }
 
+fn clean_all_in(work_dir: PathBuf) -> Config {
+    Config {
+        work_dir,
+        derived_data_max_age_hours: 0,
+        ..Config::default()
+    }
+}
+
 #[test]
 fn housekeep_prunes_orphaned_claude_worktrees_and_counts_them_in_budget() -> Result<()> {
     let tmp = crate::scratch::ScratchDir::new("hk-claude")?;
@@ -40,11 +48,7 @@ fn housekeep_prunes_orphaned_claude_worktrees_and_counts_them_in_budget() -> Res
     std::fs::write(orphan.join("target/artifact.bin"), vec![b'x'; 8192])?;
 
     let store = Store::open_memory()?;
-    let cfg = Config {
-        work_dir: work.clone(),
-        derived_data_max_age_hours: 0,
-        ..Config::default()
-    };
+    let cfg = clean_all_in(work.clone());
     let rep = ops::housekeep(&cfg, &store, std::slice::from_ref(&live), "test")?;
 
     assert_eq!(
@@ -89,11 +93,7 @@ fn housekeep_holds_dirty_unpushed_and_unreadable_claude_worktrees() -> Result<()
     sh_git(&unpushed, &["commit", "--allow-empty", "-m", "subagent wip"])?;
     std::fs::create_dir_all(&broken)?;
 
-    let cfg = Config {
-        work_dir: work,
-        derived_data_max_age_hours: 0,
-        ..Config::default()
-    };
+    let cfg = clean_all_in(work);
     let rep = ops::housekeep(&cfg, &Store::open_memory()?, &[], "test")?;
 
     assert_eq!(
@@ -139,11 +139,7 @@ fn housekeep_runs_standalone_git_worktree_prune_when_no_dirs_are_removed() -> Re
     );
 
     let store = Store::open_memory()?;
-    let cfg = Config {
-        work_dir: work.clone(),
-        derived_data_max_age_hours: 0,
-        ..Config::default()
-    };
+    let cfg = clean_all_in(work.clone());
     let rep = ops::housekeep(&cfg, &store, &[], "test")?;
     assert!(
         rep.removed_worktrees.is_empty(),
@@ -249,11 +245,7 @@ fn housekeep_protects_recent_claude_worktree_when_parent_lane_is_live() -> Resul
 
     let store = Store::open_memory()?;
     store.queue_add("demo", 10, Some("Active"), None, "test")?;
-    let cfg = Config {
-        work_dir: work.clone(),
-        derived_data_max_age_hours: 0,
-        ..Config::default()
-    };
+    let cfg = clean_all_in(work.clone());
     let rep = ops::housekeep_at(&cfg, &store, Some(std::slice::from_ref(&issue_wt)), "test", now)?;
 
     assert_eq!(

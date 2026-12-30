@@ -4,10 +4,13 @@ use super::jobs_api::job_off;
 use super::{acted, demo_service_with, finish, set_pr_head, DummyWorktree};
 use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
 use crate::drive::WorktreeManager;
+use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
+use crate::model::{AskRecord, HostPr};
 use crate::ratchet::check::Lab;
 use crate::ratchet::{file, store};
 use crate::service::DroverService;
+use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
 use drover_ratchet::test_support::FakeLab;
 use std::collections::BTreeMap;
@@ -487,22 +490,40 @@ fn sample_law_change(about: &str) -> crate::ratchet::invariants::LawListChange {
     })
 }
 
-#[test]
-fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<()> {
-    let wt = Arc::new(RatchetWorktree::with_law_change(
-        "law-ok",
-        "L4: never drop ratchet rows",
-    )?);
+type LawChange = (DroverService, FakeHost, Arc<FakeLaneRunner>, HostPr);
+
+fn built_law_change(name: &str, about: &str) -> Result<LawChange> {
+    let wt = Arc::new(RatchetWorktree::with_law_change(name, about)?);
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = crate::tests::queued(&svc, &host, "add L4 law", "")?;
+    let issue = crate::tests::queued(&svc, &host, "add a law", "")?;
     svc.drive_now(Some("demo"), "test")?;
-    host.create_pr(
-        "add L4",
+    let pr = host.create_pr(
+        "add a law",
         &format!("Fixes #{}", issue.number),
         "drover/issue-1",
         "staging",
     )?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
+    Ok((svc, host, lanes, pr))
+}
+
+fn open_ask(svc: &DroverService) -> Result<AskRecord> {
+    let mut asks = svc.list_asks(Some("demo"), true)?.into_iter();
+    asks.next().ok_or_else(|| anyhow!("no ask"))
+}
+
+fn assert_reviewed_and_merged(svc: &DroverService, lanes: &FakeLaneRunner) -> Result<()> {
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+    finish(lanes, "drv-demo-1-review", "VERDICT: PASS")?;
+    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
+        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
+    assert!(merged);
+    Ok(())
+}
+
+#[test]
+fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<()> {
+    let (svc, _host, lanes, _pr) = built_law_change("law-ok", "L4: never drop ratchet rows")?;
 
     let r1 = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&r1, "opened law-list owner ask"), "{r1:?}");
@@ -517,35 +538,17 @@ fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<
         .all(|r| r.actions.is_empty()));
 
     svc.answer_ask(&ask.id, "approve", "owner")?;
-    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
-    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
-    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
-        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
-    assert!(merged);
+    assert_reviewed_and_merged(&svc, &lanes)?;
     assert_eq!(svc.list_asks(Some("demo"), false)?.len(), 1, "one ask for this digest");
     Ok(())
 }
 
 #[test]
 fn law_list_rejection_blocks_merge_and_triggers_fix_round() -> Result<()> {
-    let wt = Arc::new(RatchetWorktree::with_law_change("law-rej", "L5: overly broad law")?);
-    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = crate::tests::queued(&svc, &host, "add L5 law", "")?;
-    svc.drive_now(Some("demo"), "test")?;
-    let pr = host.create_pr(
-        "add L5",
-        &format!("Fixes #{}", issue.number),
-        "drover/issue-1",
-        "staging",
-    )?;
-    finish(&lanes, "drv-demo-1-impl", "done")?;
+    let (svc, _host, _lanes, pr) = built_law_change("law-rej", "L5: overly broad law")?;
 
     svc.drive_now(Some("demo"), "test")?;
-    let ask = svc
-        .list_asks(Some("demo"), true)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no ask"))?;
+    let ask = open_ask(&svc)?;
     svc.answer_ask(&ask.id, "reject", "owner")?;
 
     let refusal =
@@ -558,27 +561,10 @@ fn law_list_rejection_blocks_merge_and_triggers_fix_round() -> Result<()> {
 
 #[test]
 fn law_list_free_text_answer_leaves_digest_undecided_and_reopens_ask() -> Result<()> {
-    let wt = Arc::new(RatchetWorktree::with_law_change(
-        "law-freetext",
-        "L6: never skip checks",
-    )?);
-    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = crate::tests::queued(&svc, &host, "add L6 law", "")?;
-    svc.drive_now(Some("demo"), "test")?;
-    host.create_pr(
-        "add L6",
-        &format!("Fixes #{}", issue.number),
-        "drover/issue-1",
-        "staging",
-    )?;
-    finish(&lanes, "drv-demo-1-impl", "done")?;
+    let (svc, _host, lanes, _pr) = built_law_change("law-freetext", "L6: never skip checks")?;
 
     svc.drive_now(Some("demo"), "test")?;
-    let ask1 = svc
-        .list_asks(Some("demo"), true)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no ask"))?;
+    let ask1 = open_ask(&svc)?;
     let digest =
         crate::ratchet::invariants::extract_ask_digest(&ask1.question).ok_or_else(|| anyhow!("missing digest"))?;
 
@@ -599,37 +585,16 @@ fn law_list_free_text_answer_leaves_digest_undecided_and_reopens_ask() -> Result
         .all(|r| r.actions.is_empty()));
 
     svc.answer_ask(&ask2.id, "approve", "owner")?;
-    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
-    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
-    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
-        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
-    assert!(merged);
+    assert_reviewed_and_merged(&svc, &lanes)?;
     Ok(())
 }
 
 #[test]
 fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> {
-    let wt = Arc::new(RatchetWorktree::with_law_change(
-        "law-carry",
-        "L7: approval follows digest across heads",
-    )?);
-    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = crate::tests::queued(&svc, &host, "add L7 law", "")?;
-    svc.drive_now(Some("demo"), "test")?;
-    let pr = host.create_pr(
-        "add L7",
-        &format!("Fixes #{}", issue.number),
-        "drover/issue-1",
-        "staging",
-    )?;
-    finish(&lanes, "drv-demo-1-impl", "done")?;
+    let (svc, host, lanes, pr) = built_law_change("law-carry", "L7: approval follows digest across heads")?;
 
     svc.drive_now(Some("demo"), "test")?;
-    let ask = svc
-        .list_asks(Some("demo"), true)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no ask"))?;
+    let ask = open_ask(&svc)?;
     svc.answer_ask(&ask.id, "approve", "owner")?;
 
     let new_sha = "b".repeat(40);
@@ -646,11 +611,7 @@ fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> 
     let refusal = svc.with_store_ro(|s| crate::ratchet::invariants::merge_law_refusal(s, "demo", 1, &new_sha))??;
     assert_eq!(refusal, None);
 
-    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
-    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
-    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
-        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
-    assert!(merged);
+    assert_reviewed_and_merged(&svc, &lanes)?;
     Ok(())
 }
 

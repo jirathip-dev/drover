@@ -1,4 +1,4 @@
-use super::{shells, Permit, Pool, WAIT};
+use super::{shells, Permit, Pool, NO_RESULT, WAIT};
 use crate::config::{runners::RunnerName, Config, RepoConfig};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -209,6 +209,10 @@ fn launch(
 
 /// Runs the tool this process is named after, once it holds a slot. A command that `heavy_remote` lists goes to `send` first, without a slot: its exit code ends this process, and its error is the reason to run here.
 pub fn run_shim(send: fn(&Call<'_>) -> Result<i32>) -> Result<()> {
+    shim(send).context(NO_RESULT)
+}
+
+fn shim(send: fn(&Call<'_>) -> Result<i32>) -> Result<()> {
     let mut args = env::args_os();
     let Some(name) = args.next() else { return Ok(()) };
     let Some(tool) = Path::new(&name)

@@ -63,6 +63,9 @@ pub struct MergeRetry {
     /// Why the last such update failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_error: Option<String>,
+    /// The check right before the merge failed, so the PR needs a fix round and not another try.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix: bool,
 }
 
 impl MergeRetry {
@@ -137,5 +140,14 @@ impl WorkflowState {
     pub fn conflicted(&mut self, conflict: UpdateConflict) {
         self.update_conflict = Some(conflict);
         self.merge_turn = None;
+    }
+
+    /// Why this PR head must be fixed before it can land, when its batch or the check right before the merge failed.
+    pub fn failed_landing(&self, pr: &HostPr) -> Option<String> {
+        let batch = self.batch_mark.as_ref().and_then(|m| m.failed_at(&pr.head_sha));
+        let retry = self.merge_retry.as_ref().filter(|r| r.fix && r.is_for(pr));
+        batch
+            .map(|batch| format!("checks failed in batch {batch}"))
+            .or_else(|| retry.map(|r| r.reason.clone()))
     }
 }

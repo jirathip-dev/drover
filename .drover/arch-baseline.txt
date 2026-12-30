@@ -17,13 +17,13 @@ crates/core/src/tests/drive_concurrency.rs 1517
 crates/core/src/tests/drive_concurrency/runners.rs 1045
 crates/core/src/tests/external_prs.rs 1824
 crates/core/src/tests/heavy_slots.rs 1235
-crates/core/src/tests/housekeep.rs 1701
+crates/core/src/tests/housekeep.rs 1693
 crates/core/src/tests/jobs_api.rs 2113
 crates/core/src/tests/liveness.rs 608
 crates/core/src/tests/pr_body_sync.rs 749
-crates/core/src/tests/ratchet.rs 1890
+crates/core/src/tests/ratchet.rs 1851
 crates/core/src/tests/review_findings.rs 691
-crates/core/src/tests/setup.rs 1879
+crates/core/src/tests/setup.rs 1840
 crates/core/src/tests/spike.rs 911
 crates/core/src/tests/update.rs 1976
 crates/har/src/scrub.rs 1952
@@ -33,7 +33,7 @@ crates/lanes/src/shed.rs 1664
 crates/mirrors/src/features/mirror_watch/mod.rs 1004
 crates/mirrors/src/features/outbound/tests.rs 874
 crates/queue/src/drive.rs 3878
-crates/queue/src/drive/batch.rs 825
+crates/queue/src/drive/batch.rs 816
 crates/queue/src/drive/pr_body.rs 731
 crates/queue/src/drive/tests.rs 1948
 crates/queue/src/features/rethink/mod.rs 1056
