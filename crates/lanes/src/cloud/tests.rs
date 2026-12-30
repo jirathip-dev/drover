@@ -1,12 +1,15 @@
-use super::{howto, may_leave, pr_body, shown, tell, tell_live, Cleared, BODY_END, BODY_FILE, BODY_START};
+use super::{howto, may_leave, pr_body, shown, tell, tell_live, Cleared, CloudPrompt, BODY_END, BODY_FILE, BODY_START};
 use crate::config::cloud::{validate, CloudConfig};
 use crate::config::{Config, RepoConfig};
+use crate::db::StoreAccess;
 use crate::git::out;
 use crate::model::{IssueStage, LaneInfo};
 use crate::scratch::ScratchDir;
-use crate::shed::{FakeLaneRunner, ShedRunner};
+use crate::shed::{FakeLaneRunner, LaneRunner, ShedRunner};
+use crate::test_support::{cloud_server, flow, lane_spec};
 use anyhow::{Context, Result};
 use drover_store::test_support::queue_entry;
+use shed_client::proto::flow::Life;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -228,4 +231,32 @@ fn the_pr_body_is_read_from_the_final_message_only() {
     assert_eq!(pr_body(&format!("{BODY_START}\ncut off")), None);
     let joined = format!("All tests pass.{BODY_START}\nFixes #7\n\nText.\n{BODY_END}Bye.");
     assert_eq!(pr_body(&joined).as_deref(), Some("Fixes #7\n\nText."));
+}
+
+#[test]
+fn issue_488_a_cloud_start_records_what_the_lane_it_replaced_left_here() -> Result<()> {
+    let server = cloud_server("cloud")?;
+    let runner = ShedRunner::beside(&server);
+    let store = std::sync::Mutex::new(crate::db::Store::open_memory()?);
+    let store = StoreAccess::Locked(&store);
+    let dir = checkout()?;
+    let mut spec = lane_spec("drv-demo-1-impl", "impl", "claude");
+    runner.spawn_lane(&spec)?;
+    let sleeps = server.with(|w| w.terminal(&spec.name).map(|t| t.flow = flow(Life::Asleep)));
+    sleeps.map_err(|e| anyhow::anyhow!("{e}"))?;
+    spec.cwd = dir.to_path_buf();
+    let cfg = RepoConfig {
+        integration: "staging".into(),
+        ..RepoConfig::default()
+    };
+    let prompt = CloudPrompt {
+        text: "go".into(),
+        may_fall_back: false,
+        miss: &mut None,
+    };
+    assert_eq!(prompt.start(&runner, (store, "test"), &cfg, &spec), None);
+    let events = store.with(|s| s.list_events(Some("demo"), None, &["lane-closed".into()], 9))?;
+    let until: Vec<bool> = events.iter().map(|e| e.data["temp_folder_until"].is_i64()).collect();
+    assert_eq!(until, [true]);
+    Ok(())
 }

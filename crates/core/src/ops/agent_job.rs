@@ -10,7 +10,7 @@ fn lane_start<'a>(ctx: &'a JobRunCtx<'_>) -> LaneStart<'a> {
     LaneStart {
         repo: ctx.name,
         issue: None,
-        repo_account: ctx.rcfg.account.as_deref(),
+        cfg: ctx.rcfg,
         accounts: LaneAccounts {
             default: ctx.cfg_all.default_account.as_deref(),
             rotation: &ctx.cfg_all.accounts,

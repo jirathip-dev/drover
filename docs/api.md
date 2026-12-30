@@ -162,6 +162,13 @@ event is Shed's note on what a closed cloud lane left behind. `cloud-late-closed
 after Drover stopped waiting for it, and that its unused lane was closed. See
 [cloud lanes](configuration.md#cloud-lanes).
 
+`lane-closed` (`lane`, `temp_folder_until`, `still_running`) says what a lane left on this host when Drover closed it,
+also when a new lane of the same name took its place or its first prompt failed.
+`temp_folder_until` is the Unix time until which its temporary directory stays, unless disk space runs short.
+`still_running` has the name and number of each process below the lane that still runs, such as `sh (4711)`, never its
+arguments. A field with nothing to say is left out, and so is the event if both are. `lane-stopped` and `lane-killed`
+have the same two fields. See [temporary directories](configuration.md#temporary-directories-of-agent-lanes).
+
 `cloud-lane-seen` (`lane`, `stage`, `why`, `seen`) keeps what Drover saw of a cloud lane right before its first try to close
 it, if the lane's last turn had not ended by itself or the agent was at its usage limit. It does not say how the lane ended:
 

@@ -36,6 +36,8 @@ pub struct Closed {
     pub unfinished: bool,
     /// Shed no longer had the lane, so nothing is known about its commits.
     pub gone: bool,
+    /// What the lane left on this host.
+    pub left: super::Left,
 }
 
 /// A lane that failed to start is still in Shed: closing it failed too, for this reason.

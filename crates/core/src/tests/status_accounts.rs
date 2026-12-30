@@ -495,7 +495,7 @@ impl LaneRunner for FlakyLanes {
         }
         self.inner.list_lanes(repo)
     }
-    fn stop_lane(&self, name: &str) -> Result<()> {
+    fn stop_lane(&self, name: &str) -> Result<crate::shed::Left> {
         self.inner.stop_lane(name)
     }
     fn kill_lane(&self, name: &str) -> Result<crate::shed::Closed> {

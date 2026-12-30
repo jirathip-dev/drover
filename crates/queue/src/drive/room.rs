@@ -53,7 +53,7 @@ impl LaneCtx<'_> {
         LaneStart {
             repo: self.repo_name,
             issue: Some(issue),
-            repo_account: self.cfg.account.as_deref(),
+            cfg: self.cfg,
             accounts: self.accounts,
             store: self.store,
             lanes: self.lanes,

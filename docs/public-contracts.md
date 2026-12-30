@@ -1370,14 +1370,25 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 - A spawn locks its directory before it writes the record and until Shed answers. Every cleanup takes that lock
   first, and housekeeping lists the lanes only while holding it. A directory whose lane is still starting is
   therefore never mistaken for an orphan.
-- Closing a lane claims its directories before the close. A respawn under the same name in the meantime creates
-  another directory, which that close does not touch.
+- Closing a lane claims its directories before the close and puts an `ended` file in them, whose time is the end of the
+  run. The file holds `sure` if Drover closed or replaced the lane, or Shed listed it as ended. That time never changes
+  again, also when a later run has the same name. A respawn under the same name in the meantime creates another
+  directory, which that close does not touch.
+- A lane that is missing from one list of Shed may still live, so its `ended` file stays empty. The file goes when Shed
+  lists the lane again, in any state, or still has it at a stop, close or respawn. The time then starts at the real end.
+- Starting a lane can close another one of that name: a stale one, or the new one if its first prompt fails.
+  `LaneRunner::start_lane` hands what these left to its caller, also when the start fails, and `spawn_recorded` writes the
+  `lane-closed` events. Drover starts every lane through `spawn_recorded`.
+- Drover ends no process because of a directory. macOS gives no reliable way to tell whose a detached process is, so a
+  suspicion only keeps the directory and never ends anything (#488).
+- The look for users of a directory runs again right before each removal. The caller holds the directory open, and a list
+  of open files that lacks this is not trusted: the directory stays.
 - A spawn Shed refused removes its directory at once. After any other failure, such as a timeout, the lane may be
   running or still starting, so the directory stays, and housekeeping leaves it alone for five minutes before it
   trusts a lane list without that lane.
-- A respawn claims the previous directories before it starts and removes them only after Shed accepted the lane, so
-  it never touches a directory another process made for the same name meanwhile.
-- Contents go first and the record last, so a partly failed removal is retried and reported. Directories a test made
+- A respawn claims the previous directories before it starts and marks them as ended only after Shed accepted the lane,
+  so it never touches a directory another process made for the same name meanwhile.
+- Contents go first, then the `ended` file and the record last, so a partly failed removal is retried and reported. Directories a test made
   read-only are opened up again before removal. Symlinks are unlinked, never followed.
 - Drover processes on one host can have different temporary directories. Each records its base beside the state
   database before it creates a directory there, and cleanup searches every recorded base.

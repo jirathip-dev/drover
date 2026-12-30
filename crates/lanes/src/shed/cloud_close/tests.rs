@@ -141,7 +141,14 @@ fn a_lane_on_this_host_closes_whatever_its_report_says() -> Result<()> {
     let runner = ShedRunner::beside(&server);
     runner.spawn_lane(&test_spec(LANE))?;
     say(&said(&server), NOT_COPIED, 0);
-    assert_eq!(runner.close_lane(LANE)?, Closed::default());
+    let closed = runner.close_lane(LANE)?;
+    let left = closed.left.clone();
+    assert!(left.folder_until.is_some() && left.running.is_empty());
+    let plain = Closed {
+        left,
+        ..Closed::default()
+    };
+    assert_eq!(closed, plain);
     assert_eq!(runner.list_lanes(None)?.len(), 0);
     Ok(())
 }

@@ -534,6 +534,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A lane's temporary directory now stays for 24 hours after its run.** Before, it went at once, even under a script that
+  was still running. Housekeeping removes it, and only if no visible process names it or has a file open in it. While free
+  disk space is below the limit, it may go after 1 hour, biggest first. The events `lane-closed`, `lane-stopped` and
+  `lane-killed` say until when it stays and name what still runs. See
+  [temporary directories](docs/configuration.md#temporary-directories-of-agent-lanes) (#488).
 - **A PR with passed checks no longer waits behind an earlier one that is in a fix lane.** The one behind
   it gets its review and can land first; a `passed-over` event names both. Queue positions stay, and `blocked_by` stays
   strict. The PR in repair can meet more merges. See

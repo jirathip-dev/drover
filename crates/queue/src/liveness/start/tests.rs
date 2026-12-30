@@ -1,9 +1,11 @@
 use super::{is_account_wait, LaneStart, Room, Spawned};
+use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
 use crate::liveness::LaneAccounts;
 use crate::model::{AccountInfo, QuotaWindow};
 use anyhow::{anyhow, Result};
-use drover_lanes::test_support::{lane_spec, ShedWithLimits};
+use drover_lanes::shed::ShedRunner;
+use drover_lanes::test_support::{cloud_server, lane_spec, ShedWithLimits};
 use std::sync::atomic::Ordering;
 
 const LANE: &str = "drv-demo-1-impl";
@@ -45,6 +47,7 @@ struct Rig {
     store: Store,
     shed: ShedWithLimits,
     rotation: Vec<String>,
+    cfg: RepoConfig,
 }
 
 impl Rig {
@@ -57,6 +60,7 @@ impl Rig {
             store,
             shed,
             rotation: Vec::new(),
+            cfg: RepoConfig::default(),
         })
     }
 
@@ -64,7 +68,7 @@ impl Rig {
         LaneStart {
             repo: "demo",
             issue: Some(1),
-            repo_account: None,
+            cfg: &self.cfg,
             accounts: LaneAccounts {
                 default: None,
                 rotation: &self.rotation,
@@ -195,5 +199,24 @@ fn any_other_failed_start_stays_an_error() -> Result<()> {
     };
     assert!(start.spawn(lane_spec(LANE, "impl", "claude")).is_err());
     assert_eq!(rig.rotations()?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn issue_488_a_start_says_until_when_the_folder_of_the_run_before_stays() -> Result<()> {
+    let rig = Rig::new("work", Vec::new())?;
+    let server = cloud_server("host")?;
+    let shed = ShedRunner::beside(&server);
+    let start = LaneStart {
+        lanes: &shed,
+        ..rig.start()
+    };
+    start.spawn(lane_spec(LANE, "impl", "claude"))?;
+    server.with(|w| w.exit(LANE, 0).map(drop)).map_err(|e| anyhow!("{e}"))?;
+    start.spawn(lane_spec(LANE, "impl", "claude"))?;
+    let events = rig.store.list_events(Some("demo"), None, &["lane-closed".into()], 9)?;
+    let told: Vec<_> = events.iter().map(|e| (&*e.actor, &e.data["lane"])).collect();
+    assert_eq!(told, [("test", &serde_json::json!(LANE))]);
+    assert!(events.iter().all(|e| e.data["temp_folder_until"].is_i64()));
     Ok(())
 }

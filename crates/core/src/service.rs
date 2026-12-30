@@ -1386,27 +1386,23 @@ impl DroverService {
         ensure_lane_name(name, "stop")?;
         let mut target = self.resolve_lane_target(name);
         let stopped = self.with_store(|s| s.queue_stop_lane(name, actor))?;
-        if let Err(err) = self.lanes.stop_lane(name) {
+        let left = self.lanes.stop_lane(name).inspect_err(|_| {
             if let Some(ref snap) = stopped {
                 drop(self.with_store(|s| s.queue_restore_stopped_lane(name, snap)));
             }
-            return Err(err);
-        }
+        })?;
         let parked = stopped.as_ref().is_some_and(|s| s.parked);
         if let Some(snap) = stopped {
             target.repo = target.repo.or(Some(snap.repo));
             target.issue = target.issue.or(Some(snap.issue));
         }
+        let mut data = serde_json::json!({"lane": name, "action": "stop", "parked": parked});
+        let cfg = self.read_cfg()?.clone();
+        left.add_to(&mut data, target.repo.as_ref().and_then(|repo| cfg.repo.get(repo)));
         let repo_name = target.repo.unwrap_or_else(|| "drover".into());
         self.with_store(|s| {
             s.lane_watch_forget(name)?;
-            s.append_event(
-                &repo_name,
-                target.issue,
-                "lane-stopped",
-                actor,
-                &serde_json::json!({"lane": name, "action": "stop", "parked": parked}),
-            )?;
+            s.append_event(&repo_name, target.issue, "lane-stopped", actor, &data)?;
             Ok(())
         })
     }
@@ -1438,6 +1434,8 @@ impl DroverService {
             if let Some((fields, note)) = data.as_object_mut().zip(note) {
                 fields.insert("left_behind".into(), note.into());
             }
+            let cfg = target.repo.as_ref().and_then(|repo| cfg_all.repo.get(repo));
+            closed.left.add_to(&mut data, cfg);
             s.append_event(repo_name, target.issue, "lane-killed", actor, &data)?;
             Ok(())
         })
@@ -2475,11 +2473,9 @@ impl DroverService {
     ) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
         let (known_gen, live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
-        let lane_tmp = if live_shed_cwds.is_some() {
-            self.lanes.prune_lane_tmp().unwrap_or_default()
-        } else {
-            crate::shed::PrunedLaneTmp::default()
-        };
+        let low = |dir: &Path| crate::disk::is_low(&cfg_all, crate::disk::usage::disk_usage(dir));
+        let listed = live_shed_cwds.as_ref();
+        let lane_tmp = listed.map_or_default(|_| self.lanes.prune_lane_tmp(&low).unwrap_or_default());
         let pressure = if live_shed_cwds.is_some() {
             self.relieve_disk(&cfg_all, actor, &mut pass)?
         } else {
@@ -2521,6 +2517,7 @@ impl DroverService {
         });
         rep.harvested_job_lanes = harvested;
         rep.removed_lane_tmp = lane_tmp.removed;
+        rep.early_lane_tmp = lane_tmp.early;
         rep.held.extend(lane_tmp.held);
         self.apns_warn_capacity(rep.disk_used_pct);
         crate::ops::record_housekeep(self.store_access(), actor, &rep, pass.busy, initial_live_cwds.is_some())?;

@@ -2,7 +2,7 @@ use super::{DriveReport, DriveTurn, LaneCtx};
 use crate::db::{ExpectedPrState, KeptLane, SpawnClaim, UnusedLane};
 use crate::heavy::{HeavyHolder, HeavySlots};
 use crate::model::{IssueStage, LaneInfo, LaneStep, QueueEntry};
-use crate::shed::{close_paused_lane, default_lane_name, MayRun, StillOpen};
+use crate::shed::{close_paused_lane, close_recorded, default_lane_name, Closed, MayRun, StillOpen};
 use anyhow::{Error, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -113,8 +113,13 @@ impl LaneCtx<'_> {
         Ok(None)
     }
 
+    pub(crate) fn close_recorded(&self, issue: u64, lane: &str, actor: &str) -> Result<Closed> {
+        let of = (self.repo_name, Some(self.cfg));
+        close_recorded(self.lanes, self.store, of, Some(issue), lane, actor)
+    }
+
     pub(super) fn drop_lane(&self, claimed: &Claimed<'_>, name: &str, cloud: bool) -> Result<()> {
-        match self.lanes.close_lane(name) {
+        match self.close_recorded(claimed.issue, name, claimed.actor) {
             Ok(_) => Ok(()),
             Err(why) => self.track_unused(claimed, (name, cloud), &format!("{why:#}")),
         }
@@ -122,7 +127,7 @@ impl LaneCtx<'_> {
 
     pub(super) fn close_kept(
         &self,
-        kept: &[KeptLane],
+        (kept, actor): (&[KeptLane], &str),
         listed: Option<&HashMap<String, LaneInfo>>,
         mut heavy: Option<&mut HeavySlots>,
         report: &mut DriveReport,
@@ -137,7 +142,9 @@ impl LaneCtx<'_> {
                 None => Ok(Some(crate::shed::Closed::default())),
             };
             let what = match closed {
-                Ok(Some(_)) => {
+                Ok(Some(closed)) => {
+                    let of = (self.repo_name, Some(self.cfg));
+                    closed.left.record(self.store, of, Some(old.issue), name, actor);
                     self.store.with(|s| s.forget_unused(name))?;
                     if let Some(slots) = heavy.as_deref_mut() {
                         slots.release(name);

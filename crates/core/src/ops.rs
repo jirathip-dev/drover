@@ -14,7 +14,7 @@ use crate::ratchet::recipe::Better;
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
 pub use crate::shed::HeldWorktree;
-use crate::shed::{lane_mcp_servers, paused_candidate, LaneRunner};
+use crate::shed::{close_recorded, lane_mcp_servers, paused_candidate, LaneRunner};
 use crate::worktree::hold::{prune_git_worktrees, worktree_hold};
 use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
@@ -415,7 +415,6 @@ pub(crate) fn record_housekeep(
     .any(|removed| !removed.is_empty());
     let outcome = housekeep_outcome(rep, busy, listed, changed);
     let stop = json!(rep.stop);
-    let held_why = held_reasons(rep);
     store.with(|s| {
         if !changed
             && s.list_events(Some("drover"), None, &["housekeep".into()], 1)?
@@ -442,8 +441,9 @@ pub(crate) fn record_housekeep(
                 "removed_caches": rep.removed_caches.len(),
                 "removed_derived_data": rep.removed_derived_data.len(),
                 "removed_lane_tmp": rep.removed_lane_tmp.len(),
+                "removed_early_on_low_disk": rep.early_lane_tmp,
                 "held": rep.held.len(),
-                "held_why": held_why,
+                "held_why": held_reasons(rep),
                 "in_use": rep.in_use,
                 "disk_wait": rep.disk_wait,
                 "budget_bytes": rep.budget_bytes,
@@ -1378,10 +1378,8 @@ fn reap_stalled_job_lane(
     actor: &str,
 ) -> Result<bool> {
     let repo = lane.repo.as_deref().unwrap_or("drover");
-    let stall_timeout_secs = cfg
-        .repo
-        .get(repo)
-        .map_or(DEFAULT_STALL_TIMEOUT_SECS, |r| r.stall_timeout_secs);
+    let rcfg = cfg.repo.get(repo);
+    let stall_timeout_secs = rcfg.map_or(DEFAULT_STALL_TIMEOUT_SECS, |r| r.stall_timeout_secs);
     if stall_timeout_secs == 0 {
         return Ok(false);
     }
@@ -1394,10 +1392,11 @@ fn reap_stalled_job_lane(
     let Some(silent_secs) = job_lane_stalled(&watch, now, stall_timeout_secs, empty_log) else {
         return Ok(false);
     };
-    if lanes.close_lane(&lane.name).is_err() {
+    let own = rcfg.filter(|_| lane.repo.is_some());
+    if close_recorded(lanes, store, (repo, own), None, &lane.name, actor).is_err() {
         return Ok(false);
     }
-    let tail = format_job_tail(cfg.repo.get(repo), &raw_tail);
+    let tail = format_job_tail(rcfg, &raw_tail);
     store.with(|s| {
         s.lane_watch_forget(&lane.name)?;
         s.append_event(

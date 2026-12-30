@@ -1,7 +1,8 @@
 use crate::config::cloud::MASK;
 use crate::config::RepoConfig;
+use crate::db::StoreAccess;
 use crate::model::{LaneInfo, QueueEntry};
-use crate::shed::{is_vm_limit, LaneRunner, SpawnSpec};
+use crate::shed::{is_vm_limit, spawn_recorded, LaneRunner, SpawnSpec};
 use anyhow::{anyhow, ensure, Context, Error, Result};
 use drover_leakscan::{scan_commits, scan_labeled_texts};
 use std::collections::BTreeMap;
@@ -43,8 +44,14 @@ pub struct CloudPrompt<'a> {
 }
 
 impl CloudPrompt<'_> {
-    pub fn start(self, lanes: &dyn LaneRunner, cfg: &RepoConfig, spec: &SpawnSpec) -> Option<(Miss, String)> {
-        let (miss, why) = start(lanes, cfg, spec, self.text).err()?;
+    pub fn start(
+        self,
+        lanes: &dyn LaneRunner,
+        (store, actor): (StoreAccess<'_>, &str),
+        cfg: &RepoConfig,
+        spec: &SpawnSpec,
+    ) -> Option<(Miss, String)> {
+        let (miss, why) = start(lanes, (store, actor), cfg, spec, self.text).err()?;
         *self.miss = Some(miss);
         Some((miss, cfg.scrub(&format!("{why:#}"))))
     }
@@ -52,6 +59,7 @@ impl CloudPrompt<'_> {
 
 fn start(
     lanes: &dyn LaneRunner,
+    (store, actor): (StoreAccess<'_>, &str),
     cfg: &RepoConfig,
     spec: &SpawnSpec,
     prompt: String,
@@ -63,7 +71,8 @@ fn start(
         env: BTreeMap::new(),
         ..spec.clone()
     };
-    match lanes.spawn_cloud_lane(&there, &upstream(cfg)) {
+    let (of, issue) = ((spec.repo.as_str(), Some(cfg)), Some(spec.issue));
+    match spawn_recorded(lanes, store, of, issue, (&there, Some(&upstream(cfg))), actor) {
         Ok(_) => Ok(()),
         Err(why) if is_vm_limit(&why) => Err((Miss::NoFreeVm, why)),
         Err(why) => Err((Miss::NotStarted, why)),

@@ -906,7 +906,7 @@ impl SpikeCtx<'_, '_> {
             let elapsed = u64::try_from(now.saturating_sub(started)).unwrap_or(0);
             if elapsed >= spike.timebox_secs.saturating_add(cfg.spike_grace_secs) {
                 let found = self.findings_of(entry, &lane_name)?;
-                drop(lanes.close_lane(&lane_name));
+                drop(self.lane.close_recorded(entry.issue, &lane_name, self.actor));
                 self.lane.store.with(|s| s.lane_watch_forget(&lane_name))?;
                 self.event(
                     entry.issue,

@@ -1,9 +1,10 @@
 use super::{next_account, rotation_order, LaneAccounts};
 use crate::account_limit::is_account_limit;
+use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
 use crate::host::format_utc_timestamp;
 use crate::model::{binding_window, AccountInfo, LaneInfo};
-use crate::shed::{provider_of, LaneRunner, SpawnSpec, StillOpen};
+use crate::shed::{provider_of, spawn_recorded, LaneRunner, SpawnSpec, StillOpen};
 use crate::worktree::manager::repo_wide;
 use anyhow::Result;
 use serde_json::json;
@@ -18,7 +19,7 @@ pub(crate) fn is_account_wait(waiting: &str) -> bool {
 pub struct LaneStart<'a> {
     pub repo: &'a str,
     pub issue: Option<u64>,
-    pub repo_account: Option<&'a str>,
+    pub cfg: &'a RepoConfig,
     pub accounts: LaneAccounts<'a>,
     pub store: StoreAccess<'a>,
     pub lanes: &'a dyn LaneRunner,
@@ -79,7 +80,7 @@ impl LaneStart<'_> {
 
     fn pick(&self, agent: &str, lane: &str, refused: &[Option<String>]) -> Result<Room> {
         let provider = provider_of(agent);
-        let current = repo_wide(self.accounts.for_spawn(self.store, agent, self.repo_account))?;
+        let current = repo_wide(self.accounts.for_spawn(self.store, agent, self.cfg.account.as_deref()))?;
         let was_refused = refused.contains(&current);
         let Ok(listed) = self.lanes.accounts(&provider) else {
             return Ok(if was_refused {
@@ -125,7 +126,7 @@ impl LaneStart<'_> {
             s.in_immediate_tx(|s| {
                 let now = self
                     .accounts
-                    .for_spawn(StoreAccess::Direct(s), agent, self.repo_account)?;
+                    .for_spawn(StoreAccess::Direct(s), agent, self.cfg.account.as_deref())?;
                 if now.as_deref() == from {
                     s.set_active_account(&provider, to)?;
                     s.append_event(self.repo, self.issue, "account-rotated", self.actor, &data)?;
@@ -143,7 +144,8 @@ impl LaneStart<'_> {
                 Room::On(account) => spec.account = account,
                 Room::Full(why) => return Ok(Spawned::NoRoom(why)),
             }
-            match self.lanes.spawn_lane(&spec) {
+            let of = (self.repo, Some(self.cfg));
+            match spawn_recorded(self.lanes, self.store, of, self.issue, (&spec, None), self.actor) {
                 Err(err)
                     if is_account_limit(&err)
                         && err.downcast_ref::<StillOpen>().is_none()

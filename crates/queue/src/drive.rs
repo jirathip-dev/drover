@@ -318,7 +318,7 @@ impl LaneCtx<'_> {
                 }
             }
             let may_fall_back = there.may_fall_back;
-            let Some((miss, reason)) = there.start(self.lanes, cfg, &spec) else {
+            let Some((miss, reason)) = there.start(self.lanes, (self.store, actor), cfg, &spec) else {
                 return Ok(Start::Lane(Started {
                     lane: name,
                     cloud: true,
@@ -2225,7 +2225,7 @@ pub fn drive_repo_with_context(
         ctx.closing(actor)
             .sweep_late(&entries, &mut lane_by_name, &mut report)?;
         let listed = lanes_known.then_some(&lane_by_name);
-        let unclosed = ctx.close_kept(&kept, listed, heavy.as_deref_mut(), &mut report)?;
+        let unclosed = ctx.close_kept((&kept, actor), listed, heavy.as_deref_mut(), &mut report)?;
         if cfg.paused {
             paused_entries(&ctx.closing(actor), &live_lanes, &kept, &mut entries, &mut report)?;
             if entries.is_empty() {

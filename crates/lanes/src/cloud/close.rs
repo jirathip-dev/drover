@@ -102,7 +102,8 @@ impl Closing<'_> {
     /// Close an idle lane of a paused repo that no queue entry tracks. `None` means that the lane is still there.
     pub fn close_untracked(&self, lane: &LaneInfo, report: &mut DriveReport) -> Result<Option<Closed>> {
         if !lane.cloud {
-            return close_paused_lane(self.lanes, self.repo_name, lane);
+            let closed = close_paused_lane(self.lanes, self.repo_name, lane)?;
+            return Ok(closed.inspect(|closed| self.tell_left(closed, lane.issue, &lane.name)));
         }
         let (stage, tried) = self.store.with(|s| {
             let entry = lane.issue.map(|n| s.queue_get(self.repo_name, n)).transpose()?;
@@ -140,6 +141,11 @@ impl Closing<'_> {
         closed
     }
 
+    fn tell_left(&self, closed: &Closed, issue: Option<u64>, lane: &str) {
+        let of = (self.repo_name, Some(self.cfg));
+        closed.left.record(self.store, of, issue, lane, self.actor);
+    }
+
     fn close_now(
         &self,
         entry: &mut QueueEntry,
@@ -167,6 +173,7 @@ impl Closing<'_> {
                 return Ok(None);
             }
         };
+        self.tell_left(&closed, Some(entry.issue), &lane.name);
         let before = entry.workflow.cloud_unclosed.take();
         let note = closed.note.map(|n| self.cfg.scrub(&n));
         if let Some(note) = &note {

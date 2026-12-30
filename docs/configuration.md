@@ -1453,7 +1453,7 @@ derived_data_max_age_hours = 24   # macOS: prune Xcode DerivedData dirs older th
 worktrees under `<repo>/repo.git/.claude/worktrees/*` (with `git worktree prune`; skipped if shed cannot list lanes, and
 holding any with uncommitted or unpushed work or unreadable git state in `held`, matching `drover clean`), and on macOS
 removes stale subdirectories under `~/Library/Developer/Xcode/DerivedData/*` (never touching directories modified within
-the last hour). It also removes the [temporary directories](#temporary-directories-of-agent-lanes) of lanes that are gone. Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
+the last hour). It also removes the [temporary directories](#temporary-directories-of-agent-lanes) of lanes that ended a day ago, or an hour ago when disk space is short. Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
 `worktree_budget_gb`. When over budget, a pass first empties idle Cargo profiles, then evicts the oldest idle
 `issue-*`/`job-*` worktrees until under budget. When the filesystem
 holding `work_dir` exceeds 85% capacity, it emits a `disk-warning` event.
@@ -1654,18 +1654,28 @@ variable as part of its key, so Drover removes it before it starts `sccache`. Wh
 ### Temporary directories of agent lanes
 
 Every Shed lane Drover starts (`impl`, `fix`, reviews, scheduled jobs and the rest) gets its own `TMPDIR`, so files
-left by `cargo mutants`, test runs or a killed agent go away with the lane. Drover creates
+left by `cargo mutants`, test runs or a killed agent go away after the lane. Drover creates
 `drv-<pid>-<n>-lane/` with mode `0700` in the host's temporary directory, or in `/tmp` on macOS when that path is too
 long for nested Unix sockets. The lane's `TMPDIR` is `t/` inside it. An `owner.json` next to it records the Shed
 socket and the lane name.
 
-- **Lane end:** Drover removes the directory after it closes, harvests or kills the lane. A respawn starts with a
-  new directory and removes the previous one. Stopping a lane keeps it until the lane is harvested.
-- **Housekeeping:** a pass removes directories whose lane Shed no longer lists, or lists as `exited` or `gone`, and
-  reports them in `removed_lane_tmp`. Running, sleeping and finished but unharvested lanes keep theirs, and
+- **Lane end:** the directory stays when Drover closes, harvests, stops or kills the lane, because a process that the
+  lane started may still run in it. Only housekeeping removes it. A respawn starts with a new directory. The events
+  `lane-closed`, `lane-stopped` and `lane-killed` say until when it stays (`temp_folder_until`) and give the name and
+  number of each process below the lane that still runs (`still_running`). Drover does not end such a process.
+- **Housekeeping:** a pass removes directories whose run ended at least 24 hours ago and reports them in
+  `removed_lane_tmp`. If Shed no longer lists the lane, or lists it as `exited` or `gone`, the first pass that sees this
+  counts as the end. If Shed did not list the lane and has it again later, the time starts anew at the real end.
+  Running, sleeping and finished but unharvested lanes keep theirs, and
   each pass refreshes their timestamps so macOS does not clean them out of `/tmp`. Directories younger than five
   minutes wait for a later pass, because Shed may still be starting the lane. Nothing is removed when Shed cannot
-  list its lanes. A directory that cannot be removed is reported in `held`.
+  list its lanes.
+- **Low disk:** while free space is below [Drover's limit](#free-space-for-builds), a pass may remove a directory from
+  1 hour after its run ended, biggest first, until there is enough space. The `housekeep` event lists these with their
+  size in `removed_early_on_low_disk`.
+- **In use:** right before each removal, Drover looks for a process that names the directory in its command or
+  environment, or has a file open in it. Then the directory stays, also when this cannot be read, and is reported in
+  `held`. The system hides the environment of some programs and the processes of other users from this look.
 - **Safety:** Drover only removes a real directory owned by its user, on the same volume as its parent, with a
   record naming its own Shed socket. It leaves the directory alone if another volume is mounted inside. It never
   sweeps anything else in the host's temporary directory, including files left there before this version.

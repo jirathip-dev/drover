@@ -14,8 +14,8 @@ const FILE_WATCHER: &str = " fsmonitor--daemon run";
 const INTERPRETERS: [&str; 9] = ["node", "bun", "deno", "python", "ruby", "perl", "sh", "bash", "zsh"];
 
 #[derive(Debug)]
-struct Process {
-    pid: i32,
+pub(super) struct Process {
+    pub pid: i32,
     ppid: i32,
     pgid: i32,
     command: String,
@@ -51,7 +51,7 @@ impl Processes {
         self.0.get_or_init(|| read_processes().unwrap_or_default())
     }
 
-    fn tree(&self, root: i32) -> Vec<&Process> {
+    pub fn tree(&self, root: i32) -> Vec<&Process> {
         let all = self.all();
         let mut queue: VecDeque<&Process> = all.iter().filter(|p| p.pid == root).collect();
         queue.extend(all.iter().filter(|p| p.pgid == root && p.pid != root));

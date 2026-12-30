@@ -5,6 +5,7 @@ use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
 use crate::ops::claude_worktrees;
 use crate::service::DroverService;
+use crate::shed::close_recorded;
 use crate::worktree::hold::{git, is_live_cwd, prune_git_worktrees, worktree_hold};
 use crate::worktree::{push_delete, FETCH_BRANCHES};
 use anyhow::{anyhow, Result};
@@ -190,7 +191,7 @@ impl DroverService {
             ..CleanReport::default()
         };
 
-        self.clean_lanes(&targets, &entries, &lanes, apply, &mut rep);
+        self.clean_lanes(&targets, &entries, &lanes, apply.then_some(actor), &mut rep)?;
 
         let now = crate::db::Store::now_ts();
         for name in &targets {
@@ -231,9 +232,10 @@ impl DroverService {
         targets: &[String],
         entries: &[QueueEntry],
         lanes: &[LaneInfo],
-        apply: bool,
+        apply: Option<&str>,
         rep: &mut CleanReport,
-    ) {
+    ) -> Result<()> {
+        let cfg = self.read_cfg()?;
         for lane in lanes {
             let Some(lrepo) = lane.repo.as_deref() else { continue };
             if !targets.iter().any(|t| t == lrepo) {
@@ -243,8 +245,9 @@ impl DroverService {
                 continue;
             };
             let mut it = item(lrepo, lane.name.clone(), why);
-            if apply {
-                match self.lane_runner().close_lane(&lane.name) {
+            if let Some(actor) = apply {
+                let (store, of) = (self.store_access(), (lrepo, cfg.repo.get(lrepo)));
+                match close_recorded(self.lane_runner(), store, of, lane.issue, &lane.name, actor) {
                     Ok(closed) => {
                         if let Some(note) = closed.note {
                             it.why = format!("{}; {note}", it.why);
@@ -256,6 +259,7 @@ impl DroverService {
             }
             rep.lanes.push(it);
         }
+        Ok(())
     }
 
     fn clean_worktrees(

@@ -260,13 +260,14 @@ pub fn finish_job_lane(
 ) -> Result<bool> {
     let repo = lane.repo.as_deref().unwrap_or("drover");
     let raw = lanes.read_lane(&lane.name, 120).unwrap_or_default();
-    if cfg.is_some_and(|r| r.paused) {
-        if !close_paused_lane(lanes, repo, lane).is_ok_and(|closed| closed.is_some()) {
-            return Ok(false);
-        }
-    } else if lanes.close_lane(&lane.name).is_err() {
-        return Ok(false);
-    }
+    let closed = if cfg.is_some_and(|r| r.paused) {
+        close_paused_lane(lanes, repo, lane).ok().flatten()
+    } else {
+        lanes.close_lane(&lane.name).ok()
+    };
+    let Some(closed) = closed else { return Ok(false) };
+    let own = cfg.filter(|_| lane.repo.is_some());
+    closed.left.record(store, (repo, own), None, &lane.name, actor);
     let tail = format_job_tail(cfg, &raw);
     store.with(|s| {
         s.append_event(

@@ -1,4 +1,4 @@
-use crate::shed::HeldWorktree;
+use crate::shed::{EarlyLaneTmp, HeldWorktree};
 use serde::{Deserialize, Serialize};
 
 /// Why a housekeeping pass stopped removing checkouts and build output.
@@ -40,6 +40,9 @@ pub struct HousekeepReport {
     /// Private lane temporary directories removed because their lane is no longer alive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_lane_tmp: Vec<String>,
+    /// Those of `removed_lane_tmp` that went before their time, because free disk space was below the limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub early_lane_tmp: Vec<EarlyLaneTmp>,
     /// Worktrees kept because they have uncommitted or unpushed work (or unreadable git state), and lane temporary directories that could not be removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<HeldWorktree>,
