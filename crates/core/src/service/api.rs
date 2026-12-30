@@ -54,7 +54,7 @@ impl ServiceApi for DroverService {
         enqueue: bool,
         actor: &str,
     ) -> Result<HostIssue> {
-        Self::create_issue(self, repo, title, body, labels, enqueue, actor)
+        Self::file_issue(self, repo, title, body, labels, enqueue, actor)
     }
 
     fn queue_add(&self, repo: &str, issue: u64, actor: &str) -> Result<QueueEntry> {

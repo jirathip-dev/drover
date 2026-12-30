@@ -2,6 +2,8 @@ use crate::config::RepoConfig;
 use crate::git::bare_branch_sha;
 use anyhow::Result;
 
+mod public;
+
 pub use drover_hosts::anvil;
 pub use drover_hosts::azure;
 pub use drover_hosts::cache;
@@ -17,6 +19,7 @@ pub use drover_hosts::{
     civil_date, collect_pages, days_from_civil, format_utc_timestamp, invalidate_shared_cache, is_temporary,
     may_have_arrived, parse_rfc3339, parse_timestamp, prefetch_open_prs, RepoHost,
 };
+pub use public::without_private_names;
 
 pub(crate) fn host_config(cfg: &RepoConfig) -> Result<HostConfig> {
     let token = cfg.load_token()?;

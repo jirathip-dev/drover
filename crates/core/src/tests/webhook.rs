@@ -216,11 +216,14 @@ fn a_merge_event_names_the_issue_without_its_summary() -> Result<()> {
     };
     let event = crate::webhook::Event::merged("demo", &merged);
     let mut small = json!({"event": "pr.merged", "repo": "demo", "issue": 7});
-    assert_eq!(serde_json::from_str::<Value>(&event.body(false))?, small);
+    assert_eq!(serde_json::from_str::<Value>(&event.body(None))?, small);
     if let Some(map) = small.as_object_mut() {
         map.insert("data".into(), json!({"summary": merged.summary}));
     }
-    assert_eq!(serde_json::from_str::<Value>(&event.body(true))?, small);
+    assert_eq!(
+        serde_json::from_str::<Value>(&event.body(Some(&Config::default().outside_mask())))?,
+        small
+    );
     Ok(())
 }
 

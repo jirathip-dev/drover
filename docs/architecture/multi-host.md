@@ -32,7 +32,8 @@ meant to be public. A hit is one `private-identity` finding for each place, such
   push. A new one does: the owner gets the usual ask, sets another `user.name` and `user.email` in Git, and the commit is
   made again. An open branch that already has such a commit is stopped at its next push.
 - **`drover move`** reads the whole history, so it refuses while one such author is left. Rewrite the history first, or
-  take the name off `private_names` if it may be public. Nobody can change who wrote an issue or a comment.
+  take the name off `private_names` if it may be public. Nobody can change who wrote an issue or a comment. A move to
+  GitHub also stops when the old slug holds a private name, because each moved issue names it (#555).
 
 ## Latency and rate-limit architecture
 

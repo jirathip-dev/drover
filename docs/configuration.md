@@ -134,6 +134,35 @@ under way, that drive can still finish a merge it had begun, or count one failed
 **Remove `DROVER_PRIVATE_NAMES=…` from the start of `check_cmd`** when you use a file. Such a prefix replaces the whole
 list for that check, so the names from the file would be missing there.
 
+### Private names in what Drover sends
+
+Everything Drover writes on a tracker goes through one place, and so does everything it sends to an outside service (#555).
+
+| Text | Goes to | With a private name |
+| --- | --- | --- |
+| What a person or an agent typed: `drover issue create`, `amend`, `triage bundle`, `triage fold`, `triage unbundle --why`, `ratchet file`, and the same through the API or MCP | a public tracker | Refused, and nothing is changed. The error names the line and not the name |
+| A PR title or text, also from `drover prs edit` | any tracker | Refused, also for a secret |
+| What Drover writes itself, also when it writes an issue text again that already had the name | a public tracker | The name becomes `***` |
+| A signal | any tracker | The name becomes `***`, see [held texts](public-contracts.md#held-texts) |
+| A label | a public tracker | Refused |
+| A webhook with `full_data`, and a push to a browser or phone | an outside service | The names of every repo become `***`, and a note says that Drover has the whole text |
+| `drover move`, also the authors of comments | the new tracker | The move stops, see [private names in authors](architecture/multi-host.md#private-names-in-authors) |
+
+GitHub counts as a public tracker, every other host as a private one. A name counts in any case and inside a longer word,
+and needs at least 3 characters. When a file with names cannot be used, a public tracker gets nothing, and an outside
+service gets a fixed text in place of each text.
+
+Left out on purpose:
+
+- **A lane on this host** gets the issue text and the diff of a PR as they are, with private names. It needs the real text
+  to work, and it runs here. What it writes back is scanned: commits and PR texts before a push, notes and findings before
+  they go on a tracker. For a cloud lane, see [cloud lanes](architecture/cloud-lanes.md).
+- **A private tracker** gets a typed issue, note or reason as it is.
+- **The name of a repo in `drover.toml`, ids and kinds** stay in webhooks and pushes, because a receiver needs them to tell
+  events apart. The id of a mirror item holds the mirror's address. Do not put a client's name in the name of a repo when
+  you send events to an outside service.
+- **Text that is already on a tracker** stays there until somebody edits it.
+
 ## Outbound mirrors and checks
 
 Anvil repos can opt into `batch_mirrors` to leave Git pushes to the periodic mirror worker. Batching needs a
@@ -1209,7 +1238,8 @@ apply are left out:
 Look the ask up by its id to read it. Each new ask sends one `ask.opened`, whether a person, an agent or a drive
 opened it. With `full_data = true` the event also has `data`: the whole ask, the `needs_you` item, or
 `{"summary": "…"}` for `pr.merged`.
-That text can hold client details and words quoted from public issues.
+That text can hold client details and words quoted from public issues. Private names in it become `***`, and the event then
+has a `note` that says so. See [private names in what Drover sends](#private-names-in-what-drover-sends).
 
 - `url_file` and `secret_file` are read for every event, so a new value needs no restart. `~` is expanded and
   surrounding whitespace is trimmed. Setting a value and its file together is a config error.

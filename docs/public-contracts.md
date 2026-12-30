@@ -73,6 +73,8 @@ the findings and proposed issues of a spike. GitHub counts as a public tracker, 
 
 - `private_names` are replaced by `***` on every tracker, also in what Drover itself writes about a spike, such as the
   name of its branch.
+- Whatever reaches a public tracker without this check has its private names masked at the last step, or is refused when
+  somebody typed it. See [private names in what Drover sends](configuration.md#private-names-in-what-drover-sends) (#555).
 - A credential after `Authorization:`, a header or name such as `X-Api-Key`, `Bearer` or `Basic` counts as a secret, also
   in the middle of a sentence. The words alone do not.
 - A public tracker gets no part of a text that looks like it holds a secret. A private one gets the rest of it, with

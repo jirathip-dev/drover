@@ -1,4 +1,4 @@
-use crate::config::WebhookConfig;
+use crate::config::{Config, OutsideMask, WebhookConfig};
 use crate::db::Store;
 use crate::drive::Merged;
 use crate::model::AskRecord;
@@ -12,6 +12,8 @@ use std::time::Duration;
 
 const MAX_TIME_SECS: &str = "8";
 const DRAIN: Duration = Duration::from_secs(10);
+const PLAIN_FIELDS: [&str; 4] = ["id", "kind", "repo", "status"];
+const MASK_NOTE: &str = "Drover left out private names. The whole text is in Drover itself.";
 
 /// Standard RFC 2104 HMAC-SHA256 hex digest using sha2.
 #[must_use]
@@ -53,6 +55,21 @@ pub fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
     out
 }
 
+fn masked(value: &Value, mask: &OutsideMask) -> Value {
+    match value {
+        Value::String(text) => mask.apply(text).into(),
+        Value::Array(items) => items.iter().map(|item| masked(item, mask)).collect(),
+        Value::Object(fields) => {
+            let field = |(key, value): (&String, &Value)| {
+                let is_plain = PLAIN_FIELDS.contains(&key.as_str());
+                (key.clone(), if is_plain { value.clone() } else { masked(value, mask) })
+            };
+            Value::Object(fields.iter().map(field).collect())
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+    }
+}
+
 pub(crate) struct Event<'a> {
     name: &'static str,
     repo: &'a str,
@@ -92,7 +109,7 @@ impl<'a> Event<'a> {
         }
     }
 
-    pub(crate) fn body(&self, full_data: bool) -> String {
+    pub(crate) fn body(&self, full_data: Option<&OutsideMask>) -> String {
         let mut fields = Map::new();
         fields.insert("event".into(), json!(self.name));
         fields.insert("repo".into(), json!(self.repo));
@@ -102,8 +119,12 @@ impl<'a> Event<'a> {
         for (key, value) in &self.labels {
             fields.insert((*key).into(), json!(value));
         }
-        if full_data {
-            fields.insert("data".into(), self.data.clone());
+        if let Some(mask) = full_data {
+            let data = masked(&self.data, mask);
+            if data != self.data {
+                fields.insert("note".into(), MASK_NOTE.into());
+            }
+            fields.insert("data".into(), data);
         }
         Value::Object(fields).to_string()
     }
@@ -130,12 +151,13 @@ impl Sender {
         self.in_flight.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn dispatch(self: &Arc<Self>, hooks: &[WebhookConfig], event: &Event<'_>, store: &Arc<Mutex<Store>>) {
-        for hook in hooks {
+    pub(crate) fn dispatch(self: &Arc<Self>, cfg: &Config, event: &Event<'_>, store: &Arc<Mutex<Store>>) {
+        for hook in &cfg.webhook {
             if !hook.wants(event.name) {
                 continue;
             }
-            let (hook, body) = (hook.clone(), event.body(hook.full_data));
+            let mask = hook.full_data.then(|| cfg.outside_mask());
+            let (hook, body) = (hook.clone(), event.body(mask.as_ref()));
             let (name, repo, issue) = (event.name, event.repo.to_string(), event.issue);
             let store = Arc::clone(store);
             *self.count() += 1;

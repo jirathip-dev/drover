@@ -1909,7 +1909,7 @@ fn run_local_nightly_job(ctx: &JobRunCtx<'_>) -> JobRunReport {
             json!({ "ok": true, "tail": tail }),
         ),
         Ok((false, tail)) => {
-            drop(ctx.svc.create_issue(
+            drop(ctx.svc.file_issue(
                 ctx.name,
                 &format!("nightly: {} checks failed", ctx.name),
                 &format!(

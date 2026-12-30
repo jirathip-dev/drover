@@ -8,7 +8,7 @@ use crate::disk::evict::{Candidate, Eviction, Trash, Verdict};
 use crate::drive::{drive_repo_with_context, machines, DriveReport, DriveTurn, GitWorktreeManager, WorktreeManager};
 use crate::flow::effective_in_flight_cap;
 use crate::heavy::HeavySlots;
-use crate::host::{build_host, civil_date, RepoHost};
+use crate::host::{build_host, civil_date, without_private_names, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::{
@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 mod api;
 mod apns;
 pub(crate) mod ci;
+mod issues;
 mod maintenance;
 mod merged_output;
 mod owner;
@@ -567,25 +568,22 @@ impl DroverService {
     }
 
     pub(crate) fn host(&self, repo_name: &str) -> Result<Arc<dyn RepoHost>> {
-        {
-            let guard = self
-                .cached_hosts
+        let cached = || {
+            self.cached_hosts
                 .lock()
-                .map_err(|_| anyhow!("host cache lock poisoned"))?;
-            if let Some(h) = guard.get(repo_name) {
-                return Ok(Arc::clone(h));
-            }
-        }
+                .map_err(|_| anyhow!("host cache lock poisoned"))
+        };
         let cfg_all = self.read_cfg()?;
         let cfg = cfg_all.repo(repo_name)?;
-        let boxed = (self.host_factory)(cfg)?;
-        let arc: Arc<dyn RepoHost> = Arc::from(boxed);
-        let mut guard = self
-            .cached_hosts
-            .lock()
-            .map_err(|_| anyhow!("host cache lock poisoned"))?;
-        guard.insert(repo_name.to_string(), Arc::clone(&arc));
-        Ok(arc)
+        let known = cached()?.get(repo_name).cloned();
+        let host = if let Some(host) = known {
+            host
+        } else {
+            let made: Arc<dyn RepoHost> = Arc::from((self.host_factory)(cfg)?);
+            cached()?.insert(repo_name.to_string(), Arc::clone(&made));
+            made
+        };
+        Ok(without_private_names(host, cfg))
     }
 
     fn list_accounts_with_providers(&self, configured: &Arc<[String]>) -> ListedAccounts {
@@ -1124,6 +1122,7 @@ impl DroverService {
         if text.is_empty() || text.contains('\n') {
             return Err(anyhow!("amend needs one non-empty line of text"));
         }
+        cfg.refuse_typed_names([("amendment", text)])?;
         let _ = self
             .with_read_store(|s| s.queue_get(repo, issue))?
             .filter(|e| !e.stage.is_terminal())
@@ -1521,7 +1520,7 @@ impl DroverService {
 
     pub(crate) fn send_webhooks(&self, event: &Event<'_>) {
         if let Ok(cfg) = self.read_cfg() {
-            self.webhooks.dispatch(&cfg.webhook, event, &self.store);
+            self.webhooks.dispatch(&cfg, event, &self.store);
         }
     }
 
@@ -1755,24 +1754,6 @@ impl DroverService {
         } else {
             host.list_issues(false)
         }
-    }
-
-    pub fn create_issue(
-        &self,
-        repo: &str,
-        title: &str,
-        body: &str,
-        labels: &[String],
-        enqueue: bool,
-        actor: &str,
-    ) -> Result<HostIssue> {
-        let issue = self.host(repo)?.create_issue(title, body, labels)?;
-        if enqueue {
-            let _ = self.with_store(|s| {
-                s.queue_add_labeled(repo, issue.number, Some(&issue.title), Some(&issue.url), labels, actor)
-            })?;
-        }
-        Ok(issue)
     }
 
     pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<HostPr>> {
@@ -2353,6 +2334,7 @@ impl DroverService {
             return;
         };
         let Ok(key) = self.push_vapid_key() else { return };
+        let msg = msg.without_names(&cfg.outside_mask());
         let store = Arc::clone(&self.store);
         let transport = Arc::clone(&self.push_transport);
         let repo = repo.to_string();

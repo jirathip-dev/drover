@@ -1,3 +1,4 @@
+use crate::config::OutsideMask;
 use crate::model::AskRecord;
 pub use crate::records::push::PushSubscription;
 use aes_gcm::aead::{Aead, Generate, KeyInit};
@@ -37,6 +38,18 @@ impl PushMessage {
             body: ask.question.clone(),
             url: "/#queue".into(),
             tag: format!("ask-{}", ask.id),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn without_names(self, mask: &OutsideMask) -> Self {
+        let body = mask.apply(&self.body);
+        if body == self.body {
+            return self;
+        }
+        Self {
+            body: format!("{body}\n(Drover left out private names. Open it there for the whole text.)"),
+            ..self
         }
     }
 

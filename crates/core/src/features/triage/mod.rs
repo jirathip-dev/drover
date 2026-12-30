@@ -7,7 +7,7 @@ use crate::records::bundle::Member;
 use crate::records::pr_match::match_pr_for_issue;
 use crate::rethink::{digest_line, digest_title};
 use crate::service::DroverService;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use digest::{find_digest, other_digests, stray_text, too_long_for_a_line};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -441,9 +441,8 @@ impl DroverService {
 
     /// `drover triage fold`: make `spec` the issue's current spec, folding the old body (and its amendments).
     pub fn triage_fold(&self, repo: &str, issue: u64, spec: &str, actor: &str) -> Result<TriageReport> {
-        if spec.trim().is_empty() {
-            bail!("the folded spec is empty");
-        }
+        ensure!(!spec.trim().is_empty(), "the folded spec is empty");
+        self.read_cfg()?.repo(repo)?.refuse_typed_names([("spec", spec)])?;
         let (host, hi) = self.unprotected(repo, issue)?;
         let amendments = amendment_count(&hi.body);
         if amendments == 0 {

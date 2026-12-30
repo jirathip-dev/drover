@@ -116,6 +116,9 @@ has one, as a new prompt. A failed send is reported; the note is saved either wa
 
 If Shed does not list its lanes, that is reported as a failed send too.
 
+On a public tracker a line with a private name is refused, and nothing is saved or sent. See [private names in what Drover
+sends](configuration.md#private-names-in-what-drover-sends).
+
 In a repo of `[cloud] repos`, no running lane gets a note with a secret, a private name or masked text (`***`), also not a
 lane on this host ([why](architecture/cloud-lanes.md)). `drover amend` then says that the running lane did not get it and
 what kind of finding it was. The note stays with the issue, and later impl and fix prompts have it. The answer and the `amended` event

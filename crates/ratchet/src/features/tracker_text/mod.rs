@@ -1,4 +1,4 @@
-use crate::config::{ProviderKind, RepoConfig};
+use crate::config::RepoConfig;
 use crate::db::StoreAccess;
 use crate::model::AskRecord;
 use anyhow::Result;
@@ -72,7 +72,7 @@ pub struct Cleaned {
 
 #[must_use]
 pub fn is_public(cfg: &RepoConfig) -> bool {
-    cfg.provider == ProviderKind::Github
+    cfg.has_public_tracker()
 }
 
 fn has_secret(text: &str) -> bool {

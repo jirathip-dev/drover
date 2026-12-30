@@ -17,7 +17,7 @@ mod token;
 pub use crate::config::backup::BackupConfig;
 pub use crate::config::bundle::BundleConfig;
 use crate::config::cloud::CloudConfig;
-pub use crate::config::names::{scrub_names, PRIVATE_NAMES_ENV};
+pub use crate::config::names::{scrub_names, OutsideMask, PRIVATE_NAMES_ENV};
 pub use crate::config::playbook::Playbook;
 pub use crate::config::remote::RemoteHostConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};

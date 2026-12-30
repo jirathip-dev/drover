@@ -160,6 +160,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Private names no longer leave this host in texts that people type, in asks and in issues Drover files. On a public
+  tracker an issue, `drover amend`, `triage bundle`, `triage fold`, `triage unbundle --why` or `ratchet file` with one of
+  the repo's `private_names` is refused with the line to change. What Drover writes there itself shows `***`. Webhooks with
+  `full_data` and pushes to a browser or phone show `***` for the names of every repo and say so. `drover move` to GitHub
+  stops when the old slug holds such a name. See [private names in what Drover
+  sends](docs/configuration.md#private-names-in-what-drover-sends) (#555).
 - An issue whose lane or checkout cannot be started no longer stops its whole repo. Before, the error ended the pass, so
   the issues behind it got no update, check, review or merge until it cleared. Now the pass goes on. One `drive-error`
   event names the issue for each row of failures, and the next try waits 30 seconds, then up to 5 minutes. A checkout

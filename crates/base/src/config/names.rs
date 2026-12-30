@@ -1,7 +1,7 @@
 use super::cloud::MASK;
 use super::token::read_own_file;
-use super::{expand_tilde, Config, RepoConfig};
-use anyhow::{ensure, Result};
+use super::{expand_tilde, Config, ProviderKind, RepoConfig};
+use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::sync::{Mutex, PoisonError};
 pub const PRIVATE_NAMES_ENV: &str = "DROVER_PRIVATE_NAMES";
 const KEY: &str = "private_names_files";
 const MIN_LEN: usize = 3;
+const WITHHELD: &str = "[text withheld: a file with private names cannot be used]";
 
 static READ_BEFORE: Mutex<BTreeMap<PathBuf, BTreeSet<String>>> = Mutex::new(BTreeMap::new());
 
@@ -113,6 +114,44 @@ impl RepoConfig {
         Ok(scrub_names(text, &self.names_to_scrub()?))
     }
 
+    /// Whether everyone can read what Drover writes on the tracker of this repo. GitHub counts as public, every other host as private.
+    #[must_use]
+    pub fn has_public_tracker(&self) -> bool {
+        self.provider == ProviderKind::Github
+    }
+
+    pub(crate) fn mask_for_tracker(&self, text: &str) -> Result<String> {
+        Ok(scrub_names(text, &self.scanned_names()?))
+    }
+
+    /// Refuse what a person or an agent typed, as `(what it is, text)`, when the tracker is public and it holds a private name. The error names the place and not the name.
+    pub fn refuse_typed_names<'a>(&self, typed: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
+        if !self.has_public_tracker() {
+            return Ok(());
+        }
+        let names = self.scanned_names()?;
+        for (what, text) in typed {
+            let hit = text
+                .lines()
+                .zip(1_usize..)
+                .find(|(line, _)| scrub_names(line, &names) != *line);
+            if let Some((_, at)) = hit {
+                bail!(
+                    "nothing was sent: line {at} of the {what} holds a private name of this repo, and its tracker is \
+                     public. Write it without that name"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn scanned_names(&self) -> Result<Vec<String>> {
+        let names = self
+            .all_private_names()
+            .map_err(|why| anyhow!("nothing was sent to the public tracker: {why:#}"))?;
+        Ok(names.into_iter().filter(|n| is_scanned(n)).collect())
+    }
+
     pub fn holds_private_name(&self, text: &str) -> Result<bool> {
         let text = fold(text);
         let edge = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
@@ -131,7 +170,34 @@ impl RepoConfig {
     }
 }
 
+fn is_scanned(name: &str) -> bool {
+    name.trim().len() >= MIN_LEN
+}
+
+/// Takes the private names of every repo out of a text for an outside service.
+pub struct OutsideMask(Option<Vec<String>>);
+
+impl OutsideMask {
+    /// `text` without private names, or a fixed text when a names file cannot be used.
+    #[must_use]
+    pub fn apply(&self, text: &str) -> String {
+        self.0
+            .as_ref()
+            .map_or_else(|| WITHHELD.into(), |names| scrub_names(text, names))
+    }
+}
+
 impl Config {
+    #[must_use]
+    pub fn outside_mask(&self) -> OutsideMask {
+        let names: Result<Vec<_>> = self.repo.values().map(RepoConfig::names_to_scrub).collect();
+        OutsideMask(
+            names
+                .ok()
+                .map(|n| n.concat().into_iter().filter(|n| is_scanned(n)).collect()),
+        )
+    }
+
     pub fn scrub_all(&self, text: &str) -> String {
         let names: Result<Vec<_>> = self.repo.values().map(RepoConfig::names_to_scrub).collect();
         scrub_or_withhold(text, names.map(|n| n.concat()))

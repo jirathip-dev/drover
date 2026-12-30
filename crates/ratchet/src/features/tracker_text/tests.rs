@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::ProviderKind;
 use crate::db::Store;
 
 const TOKEN: &str = concat!("ghp_", "1234567890abcdef1234");

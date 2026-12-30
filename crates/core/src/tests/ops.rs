@@ -1,3 +1,5 @@
+mod private_names;
+
 use super::{acted, demo_service, finish};
 use crate::config::RepoConfig;
 use crate::host::RepoHost;

@@ -7,8 +7,11 @@ use drover_leakscan::{scan_commits, scan_identities, scan_labeled_texts, ScanRep
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub(super) fn history_bundle(bundle: &HistoryBundle, private_names: &[String]) -> ScanReport {
+pub(super) fn history_bundle(bundle: &HistoryBundle, target: &RepoConfig, private_names: &[String]) -> ScanReport {
     let mut pairs: Vec<(String, &str)> = Vec::new();
+    if target.has_public_tracker() {
+        pairs.push(("source slug".into(), bundle.source_slug.as_str()));
+    }
     for i in &bundle.issues {
         pairs.push((format!("issue#{}:title", i.number), i.title.as_str()));
         pairs.push((format!("issue#{}:body", i.number), i.body.as_str()));
@@ -63,4 +66,28 @@ pub(super) fn refs(bare: &Path, refs: &[MovedRef], private_names: &[String]) -> 
         report.extend(scan_commits(bare, &tips, private_names)?);
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProviderKind;
+
+    #[test]
+    fn bug_555_a_private_name_in_the_old_address_stops_a_move_to_a_public_tracker() {
+        let bundle = HistoryBundle {
+            source_provider: "anvil".into(),
+            source_slug: "globex/app".into(),
+            issues: Vec::new(),
+            prs: Vec::new(),
+        };
+        for (provider, found) in [(ProviderKind::Github, true), (ProviderKind::Anvil, false)] {
+            let target = RepoConfig {
+                provider,
+                ..RepoConfig::default()
+            };
+            let report = history_bundle(&bundle, &target, &["Globex".into()]);
+            assert_eq!(report.summary().contains("private-name in source slug"), found);
+        }
+    }
 }

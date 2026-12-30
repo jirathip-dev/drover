@@ -1,6 +1,6 @@
 use crate::config::RepoConfig;
 use crate::git::{git_command, git_with_auth, refusal};
-use crate::host::{build_host, RepoHost};
+use crate::host::{build_host, without_private_names, RepoHost};
 use crate::model::{HistoryBundle, HistoryComment, HistoryIssue, HistoryPr, ImportSummary, ProviderKind};
 use crate::service::DroverService;
 use crate::worktree::ensure_bare;
@@ -386,7 +386,7 @@ impl Move<'_> {
         let (bundle, gaps) = export_history(self.source_host, &self.source.slug)?;
         let refs = moved_refs(self.bare)?;
         let private_names = &self.source.all_private_names()?;
-        let mut leak_report = scan::history_bundle(&bundle, private_names);
+        let mut leak_report = scan::history_bundle(&bundle, &self.target, private_names);
         leak_report.extend(scan::refs(self.bare, &refs, private_names).context("the leak scan did not finish")?);
         let collisions = detect_number_collisions(&bundle, self.target_host)?;
         let import_summary = if self.opts.apply {
@@ -432,11 +432,11 @@ pub(crate) fn run_move(svc: &DroverService, opts: &MoveOptions) -> Result<MoveRe
         Some(&bare),
     )
     .context("refreshing the source branches before the move")?;
-    let (source_host, target_host) = (svc.host(&opts.repo)?, build_host(&target)?);
+    let target_host = without_private_names(build_host(&target)?.into(), &target);
     Move {
         opts,
         source,
-        source_host: source_host.as_ref(),
+        source_host: svc.host(&opts.repo)?.as_ref(),
         target_host: target_host.as_ref(),
         target,
         bare: &bare,

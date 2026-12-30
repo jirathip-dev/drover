@@ -232,6 +232,7 @@ impl DroverService {
         let repo = ask.repo;
         let cfg_all = self.read_cfg()?;
         let cfg = cfg_all.repo(repo)?;
+        cfg.refuse_typed_names([("title", ask.title), ("spec", ask.spec)])?;
         let automatic = is_automatic(ask, cfg)?;
         let numbers = asked_issues(ask, if automatic { AUTO_MAX } else { MAX })?;
         let host = self.host(repo)?;
@@ -370,6 +371,7 @@ impl DroverService {
     ) -> Result<TriageReport> {
         let all = self.read_cfg()?;
         let cfg = (all.repo(repo)?, all.cloud.allows(repo));
+        cfg.0.refuse_typed_names([("`--why` text", why.unwrap_or_default())])?;
         let (members, entry) =
             self.with_store(|s| Ok((s.bundle_members(repo, bundle)?, s.queue_get(repo, bundle)?)))?;
         may_change(repo, bundle, &members, entry.as_ref(), lane)?;

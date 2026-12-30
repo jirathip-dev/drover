@@ -5,11 +5,11 @@ crates/checks/src/disk/outputs.rs 614
 crates/checks/src/worktree.rs 1042
 crates/cli/src/main.rs 3090
 crates/core/src/features/migrate/mod.rs 696
-crates/core/src/features/triage/mod.rs 857
+crates/core/src/features/triage/mod.rs 856
 crates/core/src/lib.rs 2266
 crates/core/src/ops.rs 1999
 crates/core/src/ratchet/bench.rs 874
-crates/core/src/service.rs 4711
+crates/core/src/service.rs 4693
 crates/core/src/tests/batch.rs 1047
 crates/core/src/tests/bundle.rs 1456
 crates/core/src/tests/claims.rs 645
