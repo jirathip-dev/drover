@@ -665,10 +665,7 @@ fn small_non_overlapping_ready_prs_advance_ahead_of_multi_round_fix_and_respect_
     finish(&fleet.lanes, &format!("drv-app-{small_ready}-review"), "VERDICT: PASS")?;
     fleet.drive()?;
     assert_eq!(fleet.entry("app", small_ready)?.stage, IssueStage::Merged);
-    assert_eq!(
-        fleet.entry("app", overlapping)?.waiting.as_deref(),
-        Some(format!("held behind #{big_fix} (both PRs change src/a.rs); review waits until it lands").as_str())
-    );
+    assert_eq!(fleet.entry("app", overlapping)?.stage, IssueStage::Review);
     assert_eq!(fleet.entry("app", big_fix)?.stage, IssueStage::Fix);
     Ok(())
 }

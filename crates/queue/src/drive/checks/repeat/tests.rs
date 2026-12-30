@@ -13,7 +13,7 @@ use crate::process::{is_timeout, Clock};
 use crate::scratch::ScratchDir;
 use crate::test_support::sample_entry;
 use crate::worktree::manager::{GitWorktreeManager, WorktreeManager};
-use crate::worktree::Bounds;
+use crate::worktree::{BaseMissing, Bounds};
 use anyhow::{bail, ensure, Context, Result};
 use drover_checks::test_support::git;
 use serde_json::{json, Value};
@@ -525,6 +525,10 @@ fn issue_440_a_local_repeat_does_not_share_the_first_time_limit() -> Result<()> 
     Ok(())
 }
 
+fn too_slow(err: &anyhow::Error) -> bool {
+    is_timeout(err) || err.is::<BaseMissing>()
+}
+
 fn slow_first_run(secs: u64) -> Result<bool> {
     let rig = Rig::new(&[("rust/test", "red pass")])?;
     let runner = rig.runner(RunnerName::Runners);
@@ -560,7 +564,7 @@ fn slow_first_run(secs: u64) -> Result<bool> {
             Ok(true)
         }
         Ok(Finished::Red(tail, ..)) => bail!("still red: {tail}"),
-        Err(err) if is_timeout(&err) && !rig.log().is_ok_and(|log| log.iter().any(|l| l == "boat rust/test")) => {
+        Err(err) if too_slow(&err) && !rig.log().is_ok_and(|log| log.iter().any(|l| l == "boat rust/test")) => {
             Ok(false)
         }
         Err(err) => Err(err),

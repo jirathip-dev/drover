@@ -1,6 +1,6 @@
 use super::{
-    acted, demo_service_with, git, interrupt_fix_in, push_change, set_pr_head, sha, strings, Interrupted,
-    ScriptedWorktree,
+    acted, demo_service_with, finish, git, interrupt_fix_in, push_change, seed_shared_file, set_pr_head, sha, strings,
+    updated_to, Interrupted, ScriptedWorktree,
 };
 use crate::config::{Config, RepoConfig};
 use crate::db::Store;
@@ -464,5 +464,56 @@ fn issue_508_a_pr_is_not_held_when_only_a_rebuilt_file_conflicts() -> Result<()>
         );
         assert_eq!(waiting.starts_with("held behind #1"), held, "{waiting}");
     }
+    Ok(())
+}
+
+#[test]
+fn issue_507_a_pr_with_passed_checks_goes_ahead_of_one_in_a_fix_lane() -> Result<()> {
+    let wt = Arc::new(ScriptedWorktree::default());
+    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt.clone())?;
+    let (first, second) = seed_shared_file(&svc, &host, &lanes, &wt)?;
+    host.post_commit_status(&first.head_sha, "failure", "drover/checks", "failed")?;
+    let tick = || svc.drive_now(Some("demo"), "test");
+    let passed = || svc.with_store_ro(|s| s.events_of_kinds("demo", &["passed-over"]))?;
+    assert!(acted(&tick()?, "spawned fix round 1"));
+    let updated = sha('d');
+    wt.set_behind(&second.head_sha, true)?;
+    wt.set_outcome(updated_to(&updated, &[]))?;
+    assert!(acted(&tick()?, "pure-update"));
+    set_pr_head(&host, second.number, &updated)?;
+    wt.set_behind(&updated, false)?;
+    assert!(acted(&tick()?, "checks passed"));
+    assert_eq!(passed()?, []);
+    for _ in 0..2 {
+        let reports = tick()?;
+        assert!(acted(&reports, "spawned review lane drv-demo-2-review"), "{reports:?}");
+        let events = passed()?;
+        let told: Vec<_> = events.iter().map(|e| (e.issue, &e.data)).collect();
+        let data = serde_json::json!({"peer": 1, "stage": "fix", "round": 1, "files": ["src/lib.rs"],
+            "pr": second.number, "head_sha": updated});
+        assert_eq!(told, [(Some(2), &data)]);
+        lanes.with_state(|s| s.lanes.remove("drv-demo-2-review"))?;
+        let mut ahead = entry(&svc, 1)?;
+        ahead.round += 1;
+        svc.with_store_ro(|s| s.queue_upsert(&ahead))??;
+    }
+    tick()?;
+    finish(&lanes, "drv-demo-2-review", "VERDICT: PASS")?;
+    assert!(acted(&tick()?, "merged PR"));
+
+    let (fixed, merged) = (sha('e'), sha('f'));
+    finish(&lanes, "drv-demo-1-fix", "done")?;
+    set_pr_head(&host, first.number, &fixed)?;
+    wt.set_behind(&fixed, true)?;
+    wt.set_outcome(updated_to(&merged, &[]))?;
+    assert!(acted(&tick()?, "pure-update"));
+    set_pr_head(&host, first.number, &merged)?;
+    wt.set_behind(&merged, false)?;
+    let checked = tick()?;
+    assert!(
+        acted(&checked, "checks passed") && !acted(&checked, "review lane"),
+        "{checked:?}"
+    );
+    assert!(acted(&tick()?, "spawned review lane drv-demo-1-review"));
     Ok(())
 }

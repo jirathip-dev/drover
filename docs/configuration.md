@@ -553,6 +553,9 @@ no extra fetch. It never checks out a branch or changes a lane's index. A new he
 With Git 2.41 or newer it follows the `.gitattributes` of the earlier PR, so files set to `merge=union` do not conflict.
 A conflict only in [`resolve_files`](#conflicts-in-generated-files) counts as clean.
 A PR whose issue is parked, waits on an ask or is claimed by an outside agent holds nobody.
+A PR in a fix lane holds nobody either: it has to be repaired before it can land. The PR behind it gets its review and can
+land first. When that review starts, a `passed-over` event names the PR in front, its fix round and the files both change.
+No queue position changes. To make one PR land first in any case, use `blocked_by`.
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
 

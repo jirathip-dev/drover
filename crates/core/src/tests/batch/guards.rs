@@ -290,14 +290,14 @@ fn the_status_shows_the_batch_check_of_a_manual_drive() -> Result<()> {
     let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
     let svc = std::sync::Arc::clone(rig.svc()?);
     let drive = std::thread::spawn(move || svc.drive_now(Some("demo"), "test"));
-    let busy = || -> Result<Option<crate::model::StatusSnapshot>> {
-        let now = rig.svc()?.status()?;
-        Ok(now.check_slots.iter().any(|s| s.active == 1).then_some(now))
-    };
-    let seen = crate::lockfile::wait_within(std::time::Duration::from_secs(30), busy);
-    std::fs::write(rig.cfg.work_dir.join("demo/go"), "go\n")?;
+    let go = rig.cfg.work_dir.join("demo/go");
+    let started = || Ok::<_, std::io::Error>((go.try_exists()? || drive.is_finished()).then_some(()));
+    crate::lockfile::wait_within(std::time::Duration::MAX, started)?;
+    let seen = rig.svc()?.status();
+    std::fs::write(&go, "go\n")?;
     drive.join().map_err(|_| anyhow!("the drive panicked"))??;
-    let seen = seen?.ok_or_else(|| anyhow!("the batch check never showed"))?;
+    let seen = seen?;
+    assert!(seen.check_slots.iter().any(|s| s.active == 1), "the check never showed");
     let checked = seen.queue_items.iter().filter(|e| e.check.is_some()).map(|e| e.issue);
     assert_eq!(checked.collect::<Vec<_>>(), issues);
     assert!(rig.svc()?.status()?.check_slots.iter().all(|s| s.active == 0));

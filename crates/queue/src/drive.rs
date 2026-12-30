@@ -1883,11 +1883,9 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
     let matched_pr = planned_matched_pr(entry, plan.cfg, plan.prs, plan.snapshot_entries, plan.trusted_authors);
     let planned_entry = normalize_planned_entry(entry, matched_pr.as_ref(), lane_live);
     let any_overlap = find_overlap(&planned_entry, plan.snapshot_entries, plan.pr_files, plan.asked);
-    let overlap = if plan.cfg.serialize_overlaps {
-        any_overlap.clone()
-    } else {
-        None
-    };
+    let ahead = passing::Ahead(plan.snapshot_entries, plan.pr_files, plan.asked);
+    let serialized = plan.cfg.serialize_overlaps;
+    let overlap = serialized.then(|| ahead.hold(&planned_entry, |_| false).0).flatten();
     let Ok(checks) = plan.checks(&planned_entry, matched_pr.as_ref()) else {
         return DispatchClass::NonHeavy;
     };
@@ -2787,6 +2785,7 @@ pub fn drive_repo_with_context(
             now: Store::now_ts(),
         };
 
+        let mut passed = Vec::new();
         if cfg.serialize_overlaps
             && (checks == CheckState::Pass || facts.reviews_first())
             && matches!(
@@ -2794,13 +2793,12 @@ pub fn drive_repo_with_context(
                 FlowAction::SpawnReview { .. } | FlowAction::Update { .. }
             )
         {
-            facts.overlap = crate::flow::find_overlap_unless(entry, &snapshot_entries, &pr_files, &asked, |peer| {
-                let Some((earlier, _)) = pr_facts.get(&peer.issue) else {
+            let ahead = passing::Ahead(&snapshot_entries, &pr_files, &asked);
+            (facts.overlap, passed) = ahead.hold(entry, |peer| {
+                let (Some((earlier, _)), Some(pr)) = (pr_facts.get(&peer.issue), &matched_pr) else {
                     return false;
                 };
-                matched_pr
-                    .as_ref()
-                    .is_some_and(|pr| worktrees.heads_merge_cleanly(repo_name, cfg, earlier, &pr.head_sha))
+                worktrees.heads_merge_cleanly(repo_name, cfg, earlier, &pr.head_sha)
             });
         }
 
@@ -3449,6 +3447,7 @@ pub fn drive_repo_with_context(
                     },
                 )? {
                     turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
+                    ctx.tell_passed(entry.issue, (pr_number, &head_sha), &passed, actor)?;
                     report.actions.push(format!(
                         "{repo_name}#{}: spawned review lane {lane_name} for PR #{pr_number}",
                         entry.issue
@@ -3851,6 +3850,7 @@ mod lookup;
 pub mod machines;
 mod merge_turn;
 mod old_copies;
+mod passing;
 mod pr_body;
 mod rebase;
 use drover_runners::remote;

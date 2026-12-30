@@ -500,6 +500,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A PR with passed checks no longer waits behind an earlier one that is in a fix lane.** The one behind
+  it gets its review and can land first; a `passed-over` event names both. Queue positions stay, and `blocked_by` stays
+  strict. The PR in repair can meet more merges. See
+  [overlapping pull requests](docs/configuration.md#overlapping-pull-requests) (#507).
 - **Two repos whose lanes would have the same names are refused.** Drover puts `-` in place of every character of a repo name
   that is not a letter from a to z or a digit, so `a.b` and `a-b` shared their lanes' names. **A config that was accepted
   before can now be refused**, when Drover starts, when it reads the file again, and in `drover attach`. What to do: give one

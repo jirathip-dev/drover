@@ -505,7 +505,7 @@ pub(crate) fn find_overlap<S: BuildHasher>(
     touched: &HashMap<u64, Vec<String>, S>,
     asked: &HashSet<u64, S>,
 ) -> Option<Overlap> {
-    find_overlap_unless(me, entries, touched, asked, |_| false)
+    find_overlap_unless(me, entries, touched, asked, |_, _| false)
 }
 
 pub(crate) fn find_overlap_unless<S: BuildHasher>(
@@ -513,7 +513,7 @@ pub(crate) fn find_overlap_unless<S: BuildHasher>(
     entries: &[QueueEntry],
     touched: &HashMap<u64, Vec<String>, S>,
     asked: &HashSet<u64, S>,
-    mut compatible: impl FnMut(&QueueEntry) -> bool,
+    mut compatible: impl FnMut(&QueueEntry, &[String]) -> bool,
 ) -> Option<Overlap> {
     let mine: BTreeSet<&String> = touched.get(&me.issue)?.iter().collect();
     let key = |e: &QueueEntry| QueueKey {
@@ -544,7 +544,7 @@ pub(crate) fn find_overlap_unless<S: BuildHasher>(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        (!files.is_empty() && !compatible(p)).then_some(Overlap { issue: p.issue, files })
+        (!files.is_empty() && !compatible(p, &files)).then_some(Overlap { issue: p.issue, files })
     })
 }
 
