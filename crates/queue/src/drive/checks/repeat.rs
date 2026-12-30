@@ -26,6 +26,11 @@ pub(in crate::drive) struct Rounds<'a> {
     pub note: &'a dyn Fn(&Repeat<'_>) -> Result<()>,
 }
 
+pub(super) struct First<'a> {
+    pub run: &'a RunOnce<'a>,
+    pub since: Option<i64>,
+}
+
 enum Next {
     AllAsked,
     FromReport,
@@ -93,14 +98,19 @@ impl Check {
 }
 
 impl Rounds<'_> {
-    pub(in crate::drive) fn go(
+    pub(in crate::drive) fn go(&self, only: Option<&[String]>, clock: Option<Clock>, repeats: u32) -> Result<Ended> {
+        self.go_from(None, only, clock, repeats)
+    }
+
+    pub(super) fn go_from(
         &self,
+        first: Option<&First<'_>>,
         only: Option<&[String]>,
         mut clock: Option<Clock>,
         repeats: u32,
     ) -> Result<Ended> {
         let plan = OnceCell::new();
-        let mut round = self.once(only, clock.as_ref(), &plan)?;
+        let mut round = self.once(first, only, clock.as_ref(), &plan)?;
         for _ in 0..repeats {
             if round.ok {
                 break;
@@ -112,7 +122,7 @@ impl Rounds<'_> {
                 gates: gates.as_deref().unwrap_or_default(),
                 tail: &round.tail,
             })?;
-            round = self.once(gates.as_deref(), clock.as_ref(), &plan)?;
+            round = self.once(None, gates.as_deref(), clock.as_ref(), &plan)?;
         }
         Ok(Ended {
             ok: round.ok,
@@ -181,10 +191,20 @@ impl Rounds<'_> {
         Ok((seen(), tail))
     }
 
-    fn once(&self, only: Option<&[String]>, clock: Option<&Clock>, known: &OnceCell<Plan>) -> Result<Round> {
+    fn once(
+        &self,
+        first: Option<&First<'_>>,
+        only: Option<&[String]>,
+        clock: Option<&Clock>,
+        known: &OnceCell<Plan>,
+    ) -> Result<Round> {
         let Some(gates) = only else {
-            let report = Report::before(self.cwd);
-            let (ok, tail) = (self.run)(self.command, self.ready(clock)?)?;
+            let run = first.map_or(self.run, |first| first.run);
+            let (report, left) = match first.and_then(|first| first.since) {
+                Some(since) => (Report::since(self.cwd, since), None),
+                None => (Report::before(self.cwd), self.ready(clock)?),
+            };
+            let (ok, tail) = run(self.command, left)?;
             let narrow = !ok && report.came_back() && list_command(self.command).is_some();
             return Ok(Round {
                 ok,

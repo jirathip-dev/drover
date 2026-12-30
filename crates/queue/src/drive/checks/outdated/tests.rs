@@ -54,6 +54,7 @@ impl Rig {
             overflow: false,
             retry: false,
             runner: crate::check_runner::Runner::default(),
+            kept: crate::drive::checks::note::Kept::default(),
         }
     }
 

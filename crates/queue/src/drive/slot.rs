@@ -121,18 +121,26 @@ impl Slot {
         self.claims().into_iter().flatten().flatten().collect()
     }
 
-    fn look_back(&self, work_dir: &Path) {
-        let known = match running::end_leftovers(work_dir) {
-            Ok(left) => Leftovers {
-                everywhere: None,
-                repos: left.unsettled,
-            },
-            Err(err) => Leftovers {
-                everywhere: Some(format!("{err:#}")),
-                ..Leftovers::default()
-            },
+    /// Looks for what a Drover that is gone, or a check that could not be ended, left running under `work_dir`. It takes back each check whose note is `wanted` and ends the others. It looks each time and needs no free slot or lease.
+    pub fn look_back(&self, work_dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<running::Taken> {
+        let (known, taken) = match running::end_leftovers(work_dir, wanted) {
+            Ok(left) => (
+                Leftovers {
+                    everywhere: None,
+                    repos: left.unsettled,
+                },
+                left.taken,
+            ),
+            Err(err) => (
+                Leftovers {
+                    everywhere: Some(format!("{err:#}")),
+                    ..Leftovers::default()
+                },
+                Vec::new(),
+            ),
         };
         *self.leftovers.lock().unwrap_or_else(PoisonError::into_inner) = known;
+        taken
     }
 
     fn unsettled(&self, repo: &str) -> Option<String> {
@@ -146,11 +154,8 @@ impl Slot {
         every.or_else(|| Some(cfg.scrub(&self.unsettled(repo)?)))
     }
 
-    /// Counts the running checks. With a `served` work folder it first ends what a Drover that is gone, or a check that could not be ended, left running there. It looks each time and needs no free slot or lease.
-    pub fn accounted(&self, heavy: &mut crate::heavy::HeavySlots, served: Option<&Path>) -> Result<Vec<Reservation>> {
-        if let Some(work_dir) = served {
-            self.look_back(work_dir);
-        }
+    /// Counts the running checks.
+    pub fn accounted(&self, heavy: &mut crate::heavy::HeavySlots) -> Result<Vec<Reservation>> {
         let active = self.current()?;
         for claim in &active {
             claim.account(heavy);

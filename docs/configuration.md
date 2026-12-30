@@ -302,8 +302,8 @@ and, with `heavy_commands`, no command slot. When it falls back to this host, it
 outage never starts more local checks than `[check_runner.local] max_running` allows.
 
 **Stopping and waiting.** A check that passes its time limit is asked to stop (`SIGTERM` to it and everything it
-started) and is killed 30 seconds later. The same happens to a check that a crashed or killed Drover left running,
-before a new one starts in that folder. If something of a check is still there after the kill, its result does not count.
+started) and is killed 30 seconds later. The same happens to a check that a stopped, crashed or killed Drover left running,
+before a new one starts in that folder, unless Drover [takes it back](operations.md#a-restart-during-a-check). If something of a check is still there after the kill, its result does not count.
 While Drover can not make sure that none is left, the checks of that repo wait with the reason, and each drive looks
 again. This needs `ps` on the `PATH` of Drover. A command or adapter that waits for a machine can create the file named in
 `DROVER_CHECK_WAITING` and remove it when the work begins. The time limit stands still meanwhile, for at most
@@ -1127,7 +1127,8 @@ auto = true               # drover serve installs newer builds of `channel` by i
 3. swaps the binary and restarts when no check is left. If the new build is not healthy in time, the old one is put back.
 
 If checks still run after `max_wait_secs`, `"later"` lets checks start again and waits anew after `retry_secs`.
-`"restart"` updates anyway, and the checks that still run start over.
+`"restart"` updates anyway. Drover then [takes back](operations.md#a-restart-during-a-check) the checks of single pull
+requests that still run on this host, and the others start over.
 
 It never installs a build that does not contain the installed commit. Each build is tried once: after a rollback Drover
 waits for a newer one, and `drover self-update` tries the same one again by hand. The server must run as

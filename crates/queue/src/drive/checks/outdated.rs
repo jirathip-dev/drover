@@ -136,6 +136,7 @@ impl Check {
             limit: Some(limit.into()),
             stop: Some(&stop),
             hold: None,
+            keep: None,
         };
         let seen = worktrees.checkout_within(cfg, &self.cwd, &bounds)?;
         Ok(seen.head.is_none_or(|head| head == self.head)

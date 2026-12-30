@@ -3325,6 +3325,7 @@ pub fn drive_repo_with_context(
                     overflow: consumed_overflow_check,
                     retry: checks::is_errored(entry) || entry.workflow.failed_own_check(pr),
                     runner,
+                    kept: checks::note::Kept::default(),
                 };
                 check.reserve(store, &expected_pr)?;
                 if turn.background {
@@ -3340,11 +3341,9 @@ pub fn drive_repo_with_context(
                     let failed = |err: &anyhow::Error| marker.note(cfg, store, err);
                     let ran = check.run_inline(turn.slots.as_ref(), cfg, store, worktrees, actor);
                     match ran.inspect_err(failed)? {
-                        checks::Ran::Done(result) => {
-                            check
-                                .publish(*result, cfg, store, host, &expected_pr, actor, opened_asks, &mut report)
-                                .inspect_err(failed)?;
-                        }
+                        checks::Ran::Done(result) => check
+                            .publish(*result, cfg, store, host, &expected_pr, actor, opened_asks, &mut report)
+                            .inspect_err(failed)?,
                         checks::Ran::NoCapacity => {
                             entry.waiting = Some(check.capacity_wait());
                             entry.updated_at = Store::now_ts();

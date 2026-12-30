@@ -1,9 +1,7 @@
 use crate::scratch::ScratchDir;
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 type Env = BTreeMap<String, String>;
 
@@ -13,8 +11,21 @@ const CACHE: &str = "sccache";
 const WRAPPER_VARS: [&str; 2] = ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"];
 
 pub struct CheckDirs {
-    _tmp: ScratchDir,
-    _tools: Option<ScratchDir>,
+    tmp: ScratchDir,
+    tools: Option<ScratchDir>,
+}
+
+impl CheckDirs {
+    pub fn paths(&self) -> Vec<PathBuf> {
+        let all = std::iter::once(&self.tmp).chain(&self.tools);
+        all.map(|dir| dir.to_path_buf()).collect()
+    }
+
+    /// Leaves the folders in place, for a check that goes on without Drover.
+    pub fn keep(self) {
+        drop(self.tmp.keep());
+        drop(self.tools.map(ScratchDir::keep));
+    }
 }
 
 pub fn prepare(env: &mut Env, cwd: &Path) -> io::Result<Option<CheckDirs>> {
@@ -31,10 +42,7 @@ fn prepare_with(env: &mut Env, cwd: &Path, ambient: &dyn Fn(&str) -> Option<Stri
     #[cfg(not(unix))]
     let (tools, _, _) = (None, cwd, ambient);
     env.insert("TMPDIR".into(), tmp.display().to_string());
-    Ok(Some(CheckDirs {
-        _tmp: tmp,
-        _tools: tools,
-    }))
+    Ok(Some(CheckDirs { tmp, tools }))
 }
 
 #[cfg(unix)]
@@ -123,17 +131,13 @@ fn write_shim(at: &Path, exec: &str, tmp: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::used_underscore_binding,
-    reason = "production only holds these to drop them with the check"
-)]
 impl CheckDirs {
     fn tmp(&self) -> &Path {
-        &self._tmp
+        &self.tmp
     }
 
     fn tools(&self) -> Option<&Path> {
-        self._tools.as_deref()
+        self.tools.as_deref()
     }
 }
 

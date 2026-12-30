@@ -55,6 +55,7 @@ fn check(rig: &Rig, name: RunnerName) -> Result<Check> {
         overflow: false,
         retry: false,
         runner: Runner { name, settings },
+        kept: crate::drive::checks::note::Kept::default(),
     })
 }
 

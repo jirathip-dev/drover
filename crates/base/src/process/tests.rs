@@ -51,6 +51,7 @@ fn unended(tag: &str, then: &str) -> Result<()> {
         group: true,
         grace: false,
         stop: Some(&|| then != "exit" && dir.join("away").exists()),
+        leave: None,
     };
     let mut cmd = Command::new("sh");
     cmd.args(["-c", &format!("{UNENDED}; {then}")]).current_dir(&dir);
@@ -291,6 +292,7 @@ fn output_held_open_past_the_limit_is_an_error() {
         group: true,
         grace: false,
         stop: None,
+        leave: None,
     };
     let late = collect(&pipe, until.limit.run, &until);
     assert!(late.is_err_and(|e| e.to_string() == "output not closed within 0s"));

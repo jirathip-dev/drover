@@ -3,6 +3,7 @@ pub mod batch_tree;
 mod bounds;
 mod checkout;
 pub mod hold;
+mod kept;
 pub mod manager;
 mod probe;
 pub mod resolve;
@@ -20,6 +21,7 @@ pub use bare::{ensure_bare, BaseMissing, FETCH_BRANCHES};
 pub use bounds::Bounds;
 pub(crate) use checkout::checked_out_head;
 pub use checkout::{edited_files, is_dirty, merge_parent, Checkout};
+pub use kept::{output_tail, Keep};
 pub(crate) use probe::heads_merge_cleanly;
 use probe::merge_tree;
 use resolve::{Merging, Prepared, Slot};
@@ -492,6 +494,9 @@ pub(crate) fn run_check_command_code(
     lease: Option<&std::fs::File>,
     bounds: &Bounds<'_>,
 ) -> Result<(Option<i32>, String)> {
+    if let Some(ran) = bounds.keep.map(|keep| keep.run(cwd, check_cmd, env, lease, bounds)) {
+        return ran;
+    }
     let mut check_env = env.clone();
     let _scratch = drover_lanes::check_env::prepare(&mut check_env, cwd)?;
     let (code, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease, bounds)?;
@@ -523,24 +528,6 @@ fn run_shell_command(
         String::from_utf8_lossy(&out.stdout).into_owned(),
         tail,
     ))
-}
-
-pub fn output_tail(out: &std::process::Output) -> String {
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.is_empty() {
-        combined.push('\n');
-        combined.push_str(&err);
-    }
-    combined
-        .lines()
-        .rev()
-        .take(40)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// What git knows about one PR head relative to `origin/<integration>`.

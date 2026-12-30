@@ -43,7 +43,7 @@ impl Reservation {
             batch: false,
             batch_id: None,
             members: Vec::new(),
-            since: Some(Store::now_ts()),
+            since: check.kept.since.or_else(|| Some(Store::now_ts())),
         }
     }
 

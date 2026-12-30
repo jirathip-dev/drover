@@ -4,6 +4,7 @@ use crate::model::QueueEntry;
 use crate::repo_ctx::RepoConventions;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 const FULL_CHECK_AFTER: u32 = 2;
 
@@ -16,6 +17,14 @@ impl Report {
     pub(super) fn before(cwd: &Path) -> Self {
         let path = cwd.join(remote::REPORT);
         let fresh = remote::remove(&path).is_ok();
+        Self { path, fresh }
+    }
+
+    pub(super) fn since(cwd: &Path, start: i64) -> Self {
+        let path = cwd.join(remote::REPORT);
+        let written = path.metadata().and_then(|m| m.modified()).ok();
+        let written = written.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+        let fresh = written.is_none_or(|at| i64::try_from(at.as_secs()).is_ok_and(|at| at >= start));
         Self { path, fresh }
     }
 

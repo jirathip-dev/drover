@@ -10,6 +10,8 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod restart;
+
 struct Running {
     r: Rig,
     issue: u64,

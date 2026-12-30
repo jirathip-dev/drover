@@ -104,9 +104,24 @@ failure still goes through the normal fix and review process. On `checks-error`,
 an infrastructure error. One cause is a missing `origin/<integration>` in Drover's clone: a check fetches it once before
 it runs, before it sends the commit to another machine and before its ratchet part, within the runner's time limit. When
 that does not bring it back in time, it gives `checks-error` instead of a failed check or a skipped runner. The
-reservation is released and the next periodic pass can retry. Graceful shutdown drains the current worker and stops a running
-[`resolve_cmd`](configuration.md#conflicts-in-generated-files). After a hard stop, check for surviving build processes
-before restarting.
+reservation is released and the next periodic pass can retry. Graceful shutdown stops a running
+[`resolve_cmd`](configuration.md#conflicts-in-generated-files).
+
+### A restart during a check
+
+The check of a single pull request on this host does not need Drover to finish. Its output and exit code go to files in the
+Git folder of its checkout. When Drover stops, also by a crash or `launchctl kickstart -k`, the check goes on. The next
+`drover serve` looks at it at its first drive:
+
+- **The pull request is unchanged.** Drover takes the check back, waits for it if it still runs, and uses its result. A
+  `checks-taken-back` event says so, and no second check starts. A time limit begins again.
+- **The pull request has another commit, text or base, was closed, or its `check_cmd` or `env` changed.** The check gets `TERM`
+  and up to 30 seconds to clean up, then `KILL`. The new commit is checked after that.
+- **The check ended without an exit code**, for example because the machine shut down. It starts over.
+
+Not taken back are a repeat of failed gates, a ratchet measurement, a batch check, and a check on another machine. They
+are ended the same way and start over. If only the ratchet measurement was cut off, the result of the check before it still
+counts. On Linux, systemd by default ends everything in the unit, also after a crash, so checks start over there.
 
 ## `drover amend <repo> <issue> "<line>" [--replace]`
 

@@ -157,6 +157,7 @@ impl<'a> Merging<'a> {
             limit: Some(limit.into()),
             stop: Some(self.update.stop),
             hold: Some(&self.mark),
+            keep: None,
         };
         let (code, tail) = run_check_command_code(self.update.cwd, cmd, &env, permit.map(Permit::lease), &bounds)
             .map_err(|err| match err {

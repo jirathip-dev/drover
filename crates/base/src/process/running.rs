@@ -4,12 +4,15 @@ use anyhow::{anyhow, ensure, Context, Result};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::Pid;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+mod kept;
+pub use kept::{KEEP, KEPT_LOGIN};
 
 const RECORD_ENV: &str = "DROVER_CHECK_RECORD";
 const PLACE: &str = "drover-checks";
@@ -160,7 +163,12 @@ impl Run {
     }
 
     fn is_owned(&self) -> Result<bool> {
-        Ok(!self.over && (self.owner == *Process::me()? || self.owner.now()? == Now::Runs))
+        if self.over {
+            return Ok(false);
+        }
+        let taken_by = kept::owner(&self.path)?;
+        let owner = taken_by.as_ref().unwrap_or(&self.owner);
+        Ok(*owner == *Process::me()? || owner.now()? == Now::Runs)
     }
 
     fn close(&mut self) -> Result<bool> {
@@ -173,26 +181,31 @@ impl Run {
         Ok(true)
     }
 
-    fn end_if_lost(mut self, end: fn(Pid) -> Result<()>) -> Result<bool> {
+    fn end_if_lost(mut self, end: fn(Pid) -> Result<()>, wanted: &BTreeSet<String>) -> Result<Lost> {
         if self.is_owned()? {
-            return Ok(false);
+            return Ok(Lost::Nothing);
+        }
+        if let Some(note) = self.kept_note()?.filter(|note| wanted.contains(note)) {
+            kept::own(&self.path)?;
+            let running = Running(Some(self.path));
+            return Ok(Lost::Taken(Taken { note, running }));
         }
         let mut record = read_record(&self.path)?;
         if record.is_none() && !self.over {
             if !self.close()? {
-                return Ok(false);
+                return Ok(Lost::Nothing);
             }
             record = read_record(&self.path)?;
         }
         let left = record.map_or(Ok(None), |text| self.what_is_left(&text))?;
         if let Some(group) = left {
             if !self.over && !self.close()? {
-                return Ok(false);
+                return Ok(Lost::Nothing);
             }
             end(group)?;
         }
-        std::fs::remove_dir_all(&self.path).context("removing the record of a check")?;
-        Ok(left.is_some())
+        kept::remove(&self.path).context("removing the record of a check")?;
+        Ok(if left.is_some() { Lost::Ended } else { Lost::Nothing })
     }
 
     fn what_is_left(&self, record: &str) -> Result<Option<Pid>> {
@@ -237,27 +250,48 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
     found.map(|entry| Ok(entry.with_context(listing)?.path())).collect()
 }
 
-fn settle(place: &Path) -> Result<usize> {
+/// A check of a Drover that is gone, which this one owns now. `note` is what that Drover wrote down about it.
+#[derive(Debug)]
+pub struct Taken {
+    pub note: String,
+    pub running: Running,
+}
+
+enum Lost {
+    Nothing,
+    Ended,
+    Taken(Taken),
+}
+
+fn settle(place: &Path, wanted: &BTreeSet<String>) -> Result<Leftovers> {
     if entries(place)?.is_empty() {
-        return Ok(0);
+        return Ok(Leftovers::default());
     }
     let _turn = lockfile::acquire(&place.with_extension("lock"), Lock::Exclusive)?;
     let runs = entries(place)?.into_iter().filter_map(Run::at);
-    let ended: Vec<_> = runs.map(|run| run.end_if_lost(group::end)).collect();
-    let ended: Vec<bool> = ended.into_iter().collect::<Result<_>>()?;
-    Ok(ended.into_iter().filter(|left| *left).count())
+    let looks: Vec<_> = runs.map(|run| run.end_if_lost(group::end, wanted)).collect();
+    let mut left = Leftovers::default();
+    for look in looks {
+        match look? {
+            Lost::Nothing => {}
+            Lost::Ended => left.ended = left.ended.saturating_add(1),
+            Lost::Taken(run) => left.taken.push(run),
+        }
+    }
+    Ok(left)
 }
 
-/// What a look for the checks of a Drover that is gone found: how many it ended, and each repo where it could not make sure that none is left, with the reason.
+/// What a look for the checks of a Drover that is gone found: how many it ended, those it took back, and each repo where it could not make sure that none is left, with the reason.
 #[derive(Debug, Default)]
 pub struct Leftovers {
     pub ended: usize,
+    pub taken: Vec<Taken>,
     pub unsettled: BTreeMap<String, String>,
 }
 
-/// Ends every check that a Drover which is gone left running in a checkout under `work_dir`, with time to clean up. It needs no slot or lease, so a leftover that still holds one cannot hide.
-pub fn end_leftovers(work_dir: &Path) -> Result<Leftovers> {
-    let mut looked: Vec<(String, Result<usize>)> = Vec::new();
+/// Takes back each kept check of a Drover that is gone whose note is `wanted`, and ends every other one in a checkout under `work_dir`, with time to clean up. It needs no slot or lease, so a leftover that still holds one cannot hide.
+pub fn end_leftovers(work_dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Result<Leftovers> {
+    let mut looked: Vec<(String, Result<Leftovers>)> = Vec::new();
     let mut places = Vec::new();
     for repo in entries(work_dir)? {
         let name = repo.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -267,10 +301,16 @@ pub fn end_leftovers(work_dir: &Path) -> Result<Leftovers> {
         }
     }
     places.retain(|(_, place)| !entries(place).is_ok_and(|runs| runs.is_empty()));
+    let runs = places.iter().flat_map(|(_, place)| entries(place).unwrap_or_default());
+    let lost = runs
+        .filter_map(Run::at)
+        .filter(|run| run.is_owned().is_ok_and(|owned| !owned));
+    let notes = lost.filter_map(|run| run.kept_note().ok().flatten());
+    let wanted: BTreeSet<String> = notes.filter(|note| wanted(note)).collect();
     std::thread::scope(|scope| {
         let looks: Vec<_> = places
             .iter()
-            .map(|(repo, place)| (repo, scope.spawn(|| settle(place))))
+            .map(|(repo, place)| (repo, scope.spawn(|| settle(place, &wanted))))
             .collect();
         looked.extend(looks.into_iter().map(|(repo, look)| {
             let ended = look
@@ -280,9 +320,12 @@ pub fn end_leftovers(work_dir: &Path) -> Result<Leftovers> {
         }));
     });
     let mut left = Leftovers::default();
-    for (repo, ended) in looked {
-        match ended {
-            Ok(ended) => left.ended = left.ended.saturating_add(ended),
+    for (repo, look) in looked {
+        match look {
+            Ok(found) => {
+                left.ended = left.ended.saturating_add(found.ended);
+                left.taken.extend(found.taken);
+            }
             Err(err) => drop(left.unsettled.insert(repo, format!("{err:#}"))),
         }
     }
@@ -308,14 +351,15 @@ fn place(cwd: &Path) -> Result<Option<PathBuf>> {
 
 /// Ends what a Drover that is gone, or a run that could not be ended, left running in `cwd`. The error is `Unsettled`, and then something may still use the checkout.
 pub fn settle_checkout(cwd: &Path) -> Result<()> {
-    let settled = place(cwd).and_then(|place| place.map_or(Ok(0), |place| settle(&place)));
-    settled.map(drop).map_err(|err| {
+    let settled = place(cwd).and_then(|place| place.map_or(Ok(()), |place| settle(&place, &BTreeSet::new()).map(drop)));
+    settled.map_err(|err| {
         let at = cwd.display();
         anyhow!(Unsettled(format!("something may still run in {at}: {err:#}")))
     })
 }
 
-/// The place where a running check in a checkout is written down, for the next Drover if this one dies. It is gone when the check has ended.
+/// The place where a running check in a checkout is written down, for the next Drover if this one dies. It is gone when this is dropped after the check has ended.
+#[derive(Debug)]
 pub struct Running(Option<PathBuf>);
 
 impl Running {
@@ -333,7 +377,7 @@ impl Running {
         let Some(place) = place(cwd)? else {
             return Ok(None);
         };
-        settle(&place)?;
+        settle(&place, &BTreeSet::new())?;
         let me = Process::me()?;
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
         let run = place.join(format!("{}-{next}-{}", me.pid, me.began));
@@ -380,7 +424,7 @@ impl Drop for Running {
             drop(if still_runs(run).unwrap_or(true) {
                 std::fs::rename(run, over(run))
             } else {
-                std::fs::remove_dir_all(run)
+                kept::remove(run)
             });
         }
     }

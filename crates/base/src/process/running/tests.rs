@@ -3,6 +3,7 @@ use crate::lockfile::wait_within;
 use crate::scratch::ScratchDir;
 use anyhow::{bail, ensure, Context, Result};
 use rustix::process::{kill_process, Signal};
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,13 +13,13 @@ use std::time::Duration;
 const LONG_AGO: &str = "Thu-Jan-1-00.00.00-1970";
 const BROKEN_PS: &str = "DROVER_TEST_BROKEN_PS";
 
-struct Rig {
-    dir: ScratchDir,
-    cwd: PathBuf,
+pub(super) struct Rig {
+    pub(super) dir: ScratchDir,
+    pub(super) cwd: PathBuf,
 }
 
 impl Rig {
-    fn new(label: &str) -> Result<Self> {
+    pub(super) fn new(label: &str) -> Result<Self> {
         let dir = ScratchDir::new(label)?;
         let (cwd, git) = (dir.join("demo/issue-7"), dir.join("demo/repo.git/worktrees/issue-7"));
         std::fs::create_dir_all(&cwd)?;
@@ -27,7 +28,7 @@ impl Rig {
         Ok(Self { dir, cwd })
     }
 
-    fn work(&self, name: &str) -> String {
+    pub(super) fn work(&self, name: &str) -> String {
         format!(
             "trap 'echo {name} >>order; exit 143' TERM; touch {name}; i=0; \
              while [ -d '{}' ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.1; done",
@@ -42,7 +43,7 @@ impl Rig {
     }
 
     fn look(&self) -> Result<Leftovers> {
-        end_leftovers(&self.dir)
+        end_leftovers(&self.dir, &|_| false)
     }
 
     fn ended(&self) -> Result<usize> {
@@ -60,16 +61,16 @@ impl Rig {
         Ok(())
     }
 
-    fn appears(&self, name: &str) -> Result<()> {
+    pub(super) fn appears(&self, name: &str) -> Result<()> {
         appears(&self.cwd.join(name))
     }
 
-    fn order(&self) -> String {
+    pub(super) fn order(&self) -> String {
         std::fs::read_to_string(self.cwd.join("order")).unwrap_or_default()
     }
 }
 
-fn appears(file: &Path) -> Result<()> {
+pub(super) fn appears(file: &Path) -> Result<()> {
     let seen = wait_within(Duration::from_secs(20), || {
         file.try_exists().map(|there| there.then_some(()))
     })?;
@@ -83,7 +84,7 @@ fn record(running: &Running) -> Result<PathBuf> {
     Ok(record)
 }
 
-fn lose_the_owner(running: &Running) -> Result<PathBuf> {
+pub(super) fn lose_the_owner(running: &Running) -> Result<PathBuf> {
     let (_, run) = running.record().context("no place for a record")?;
     let me = std::process::id();
     let lost = run.with_file_name(format!("{me}-0-{LONG_AGO}"));
@@ -216,7 +217,9 @@ fn a_check_that_could_not_be_ended_stays_written_down_for_the_next_look() -> Res
     record(&running)?;
     let lost = lose_the_owner(&running)?;
     let run = Run::at(lost.clone()).context("no run")?;
-    assert!(run.end_if_lost(|group| bail!("{group} still runs")).is_err());
+    assert!(run
+        .end_if_lost(|group| bail!("{group} still runs"), &BTreeSet::new())
+        .is_err());
     let over = super::over(&lost);
     assert!(over.join("record").exists() && check.try_wait()?.is_none());
     let ended = std::thread::spawn(move || check.wait());
@@ -240,11 +243,13 @@ fn a_worker_that_closed_the_pipe_is_not_forgotten_when_ending_its_check_failed()
         bail!("{group} still runs")
     };
     let run = Run::at(lost.clone()).context("no run")?;
-    assert!(run.end_if_lost(only_the_first).is_err());
+    assert!(run.end_if_lost(only_the_first, &BTreeSet::new()).is_err());
     first.wait()?;
     let over = super::over(&lost);
     let again = Run::at(over.clone()).context("no run")?;
-    assert!(again.end_if_lost(|group| bail!("{group} still runs")).is_err());
+    assert!(again
+        .end_if_lost(|group| bail!("{group} still runs"), &BTreeSet::new())
+        .is_err());
     assert!(over.join("record").exists() && !lost.exists());
     assert_eq!(rig.order(), "", "the worker still runs");
 
@@ -283,7 +288,13 @@ fn what_outlives_its_own_run_is_ended_before_the_next_one_under_the_same_drover(
     assert!(ended.join().is_ok_and(|status| status.is_ok()));
     drop(next);
     let place = rig.dir.join("demo/repo.git/worktrees/issue-7/drover-checks");
-    assert_eq!((settle(&place)?, std::fs::read_dir(place)?.count()), (0, 0));
+    assert_eq!(
+        (
+            settle(&place, &BTreeSet::new())?.ended,
+            std::fs::read_dir(place)?.count()
+        ),
+        (0, 0)
+    );
     Ok(())
 }
 

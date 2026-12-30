@@ -1,12 +1,14 @@
 use super::{acquire_drive_lock, DriveReport, DroverService, RepoConfig};
+use crate::config::Config;
 use crate::db::ExpectedPrState;
 use crate::drive::batch::{BatchCheck, Verdict};
-use crate::drive::checks::{Check, HeadWatch, Held, Ran, Reservation, Settled, Work, STALE, STARTED};
+use crate::drive::checks::{Check, HeadWatch, Held, Ran, Reservation, Settled, Work, STALE, STARTED, TAKEN_BACK};
 use crate::drive::slot::{Claimed, Place};
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::HostPr;
 use anyhow::{ensure, Result};
 use serde_json::json;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
@@ -38,7 +40,7 @@ impl DroverService {
             .transpose()
     }
 
-    /// Stop taking daemon CI work, end remote checks and drain the local worker before tearing down the runtime.
+    /// Stop taking daemon CI work, end remote checks, leave a kept local check running for the next Drover, and drain the local worker before tearing down the runtime.
     pub fn drain_check_worker(&self) {
         let local = self.ci.running.lock().unwrap_or_else(PoisonError::into_inner);
         self.ci.shutting_down.store(true, Ordering::Release);
@@ -77,6 +79,42 @@ impl DroverService {
         actor: &str,
         slots: &mut crate::heavy::HeavySlots,
     ) -> Result<Reservation> {
+        let claim = self.launch(work, cfg, actor)?;
+        claim.account(slots);
+        Ok(claim)
+    }
+
+    pub(super) fn running_checks(
+        &self,
+        cfg: &Config,
+        heavy: &mut crate::heavy::HeavySlots,
+        actor: &str,
+        daemon: Option<&Arc<Self>>,
+    ) -> Result<Vec<Reservation>> {
+        if let Some(svc) = daemon {
+            let found = RefCell::new(BTreeMap::new());
+            let wanted = |note: &str| {
+                let check = Check::from_note(note, cfg, self.store_access(), |repo| self.host(repo));
+                let fits = check.is_some();
+                found.borrow_mut().extend(check.map(|check| (note.to_string(), check)));
+                fits
+            };
+            let taken = self.ci.look_back(&cfg.work_dir, &wanted);
+            let (mut found, mut refused) = (found.into_inner(), false);
+            for run in taken {
+                let Some(check) = found.remove(&run.note) else { continue };
+                let repo = check.entry.repo.clone();
+                let work = Work::Pr(Box::new(check.goes_on(run.running)));
+                refused |= svc.launch(work, cfg.repo(&repo)?, actor).is_err();
+            }
+            if refused {
+                drop(self.ci.look_back(&cfg.work_dir, &|_| false));
+            }
+        }
+        self.ci.accounted(heavy)
+    }
+
+    fn launch(self: &Arc<Self>, work: Work, cfg: &RepoConfig, actor: &str) -> Result<Reservation> {
         let held = self.ci.claim(work.reservation(cfg), work.slots())?;
         let claim = held.claim.clone();
         let svc = Arc::clone(self);
@@ -85,7 +123,8 @@ impl DroverService {
                 if check.retry {
                     self.ci.record_retry(&claim.repo, claim.issue);
                 }
-                (Some(claim.issue), STARTED, check.started())
+                let kind = if check.is_taken_back() { TAKEN_BACK } else { STARTED };
+                (Some(claim.issue), kind, check.started())
             }
             Work::Batch(check) => (None, "batch-checks-started", check.event()),
         };
@@ -102,7 +141,6 @@ impl DroverService {
                 svc.kick(None, "local check finished");
             }
         })?;
-        claim.account(slots);
         Ok(claim)
     }
 
@@ -173,7 +211,7 @@ impl DroverService {
             }
             Ran::Held(Held::Outdated(now)) => return self.record_stale(&check, &now, actor),
             Ran::Held(held) => {
-                let wake = !matches!(held, Held::Stopped);
+                let wake = !matches!(held, Held::Stopped | Held::Left);
                 check.hold_running(held, store, actor)?;
                 return Ok(wake);
             }

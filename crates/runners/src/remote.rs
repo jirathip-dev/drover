@@ -293,6 +293,7 @@ impl Remote<'_> {
             limit: Some(self.clock.left()?),
             stop: Some(self.stop),
             hold: None,
+            keep: None,
         })
     }
 

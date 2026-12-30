@@ -21,6 +21,7 @@ impl Check {
             limit: clock.map(Clock::left).transpose()?,
             stop,
             hold: None,
+            keep: None,
         };
         worktrees.confirm_base(cfg, &self.cwd, &bounds)
     }

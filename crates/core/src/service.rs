@@ -2033,7 +2033,7 @@ impl DroverService {
         let listed_lanes = self.drive_lanes(actor);
         let live_lanes = listed_lanes.as_deref().unwrap_or_default();
         let mut budget = DriveBudget::from_listing(&cfg_all, listed_lanes.as_deref());
-        let mut active = (self.ci).accounted(&mut budget.heavy, daemon.map(|_| &*cfg_all.work_dir))?;
+        let mut active = self.running_checks(&cfg_all, &mut budget.heavy, actor, daemon)?;
         let mut turns = build_drive_turns(&cfg_all, repo, kicked, &schedule, &budget);
         let mut reports = Vec::with_capacity(turns.len());
         let mut checks = VecDeque::new();

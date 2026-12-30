@@ -223,7 +223,7 @@ fn how(sent: rustix::io::Result<()>) -> String {
     sent.map_or_else(|err| err.to_string(), |()| "KILL was sent".into())
 }
 
-fn kill(group: Pid) -> Result<()> {
+pub(super) fn kill(group: Pid) -> Result<()> {
     let sent = kill_process_group(group, Signal::KILL);
     let ended = ends_within(group, KILL_GRACE)?;
     ended

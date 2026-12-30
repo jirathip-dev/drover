@@ -28,8 +28,11 @@ pub(in crate::drive) fn legacy_recheck(entry: &QueueEntry, pr: &HostPr) -> bool 
 }
 
 impl Check {
-    /// Save why a running check has no result yet, also under a claim made meanwhile. `false` if the entry changed.
+    /// Save why a running check has no result yet, also under a claim made meanwhile. `false` if the entry changed, or if the check was left running for the next Drover.
     pub fn hold_running(&self, held: Held, store: StoreAccess<'_>, actor: &str) -> Result<bool> {
+        if matches!(held, Held::Left) {
+            return Ok(false);
+        }
         let expected = ExpectedPrState::from_entry(&self.entry);
         end(store, &self.entry, &expected, actor, |entry| self.hold(held, entry))
     }

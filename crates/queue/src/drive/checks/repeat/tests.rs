@@ -225,6 +225,7 @@ impl Rig {
             overflow: false,
             retry: false,
             runner: self.runner(name),
+            kept: crate::drive::checks::note::Kept::default(),
         };
         check.reserve(store, &expected)?;
         let watch = Watch {

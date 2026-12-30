@@ -108,6 +108,18 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// Drover ends, and the command goes on without it.
+#[derive(Debug)]
+pub struct Left;
+
+impl std::fmt::Display for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("left running")
+    }
+}
+
+impl std::error::Error for Left {}
+
 pub type Stop = Rc<dyn Fn() -> bool>;
 
 pub fn go_on(stop: Option<&dyn Fn() -> bool>) -> Result<()> {
@@ -125,6 +137,7 @@ pub fn call_until<T: Send + 'static>(
         group: false,
         grace: false,
         stop,
+        leave: None,
     };
     let (ended, result) = mpsc::channel();
     let start = Instant::now();
@@ -142,7 +155,7 @@ pub fn call_until<T: Send + 'static>(
 }
 
 pub fn unless_stopped(err: anyhow::Error) -> Result<anyhow::Error> {
-    if err.is::<Stopped>() || err.is::<running::Unsettled>() {
+    if err.is::<Stopped>() || err.is::<Left>() || err.is::<running::Unsettled>() {
         Err(err)
     } else {
         Ok(err)
@@ -154,6 +167,7 @@ struct Until<'a> {
     group: bool,
     grace: bool,
     stop: Option<&'a dyn Fn() -> bool>,
+    leave: Option<&'a dyn Fn() -> bool>,
 }
 
 impl Until<'_> {
@@ -168,10 +182,38 @@ impl Until<'_> {
     }
 }
 
+struct Meter {
+    start: Instant,
+    looked: Instant,
+    waited: Duration,
+}
+
+impl Meter {
+    fn start(start: Instant) -> Self {
+        Self {
+            start,
+            looked: start,
+            waited: Duration::ZERO,
+        }
+    }
+
+    fn worked(&mut self, limit: Limit, waiting: Option<&Path>) -> Duration {
+        let since = std::mem::replace(&mut self.looked, Instant::now());
+        let allowed = limit.waits.saturating_sub(self.waited);
+        if !allowed.is_zero() && waiting.is_some_and(Path::exists) {
+            let more = self.looked.saturating_duration_since(since).min(allowed);
+            self.waited = self.waited.saturating_add(more);
+            WAITED.set(WAITED.get().saturating_add(more));
+        }
+        self.start.elapsed().saturating_sub(self.waited)
+    }
+}
+
 #[derive(Debug)]
 enum Stderr {
     Capture,
     Discard,
+    Files(File, File),
     Hold(File),
     Only(usize),
     Tail(usize),
@@ -214,6 +256,7 @@ fn group_stdout(
         group: true,
         grace,
         stop,
+        leave: None,
     };
     spawn_and_wait(cmd, &until, err)
 }
@@ -240,8 +283,29 @@ pub fn run_holding(
         group: true,
         grace: true,
         stop: Some(stop),
+        leave: None,
     };
     spawn_and_wait(cmd, &until, held.map_or(Stderr::Capture, Stderr::Hold))
+}
+
+/// Like `run_until`, with the output in two files. When `leave` is true it returns the error `Left`, and `cmd` goes on.
+pub fn run_kept(
+    cmd: &mut Command,
+    limit: impl Into<Limit>,
+    stdin: Stdio,
+    (out, err): (File, File),
+    stop: &dyn Fn() -> bool,
+    leave: &dyn Fn() -> bool,
+) -> Result<ExitStatus> {
+    cmd.stdin(stdin);
+    let until = Until {
+        limit: limit.into(),
+        group: true,
+        grace: true,
+        stop: Some(stop),
+        leave: Some(leave),
+    };
+    Ok(spawn_and_wait(cmd, &until, Stderr::Files(out, err))?.status)
 }
 
 pub fn run_ok(cmd: &mut Command, timeout: Duration, what: &str) -> Result<String> {
@@ -275,6 +339,7 @@ fn run(cmd: &mut Command, timeout: Duration, group: bool, err: Stderr) -> Result
         group,
         grace: false,
         stop: None,
+        leave: None,
     };
     spawn_and_wait(cmd, &until, err)
 }
@@ -283,6 +348,7 @@ fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<O
     let (out_to, err_to, keep) = match err {
         Stderr::Capture => (Stdio::piped(), Stdio::piped(), None),
         Stderr::Discard => (Stdio::piped(), Stdio::null(), None),
+        Stderr::Files(out, err) => (out.into(), err.into(), None),
         Stderr::Hold(file) => (Stdio::piped(), file.into(), None),
         Stderr::Only(keep) => (Stdio::null(), Stdio::piped(), Some(keep)),
         Stderr::Tail(keep) => (Stdio::piped(), Stdio::piped(), Some(keep)),
@@ -298,7 +364,11 @@ fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<O
     let stderr = Pipe::drain(child.stderr.take(), keep);
     let start = Instant::now();
     let before = WAITED.get();
-    let (status, stdout_bytes) = wait(&mut child, &stdout.read, start, until, waiting.as_deref())?;
+    let ended = wait(&mut child, &stdout.read, start, until, waiting.as_deref());
+    if ended.as_ref().is_err_and(anyhow::Error::is::<Left>) {
+        std::thread::spawn(move || child.wait());
+    }
+    let (status, stdout_bytes) = ended?;
     let waited = WAITED.get().saturating_sub(before);
     let left = || {
         let worked = start.elapsed().saturating_sub(waited);
@@ -338,19 +408,15 @@ fn wait(
 ) -> Result<(ExitStatus, Option<std::io::Result<Vec<u8>>>)> {
     let mut stdout_bytes = None;
     let mut poll = Duration::from_millis(1);
-    let (mut waited, mut looked) = (Duration::ZERO, start);
+    let mut meter = Meter::start(start);
     loop {
         if let Some(status) = ended(child, until)? {
             return Ok((status, stdout_bytes));
         }
-        let since = std::mem::replace(&mut looked, Instant::now());
-        let allowed = until.limit.waits.saturating_sub(waited);
-        if !allowed.is_zero() && waiting.is_some_and(Path::exists) {
-            let more = looked.saturating_duration_since(since).min(allowed);
-            waited = waited.saturating_add(more);
-            WAITED.set(WAITED.get().saturating_add(more));
+        if until.leave.is_some_and(|leave| leave()) {
+            return Err(Left.into());
         }
-        let elapsed = start.elapsed().saturating_sub(waited);
+        let elapsed = meter.worked(until.limit, waiting);
         if let Some(over) = until.over(elapsed) {
             end(child, until)?;
             return Err(over);

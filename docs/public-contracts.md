@@ -469,6 +469,18 @@ Default: none, so the part applies its rules to no measured rows.
   error.
 - If a Drover died before the record was there, the next one renames the folder. The shell then can not write its record,
   so its check never starts. A folder that ends in `.over` has no owner any more.
+- `Running::keep` adds the files of a check that outlives its Drover: `note` (what the check is for), `out`, `err`, `code`
+  (the exit code, written by the shell of the check) and `scratch` (temporary folders to remove after it). Only
+  `Keep` in `crates/checks/src/worktree/kept.rs` uses it, for the first run of a single PR's check on this host. The script
+  must begin with `KEEP` and `RECORD` and end with `KEPT_LOGIN`. A check that got `TERM` writes no code, so what a
+  shutdown cut off never counts as failed.
+- The folder of a kept check stays until its `Running` is dropped, which is after its result was saved. A repeat of failed
+  gates drops it first, because the repeat replaces the Gatekeeper report.
+- `end_leftovers` gives each note of a lost check to `wanted`. A wanted one that still runs, or that has a code, gets this
+  Drover as its owner in the file `owner` and comes back in `taken`. The folder keeps its name, because the check knows it
+  as `DROVER_CHECK_WAITING`. Every other one is ended.
+- `Running::finish` waits for a check that was taken back. Its error is `Stopped` when the check ended without a code, and
+  `Left` when `leave` is true. The caller must then call `Running::leave`: a drop would mark the check for its end.
 - `end_leftovers` looks through the folders of all checkouts. It does not ask the slots or leases, because the locks of a
   dead Drover are free while its check still runs and holds the lease.
 - A check is left behind only when `ps` succeeds, every line it gives is whole, with a complete start time, and the

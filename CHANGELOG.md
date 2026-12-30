@@ -168,6 +168,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A restart or crash of Drover no longer throws away a running check. The check of a pull request on this host goes on
+  alone and keeps its result on disk. The next Drover takes it back if the pull request is unchanged, and otherwise ends it
+  with `TERM` before the new check starts. See
+  [a restart during a check](docs/operations.md#a-restart-during-a-check) (#430).
 - Private names no longer leave this host in texts that people type, in asks and in issues Drover files. On a public
   tracker an issue, `drover amend`, `triage bundle`, `triage fold`, `triage unbundle --why` or `ratchet file` with one of
   the repo's `private_names` is refused with the line to change. What Drover writes there itself shows `***`. Webhooks with

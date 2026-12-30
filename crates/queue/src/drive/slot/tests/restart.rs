@@ -8,8 +8,9 @@ use crate::ratchet::lab::ShellRunner;
 use crate::ratchet::measure::Runner;
 use crate::scratch::ScratchDir;
 use crate::worktree::manager::{GitWorktreeManager, WorktreeManager};
-use crate::worktree::Bounds;
+use crate::worktree::{Bounds, Keep};
 use anyhow::{anyhow, Context, Result};
+use std::cell::RefCell;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -17,6 +18,8 @@ use std::time::Duration;
 
 const DOOMED: &str = "DROVER_TEST_DOOMED_CHECK";
 const NAME: &str = "drive::slot::tests::restart::a_restart_ends_what_a_killed_drover_left_running_and_frees_its_lease";
+
+const KEPT: &str = "issue-7-kept";
 
 const UNENDED: &str = "perl -e 'if (!fork) { sleep 60; exit } setpgrp; open(F, \">away\"); close(F); \
                        for (1..1200) { last if -e \"go\"; select(undef, undef, undef, 0.05) }' >/dev/null 2>&1 & \
@@ -74,7 +77,22 @@ fn run_until_killed(dir: &Path, name: &str) -> Result<()> {
         },
         cfg.repo("demo")?.lane_env()?,
     );
-    if batch {
+    if name == KEPT {
+        let work =
+            "echo before; touch ready; i=0; while ! [ -e go ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done; \
+                    echo after; exit 3";
+        let held = RefCell::default();
+        let keep = Keep {
+            note: KEPT,
+            leave: &|| false,
+            held: &held,
+        };
+        let bounds = Bounds {
+            keep: Some(&keep),
+            ..Bounds::default()
+        };
+        trees.run_checks_limited(&cwd, work, &env, Some(lease), &bounds)?;
+    } else if batch {
         let tree = trees.batch_tree().context("no batch tree")?;
         tree.check(&cwd, &work, &env, Some(lease), None)?;
     } else if name == "issue-7" {
@@ -115,14 +133,40 @@ fn a_restart_ends_what_a_killed_drover_left_running_and_frees_its_lease() -> Res
         let slots = Slot::new(Some(&cfg.state_db));
         let mut heavy = HeavySlots::from_lanes(&cfg, &[]);
         let next = |wait: u64| -> Result<Option<Permit>> { pool(&cfg)?.check(8, Duration::from_secs(wait)) };
-        assert_eq!(slots.accounted(&mut heavy, None)?.len(), 0, "{name}: its slot is free");
+        assert_eq!(slots.accounted(&mut heavy)?.len(), 0, "{name}: its slot is free");
         assert!(next(0)?.is_none(), "{name}: the check that is left holds the lease");
         let cleaned = cfg.work_dir.join("demo").join(name).join("cleaned");
         assert!(!cleaned.exists(), "{name}: a manual drive ends nothing");
 
-        slots.accounted(&mut heavy, Some(&cfg.work_dir))?;
+        slots.look_back(&cfg.work_dir, &|_| false);
         assert!(cleaned.exists(), "{name}");
         assert!(next(5)?.is_some(), "{name}: the next check gets the lease");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_430_a_check_writes_its_result_after_its_drover_was_killed() -> Result<()> {
+    for ends_first in [true, false] {
+        let dir = ScratchDir::new("restart-kept")?;
+        let cfg = config(&dir)?;
+        checkout(&cfg.work_dir, KEPT)?;
+        killed_drover_leaves_a_check(&dir, KEPT, "ready")?;
+        let cwd = cfg.work_dir.join("demo").join(KEPT);
+        let slots = Slot::new(Some(&cfg.state_db));
+        if ends_first {
+            std::fs::write(cwd.join("go"), "")?;
+            soon("the check never ended", || {
+                Ok(pool(&cfg)?.check(8, Duration::ZERO)?.is_some())
+            })?;
+        }
+        let mut taken = slots.look_back(&cfg.work_dir, &|note| note == KEPT);
+        let run = taken.pop().context("the check was not taken back")?.running;
+        assert!(slots.look_back(&cfg.work_dir, &|_| true).is_empty(), "it has an owner");
+        std::fs::write(cwd.join("go"), "")?;
+        let out = run.finish(Duration::from_secs(20).into(), &|| false, &|| false)?;
+        assert_eq!(out.status.code(), Some(3), "ends first {ends_first}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "before\nafter\n");
     }
     Ok(())
 }
@@ -148,17 +192,16 @@ fn a_drover_killed_while_the_shell_of_a_check_starts_leaves_nothing_that_can_not
         killed_drover_leaves_a_check(&dir, "issue-7", "starting")?;
         let cwd = cfg.work_dir.join("demo/issue-7");
         let slots = Slot::new(Some(&cfg.state_db));
-        let mut heavy = HeavySlots::from_lanes(&cfg, &[]);
         if restarts_first {
             assert!(
                 pool(&cfg)?.check(8, Duration::ZERO)?.is_none(),
                 "the shell holds the lease"
             );
-            slots.accounted(&mut heavy, Some(&cfg.work_dir))?;
+            slots.look_back(&cfg.work_dir, &|_| false);
         } else {
             std::fs::write(cwd.join("go"), "")?;
             soon("the check never ran", || Ok(cwd.join("ready").exists()))?;
-            slots.accounted(&mut heavy, Some(&cfg.work_dir))?;
+            slots.look_back(&cfg.work_dir, &|_| false);
         }
         assert_eq!(slots.unsettled("demo"), None);
         let next = pool(&cfg)?.check(8, Duration::from_secs(5))?;
@@ -176,8 +219,7 @@ fn a_check_whose_worker_can_not_be_ended_is_no_pass_and_the_next_drive_looks_for
     let cfg = config(&dir)?;
     checkout(&cfg.work_dir, "issue-7")?;
     let slots = Slot::new(Some(&cfg.state_db));
-    let mut heavy = HeavySlots::from_lanes(&cfg, &[]);
-    slots.accounted(&mut heavy, Some(&cfg.work_dir))?;
+    slots.look_back(&cfg.work_dir, &|_| false);
     assert_eq!(slots.unsettled("demo"), None);
 
     let cwd = cfg.work_dir.join("demo/issue-7");
@@ -204,7 +246,7 @@ fn a_check_whose_worker_can_not_be_ended_is_no_pass_and_the_next_drive_looks_for
             std::fs::write(cwd.join("go"), "")?;
             seen
         });
-        slots.accounted(&mut heavy, Some(&cfg.work_dir))?;
+        slots.look_back(&cfg.work_dir, &|_| false);
         looked.join().map_err(|_| anyhow!("the look was not watched"))?
     })?;
     assert_eq!(slots.unsettled("demo"), None);
@@ -226,14 +268,13 @@ fn a_look_back_that_fails_holds_the_checks_of_that_repo_until_it_works() -> Resu
     std::fs::create_dir(&record)?;
 
     let slots = Slot::new(Some(&cfg.state_db));
-    let mut heavy = HeavySlots::from_lanes(&cfg, &[]);
     let cwd = cfg.work_dir.join("demo/issue-7");
     let trees = GitWorktreeManager {
         work_dir: cfg.work_dir.clone(),
     };
     let check = || trees.run_checks(&cwd, "touch second", &cfg.repo("demo")?.lane_env()?);
     for _ in 0..2 {
-        slots.accounted(&mut heavy, Some(&cfg.work_dir))?;
+        slots.look_back(&cfg.work_dir, &|_| false);
         let why = slots.unsettled("demo").context("its checks may start")?;
         assert!(why.starts_with(super::super::LEFTOVER_WAIT), "{why}");
         assert_eq!(slots.unsettled("other"), None);
@@ -243,7 +284,7 @@ fn a_look_back_that_fails_holds_the_checks_of_that_repo_until_it_works() -> Resu
 
     std::fs::remove_dir(&record)?;
     std::fs::rename(&kept, &record)?;
-    slots.accounted(&mut heavy, Some(&cfg.work_dir))?;
+    slots.look_back(&cfg.work_dir, &|_| false);
     assert_eq!(slots.unsettled("demo"), None);
     assert!(cwd.join("cleaned").exists());
     assert!(check()?.0 && cwd.join("second").exists());

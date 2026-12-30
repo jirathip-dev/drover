@@ -1,3 +1,4 @@
+use super::Keep;
 use crate::process::{Clock, Limit};
 use anyhow::Result;
 
@@ -6,6 +7,7 @@ pub struct Bounds<'a> {
     pub limit: Option<Limit>,
     pub stop: Option<&'a dyn Fn() -> bool>,
     pub hold: Option<&'a std::fs::File>,
+    pub keep: Option<&'a Keep<'a>>,
 }
 
 impl Bounds<'_> {
