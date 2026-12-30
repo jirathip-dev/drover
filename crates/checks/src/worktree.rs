@@ -4,7 +4,9 @@ mod bounds;
 mod checkout;
 pub mod hold;
 mod kept;
+mod landed;
 pub mod manager;
+mod moving;
 mod probe;
 pub mod resolve;
 #[cfg(all(test, unix))]
@@ -22,8 +24,9 @@ pub use bounds::Bounds;
 pub(crate) use checkout::checked_out_head;
 pub use checkout::{edited_files, is_dirty, merge_parent, Checkout};
 pub use kept::{output_tail, Keep};
+use landed::merge_tree;
+pub use landed::{Landing, NothingLeft};
 pub(crate) use probe::heads_merge_cleanly;
-use probe::merge_tree;
 use resolve::{Merging, Prepared, Slot};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -178,14 +181,6 @@ fn save_checkout(cfg: &RepoConfig, wt: &Path, bare: &Path, issue: u64, branch: &
     anyhow::bail!("no free recovery directory for {}", wt.display())
 }
 
-fn movable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, remote: &str) -> bool {
-    broken_checkout(wt, bare).is_ok_and(|broken| !broken)
-        && is_dirty(cfg, wt).is_ok_and(|dirty| !dirty)
-        && pending_operation(cfg, wt).is_ok_and(|marker| marker.is_none())
-        && unpushed_commits(cfg, wt, local).is_ok_and(|kept| !kept)
-        && git_with_auth(cfg, &["rev-parse", "--verify", remote], Some(wt)).is_ok()
-}
-
 fn creatable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, saved: Option<&Path>) -> Result<()> {
     let backup = saved
         .and_then(Path::parent)
@@ -233,17 +228,15 @@ pub(crate) fn prepare_issue(
         saved = Some(save_checkout(cfg, &wt, &bare, issue, local_branch)?);
     }
     if wt.try_exists()? {
-        let movable = || movable(cfg, &wt, &bare, local_branch, &remote_branch);
-        if movable() {
-            before_change(&wt, Change::Move)?;
-            if movable() {
-                drop(git_with_auth(
-                    cfg,
-                    &["checkout", "--no-track", "-B", local_branch, &remote_branch],
-                    Some(&wt),
-                ));
-            }
-        }
+        let to = moving::Move {
+            cfg,
+            wt: &wt,
+            bare: &bare,
+            local: local_branch,
+            remote: &remote_branch,
+            base: &base_ref,
+        };
+        to.run(|| before_change(&wt, Change::Move))?;
     } else {
         let wt_s = wt.to_string_lossy().into_owned();
         let start = if git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&bare)).is_ok() {
@@ -423,6 +416,10 @@ pub fn unpublished_branch(cfg: &RepoConfig, dir: &Path, branch: &str) -> Result<
     ahead_of_remotes(cfg, dir, &[&format!("refs/heads/{branch}")], None)
 }
 
+pub fn unpublished_beyond(cfg: &RepoConfig, dir: &Path, refs: &[&str], head: &str) -> Result<bool> {
+    ahead_of_remotes(cfg, dir, refs, Some(head))
+}
+
 pub fn unpushed_commit_times(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<i64>> {
     git_with_auth(cfg, &["log", "--format=%ct", "HEAD", "--not", "--remotes"], Some(cwd))?
         .lines()
@@ -448,11 +445,9 @@ fn ahead_of_remotes(cfg: &RepoConfig, dir: &Path, refs: &[&str], also: Option<&s
         return Ok(false);
     }
     args.extend(["--not", "--remotes"]);
-    if let Some(name) = also.filter(|name| exists(name).unwrap_or(false)) {
-        args.push(name);
-    }
-    let ahead = git_with_auth(cfg, &args, Some(dir))?;
-    Ok(ahead.trim() != "0")
+    let known = |name: &&str| git_with_auth(cfg, &["cat-file", "-e", &format!("{name}^{{commit}}")], Some(dir)).is_ok();
+    args.extend(also.filter(known));
+    Ok(git_with_auth(cfg, &args, Some(dir))?.trim() != "0")
 }
 
 pub fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
@@ -577,9 +572,9 @@ pub(crate) fn conflicts_with_integration(
     );
     let bare = ensure_bare(work_dir, repo_name, cfg)?;
     let tip = format!("refs/remotes/origin/{}", cfg.integration);
-    match merge_tree(&bare, &tip, head) {
-        Some(0) => Ok(false),
-        Some(1) => Ok(true),
+    match merge_tree(&bare, &[&tip, head]) {
+        Some((0, _)) => Ok(false),
+        Some((1, _)) => Ok(true),
         _ => anyhow::bail!("git merge-tree could not compare {head} with {tip}"),
     }
 }

@@ -189,6 +189,39 @@ last message of the one before.
 The `lane-ended` event has the reported kind in `no_pr` and the end of the last message in `tail`. Private names are masked
 there, in the question and in the next prompt, and secrets are taken out.
 
+### A PR whose work is already on staging
+
+Before Drover updates, checks, reviews, fixes or merges a PR, it looks whether merging the PR would still change the
+integration branch. If not, for example because the work was squashed in with another PR, Drover stops and asks the owner
+once. The question names the commit that brought the work, if Drover finds one. An Anvil refusal with "no changes to
+squash" leads to the same question after that one try. The answers are:
+
+- **Close the PR and the issue as done**.
+- **Close only the PR and queue the issue again**: the next impl lane starts on a new branch from the integration
+  branch, never on the old one, also when the host deleted that branch. If local work keeps the checkout on the old
+  branch, or the new branch already holds other commits, no lane starts and `drover waiting` says where to look.
+- **Keep the PR and park the issue**: nothing is closed.
+
+A PR can also end up empty because its work was lost or reverted, so Drover never closes anything without an answer.
+Right before it closes something, it looks up the PR and compares it with the integration branch again. Drover drops the
+answer, closes nothing more, and the PR goes on as usual from the next tick in these cases:
+
+- The PR has a new commit, another target or another linked issue, or the issue has another PR now.
+- A merge would change something again, for example after a revert.
+- You chose to close the issue as done, and the integration branch has moved since the question. Then Drover cannot be
+  sure that the work is still there: it may have been reverted, also after somebody moved or edited it. If a merge would
+  still change nothing, Drover asks again about the new state, and says so when it sees that a part of the work is
+  missing. So answer soon after the question.
+
+All of this also holds for a PR that is already closed, by hand or by Drover, for example when closing the issue failed
+the first time. If only the integration branch moved, Drover asks again at once, and the issue and its bundled issues
+stay open until you answer. A lookup, comparison or close that fails is tried again on the next tick.
+
+A draft PR and a PR with a live lane are left alone. An empty PR whose checkout has unpublished work, such as uncommitted
+edits, is held: it is not checked, reviewed or merged, and `drover waiting` says why. If such work appears after the
+answer, the PR and the issue stay open until the work is published or moved. The comparison needs a successful fetch. If
+it fails before the question, the PR goes on as usual.
+
 Drover ignores curl configuration and refuses redirects. It saves the reviewed PR, branch, commit and
 target before sending a merge. If the response is lost, the next drive can confirm that exact merge
 from Anvil. A direct merge answer counts only when it names the same repo, PR, branch, target and commit.

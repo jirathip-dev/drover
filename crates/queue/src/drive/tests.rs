@@ -780,38 +780,17 @@ fn first_impl_candidate_and_default_branch_pr_matching() {
 
     let clean = entry(IssueStage::Queued);
     assert!(super::is_first_impl_candidate(&clean));
-    for bad in [
-        {
-            let mut e = clean.clone();
-            e.workflow.spike = Some(SpikeState::default());
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.pr_number = Some(1);
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.stage = IssueStage::Impl;
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.round = 1;
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.workflow.impl_attempts = 1;
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.workflow.skip_auto_adopt = true;
-            e
-        },
-    ] {
+    let changes: [fn(&mut QueueEntry); 6] = [
+        |e| e.workflow.spike = Some(SpikeState::default()),
+        |e| e.pr_number = Some(1),
+        |e| e.stage = IssueStage::Impl,
+        |e| e.round = 1,
+        |e| e.workflow.impl_attempts = 1,
+        |e| e.workflow.skip_auto_adopt = true,
+    ];
+    for change in changes {
+        let mut bad = clean.clone();
+        change(&mut bad);
         assert!(!super::is_first_impl_candidate(&bad), "{bad:?}");
     }
 

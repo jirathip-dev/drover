@@ -7,8 +7,8 @@ use crate::model::rounds::{PUBLISH, RECOVER};
 use crate::model::{name_files, EventRecord, PARK_OPTION, RETRY_MERGE_OPTION};
 use crate::worktree::manager::{Deferred, RepoWide};
 use crate::worktree::{
-    broken_checkout, edited_files, is_dirty, merge_parent, pending_operation, shared_changed_files, unpublished_branch,
-    unpushed_commit_times, unpushed_commits,
+    broken_checkout, edited_files, is_dirty, merge_parent, pending_operation, shared_changed_files, unpublished_beyond,
+    unpublished_branch, unpushed_commit_times, unpushed_commits,
 };
 use anyhow::{anyhow, ensure, Result};
 use std::path::PathBuf;
@@ -429,6 +429,32 @@ pub(in crate::drive) fn settled(
     unowned(entry, ctx.lanes, cwd)?;
     ensure!(!unpushed_commits(ctx.cfg, cwd, branch)?, UNPUBLISHED);
     ensure!(!clean || !is_dirty(ctx.cfg, cwd)?, "uncommitted local edits");
+    Ok(())
+}
+
+pub(in crate::drive) fn all_published(
+    ctx: &LaneCtx<'_>,
+    worktrees: &dyn WorktreeManager,
+    entry: &QueueEntry,
+    pr: &HostPr,
+) -> Result<()> {
+    let Some(cwd) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue) else {
+        return Ok(());
+    };
+    let local = format!("refs/heads/{}", pr.head_branch);
+    let ahead = |dir: &Path, refs: &[&str]| unpublished_beyond(ctx.cfg, dir, refs, &pr.head_sha);
+    if absent(&cwd) {
+        let repo = cwd.with_file_name("repo.git");
+        ensure!(!repo.join("HEAD").exists() || !ahead(&repo, &[&local])?, UNPUBLISHED);
+        return Ok(());
+    }
+    ensure!(
+        matches!(state(ctx, &cwd)?, State::Plain),
+        "pending merge or broken checkout"
+    );
+    unowned(entry, ctx.lanes, &cwd)?;
+    ensure!(!ahead(&cwd, &["HEAD", &local])?, UNPUBLISHED);
+    ensure!(!is_dirty(ctx.cfg, &cwd)?, "uncommitted local edits");
     Ok(())
 }
 

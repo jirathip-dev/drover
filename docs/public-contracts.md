@@ -660,6 +660,34 @@ Default: none, so the part applies its rules to no measured rows.
 - `MayRun` marks a start without a clear answer from Shed. Its places count as taken for the rest of the pass. A lane
   that is known and could not be closed is `StillOpen`, and `drive/unused.rs` keeps it on record.
 
+## [`crates/queue/src/drive/empty_pr.rs`](../crates/queue/src/drive/empty_pr.rs)
+
+- A PR is empty when merging its head gives exactly the tree of the integration branch
+  (`WorktreeManager::nothing_left`). This also holds before the PR is
+  updated. A conflict is not empty, and a comparison that fails changes nothing. The comparison is an error when the
+  fetch before it fails: refs from an earlier fetch are never used.
+- A merge of the current head already sent to the host (`pending_merge`) is never called empty: the work can be on the
+  integration branch because that merge landed.
+- An action that the checkout repair changed (unpublished commits, local edits, an interrupted merge) is not stopped.
+  The ask and the close also check the checkout themselves: unpublished work prevents both, for an open and for an
+  already closed PR. Before the ask it also holds the planned action, except another owner ask. Commits of the PR head
+  count as published, also after the host deleted the branch.
+- `WorkflowState::empty_pr` holds the PR, the head and the linked issue (or none) the ask was about, and `base`, the tip
+  of the integration branch at that time. `close` is set only by one of the two closing answers, in the transaction that
+  saves the answer. Adopting another PR or head removes it. The next drive does the closing, for an open and for an
+  already closed PR only if the entry still tracks that PR, the head, the target, the repo and the linked issue are the
+  same, and the PR is still empty. Otherwise the answer is dropped, the drive's copy of the PR is replaced, and the entry
+  waits for the next drive. The row is read again right before each change on the host.
+- A PR or its issue is closed as done, and bundled issues are settled, only while the integration branch stands at
+  `base`. Drover does not try to follow work that was edited, moved or reverted since. For an open PR the answer is
+  dropped, and the next drive asks again. For a closed PR that is still empty the same drive opens the new ask, since no
+  later step asks about a closed PR and a new impl lane would do the work again. An answer without `base` is treated the
+  same way, for both closing answers.
+- `WorkflowState::left_branch` names the branch of a PR closed to start over. No new impl branch gets that name. The new
+  name is reserved when the PR is closed, and the first impl lane starts only if its checkout has no commit that
+  `origin/<integration>` does not have.
+- The PR is closed first, then the issue, then the row is saved. Each step can run again after a crash or a failed request.
+
 ## [`crates/queue/src/drive/merge_turn.rs`](../crates/queue/src/drive/merge_turn.rs)
 
 - `WorkflowState::merge_turn` has a place in line and the time it was taken. A new place is always later than every other
@@ -1425,6 +1453,9 @@ resolved, and is empty when the merge was clean.
 - A registered checkout moves to the published head only when it is clean, has no pending operation and has
   no commit that no remote has (on `HEAD` or the local branch), and the remote branch exists. The lane lookup
   takes time and an editor may commit or start an operation meanwhile, so this is checked again after it.
+- If the remote branch does not exist, a clean checkout on another branch moves to a new local branch from
+  `origin/<integration>`. Commits of the old branch stay on it. The checkout stays where it is when a detached `HEAD` or
+  the new branch's name holds commits no remote has. `LaneCtx::impl_checkout` starts no impl lane on a wrong branch.
 - `worktree add -B` resets an existing local branch. It is refused when the branch holds commits that neither
   a remote nor the backup of a just-saved checkout has, or when a checkout appeared meanwhile.
 - Moving `HEAD` would cancel or corrupt a pending cherry-pick, revert, rebase, sequencer, bisect or index

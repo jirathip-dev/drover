@@ -22,6 +22,7 @@ struct Rig {
     fails: Mutex<Option<(LaneStep, String)>>,
     tried: Mutex<usize>,
     no_clear_answer: bool,
+    branch_unread: bool,
     lanes: FakeLaneRunner,
     closes_in: Option<PathBuf>,
 }
@@ -56,8 +57,16 @@ impl Rig {
 
 impl WorktreeManager for Rig {
     fn prepare(&self, _: &str, _: &RepoConfig, issue: u64, _: &str) -> Result<PathBuf> {
-        self.step(LaneStep::Worktree, issue)?;
+        if !self.branch_unread {
+            self.step(LaneStep::Worktree, issue)?;
+        }
         Ok(std::env::temp_dir().join(format!("drv-lane-error-{issue}")))
+    }
+    fn checked_out_branch(&self, _: &RepoConfig, cwd: &Path) -> Result<Option<String>> {
+        if self.branch_unread && cwd.ends_with("drv-lane-error-1") {
+            self.step(LaneStep::Worktree, 1)?;
+        }
+        Ok(None)
     }
     fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
         Ok((true, "ran".into()))
@@ -188,6 +197,30 @@ fn issue_360_a_failed_worktree_or_lane_holds_only_its_own_issue() -> Result<()> 
             assert!(store.events_of_kinds("demo", &["merge-failed"])?.len() < 2, "{role}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bug_361_a_checkout_whose_branch_cannot_be_read_holds_only_its_own_issue() -> Result<()> {
+    let (store, host) = (Store::open_memory()?, FakeHost::new());
+    let rig = Rig {
+        branch_unread: true,
+        ..Rig::failing(LaneStep::Worktree)
+    };
+    store.queue_add("demo", 1, None, None, "t")?;
+    store.queue_add("demo", 2, None, None, "t")?;
+    for tries in [1, 2] {
+        assert!(drive_demo(&cfg(), &store, &host, &rig, &rig)?.lane_failed);
+        assert_eq!(entry(&store, 2)?.stage, IssueStage::Impl);
+        let held = entry(&store, 1)?;
+        assert_eq!((held.stage, &held.lane), (IssueStage::Queued, &None));
+        assert_eq!(failed(&held, LaneStep::Worktree)?.tries, tries);
+        assert_eq!((rig.tried(), errors(&store)?.len()), (usize::try_from(tries)?, 1));
+        end_pause(&store, 1)?;
+    }
+    rig.fail(None);
+    drive_demo(&cfg(), &store, &host, &rig, &rig)?;
+    assert_eq!(entry(&store, 1)?.stage, IssueStage::Impl);
     Ok(())
 }
 

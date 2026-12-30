@@ -551,7 +551,7 @@ fn resolve_impl_branch(
             p.head_branch == candidate
                 && (p.state.eq_ignore_ascii_case("open") || entry.workflow.declined_prs.contains(&p.number))
         });
-        if taken_by_pr {
+        if taken_by_pr || entry.workflow.left(candidate) {
             return true;
         }
         let taken_by_other_entry = snapshot_entries.iter().any(|e| {
@@ -2601,6 +2601,9 @@ pub fn drive_repo_with_context(
         {
             continue;
         }
+        if !open_ask && batch_ctx.closes_empty(entry, &mut pr_snapshot, &mut report, opened_asks)? {
+            continue;
+        }
         let loaded_stage = entry.stage;
         let loaded_pr_draft = entry.pr_draft;
         let loaded_heavy_bypasses = entry.workflow.heavy_bypasses;
@@ -2795,11 +2798,16 @@ pub fn drive_repo_with_context(
         let decided = crate::bundle::hold_closed(&ctx, host, entry.issue, decided)?;
         let decided = holds::explain(&ctx, host, &pr_snapshot.prs, &facts, decided, actor, &mut report)?;
         merge_turn::give_up(&ctx, entry, &expected_pr, &facts, &decided)?;
-        let escalation = matches!(decided, FlowAction::EscalateAsk { .. }).then(|| decided.clone());
+        let planned = decided.clone();
         let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided)?;
         let decided = repair::dirty::route(&ctx, worktrees, &facts, decided)?;
-        let decided = repair::keep_escalation(escalation, decided);
+        let decided = repair::keep_escalation(&planned, decided);
         let decided = repair::dirty::ask_again(&ctx, worktrees, &facts, decided)?;
+        if decided == planned
+            && batch_ctx.stops_empty(entry, &expected_pr, &facts, &decided, &mut report, opened_asks)?
+        {
+            continue;
+        }
         let decided = lane_error::pause(entry, decided);
         let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
         let to_cloud = matches!(decided, FlowAction::SpawnImpl) && ctx.goes_to_cloud(entry, turn.cloud_miss);
@@ -2980,7 +2988,7 @@ pub fn drive_repo_with_context(
                     &snapshot_entries,
                 );
                 let persist_impl_branch = should_persist_impl_branch(matched_pr.as_ref(), entry, &branch);
-                let Some(cwd) = ctx.prepare_or_hold(worktrees, entry, &expected_pr, &branch, actor)? else {
+                let Some(cwd) = ctx.impl_checkout(worktrees, entry, &branch, &expected_pr, actor, &mut report)? else {
                     continue;
                 };
                 let push = lane_push::LanePush { ctx: &ctx, host, actor };
@@ -3050,8 +3058,7 @@ pub fn drive_repo_with_context(
                         e.waiting = None;
                         e.title = Some(title);
                         e.workflow.told_to_take_out();
-                        e.workflow.impl_started_at = Some(Store::now_ts());
-                        e.workflow.impl_retry_after = None;
+                        e.workflow.impl_started(Store::now_ts());
                         e.workflow.heavy_bypasses = 0;
                         if persist_impl_branch {
                             e.workflow.impl_branch = Some(branch.clone());
@@ -3596,13 +3603,7 @@ pub fn drive_repo_with_context(
                     checks::wait(store, entry, &expected_pr, &reason, &heavy_tracker)?;
                     continue;
                 }
-                let merging = stuck_merge::Merging {
-                    ctx: &ctx,
-                    host,
-                    worktrees,
-                    actor,
-                    pr,
-                };
+                let merging = batch_ctx.merging(pr);
                 match merging.gate(entry, &expected_pr, &mut report, opened_asks)? {
                     stuck_merge::Gate::Go => {}
                     stuck_merge::Gate::Wait => continue,
@@ -3695,7 +3696,7 @@ pub fn drive_repo_with_context(
                     }
                 };
                 if let Err(err) = merge {
-                    if merging.failed(entry, &expected_pr, &err, &mut report)? {
+                    if merging.failed(entry, &expected_pr, &err, &mut report, opened_asks)? {
                         continue;
                     }
                     ctx.clear_old_copies(worktrees, entry.issue, actor);
@@ -3721,15 +3722,7 @@ pub fn drive_repo_with_context(
                         entry.waiting.as_deref().is_some_and(room::holds_lane) || lane_error::waits(entry);
                     let msg = format!("{err:#}");
                     if !already_waiting {
-                        store.with(|s| {
-                            s.append_event(
-                                repo_name,
-                                Some(entry.issue),
-                                "merge-failed",
-                                actor,
-                                &json!({"pr": pr_number, "head_sha": sha_str, "error": msg}),
-                            )
-                        })?;
+                        merging.note_failure(entry.issue, &msg)?;
                     }
                     if let Some(wait) = wait {
                         if entry.waiting.as_ref() != Some(&wait) {
@@ -3810,9 +3803,11 @@ pub fn drive_repo_with_context(
 mod auto_answer;
 pub mod batch;
 pub mod body_gate;
+mod checkout;
 pub mod checks;
 pub mod claim;
 mod closing;
+mod empty_pr;
 mod fix_check;
 pub(crate) mod holds;
 mod landing;

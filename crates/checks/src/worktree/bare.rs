@@ -14,6 +14,16 @@ const CONFIRM_LIMIT: Duration = Duration::from_mins(2);
 const CONFIG_WAIT: Duration = Duration::from_secs(1);
 
 pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result<PathBuf> {
+    fetched(work_dir, repo_name, cfg).map(|(bare, _)| bare)
+}
+
+pub(super) fn fresh_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result<PathBuf> {
+    let (bare, fetch) = fetched(work_dir, repo_name, cfg)?;
+    fetch.with_context(|| format!("{} could not be brought up to date", bare.display()))?;
+    Ok(bare)
+}
+
+fn fetched(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result<(PathBuf, Result<String>)> {
     let bare = work_dir.join(repo_name).join("repo.git");
     let url = origin_url(cfg)?;
     if !bare.exists() {
@@ -30,12 +40,12 @@ pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result
     keep_tracking_refs(cfg, &bare).with_context(|| format!("{at} can not keep its `origin/*` refs"))?;
     keep_origin(cfg, &bare, &url)
         .with_context(|| format!("{at} can not take the configured clone address as its origin"))?;
-    match in_bare(cfg, &bare, &["fetch", "--prune", "origin", FETCH_BRANCHES]) {
-        Err(err) if is_redirect(&format!("{err:#}")) => return Err(err),
-        _ => {}
+    let fetch = in_bare(cfg, &bare, &["fetch", "--prune", "origin", FETCH_BRANCHES]);
+    if let Err(err) = &fetch {
+        ensure!(!is_redirect(&format!("{err:#}")), "{err:#}");
     }
     ensure_lane_excludes(&bare);
-    Ok(bare)
+    Ok((bare, fetch))
 }
 
 fn origin_url(cfg: &RepoConfig) -> Result<String> {

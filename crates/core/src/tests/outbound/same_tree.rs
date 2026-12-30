@@ -106,12 +106,10 @@ impl Lab {
     fn squash(&self, files: &str) -> Result<String> {
         let forge = self.dir.join("forge.git");
         let tree = format!("{files}^{{tree}}");
-        let commit = git(
+        git(
             &forge,
             &["commit-tree", &tree, "-p", "refs/heads/staging", "-m", "squash"],
-        )?;
-        git(&forge, &["update-ref", "refs/heads/staging", &commit])?;
-        Ok(commit)
+        )
     }
 
     fn check(&self, issue: u64, pr: u64, head: &str, kind: &str) -> Result<()> {
@@ -137,6 +135,7 @@ impl Lab {
             if let Some(p) = s.prs.get_mut(&pr) {
                 p.head_sha.clone_from(&head);
             }
+            s.origin = Some(self.dir.join("forge.git"));
             s.merge_commits.insert(pr, commit.clone());
         })?;
         let merge = Merge {

@@ -519,18 +519,22 @@ impl RepoHost for FakeHost {
             Some(format!("PR #{pr_number} is not open (state=merged)"))
         })?;
         if let Some(reason) = meanwhile {
-            return Err(MergeRefused { reason, refresh: false }.into());
+            return Err(MergeRefused::new(reason, false).into());
         }
         if let Some(reason) = self.with_state(|s| s.refuse_merge.clone())? {
-            return Err(MergeRefused { reason, refresh: false }.into());
+            return Err(MergeRefused::new(reason, false).into());
         }
         if let Some(reason) = self.with_state(|s| s.stale_merge.clone())? {
-            return Err(MergeRefused { reason, refresh: true }.into());
+            return Err(MergeRefused::new(reason, true).into());
         }
         if let Some(err) = self.with_state(|s| s.fail_merge.clone())? {
             return Err(anyhow!("{err}"));
         }
         self.with_state(|s| {
+            if let (Some(origin), Some(commit)) = (&s.origin, s.merge_commits.get(&pr_number)) {
+                let base = origin.join("refs/heads").join(&target.base);
+                std::fs::write(base, format!("{commit}\n"))?;
+            }
             if let Some(pr) = s.prs.get_mut(&pr_number).filter(|_| !s.merge_shows_late) {
                 pr.state = "merged".into();
                 if let Some(base) = s.merge_lands_on.clone() {

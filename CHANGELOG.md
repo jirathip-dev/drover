@@ -353,6 +353,11 @@ All notable changes to this project are documented here. The format follows
   running that can not be ended does not count. A command that waits for a
   machine can say so with the file in `DROVER_CHECK_WAITING`, and the time limit stands still meanwhile. See [check
   runners](docs/configuration.md#check-runners) (#473).
+- A PR whose work already reached the integration branch another way is no longer updated, checked, reviewed, fixed or
+  merged. Drover asks the owner once, names the commit that brought the work if it finds one, and offers to close the PR
+  and the issue, to close only the PR and queue the issue again, or to keep it. Before, Drover spent lanes and checks on
+  it and then said that it "did not merge". See
+  [the runbook](docs/operations.md#a-pr-whose-work-is-already-on-staging) (#361).
 - Every failed review of a PR now counts as a review round, also when an outside agent claims the issue, repairs the PR
   and gives it back. Before, such a PR stayed at the same round and never reached the reviews that only P0 and P1
   findings fail. The second review (`verify`) now follows the same limit on what fails a PR. `max_rounds` still counts

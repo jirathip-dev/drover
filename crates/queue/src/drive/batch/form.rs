@@ -93,6 +93,7 @@ impl BatchCtx<'_> {
         if facts.checks != CheckState::None
             || !facts.reviews_first()
             || !matches!(decide(&facts, false, pool.done), FlowAction::RunChecks { .. })
+            || self.is_empty(&pr)
         {
             return Ok(None);
         }

@@ -857,11 +857,8 @@ impl RepoHost for AzureHost {
         }
         let detail = trim_err(&body);
         if status == 409 || status == 400 {
-            return Err(MergeRefused {
-                reason: format!("Azure DevOps merge refused (HTTP {status}): {detail}"),
-                refresh: status == 409,
-            }
-            .into());
+            let reason = format!("Azure DevOps merge refused (HTTP {status}): {detail}");
+            return Err(MergeRefused::new(reason, status == 409).into());
         }
         Err(MergeDeferred(format!("Azure DevOps merge failed (HTTP {status}): {detail}")).into())
     }

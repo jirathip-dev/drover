@@ -1,7 +1,7 @@
 use super::batch_tree;
 use super::{
     branch_facts, ensure_job_worktree, prepare_issue, resolve::Prepared, run_check_command, update_branch,
-    update_prepared, Bounds, BranchFacts, Change, Checkout, UpdateOutcome,
+    update_prepared, Bounds, BranchFacts, Change, Checkout, NothingLeft, UpdateOutcome,
 };
 use crate::config::RepoConfig;
 use crate::disk::lane_paths;
@@ -99,6 +99,10 @@ pub trait WorktreeManager: Send + Sync {
 
     fn conflicts_with_integration(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    fn nothing_left(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<Option<NothingLeft>> {
+        Ok(None)
     }
 
     fn changed_lines(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<Option<usize>> {
@@ -282,6 +286,10 @@ impl WorktreeManager for GitWorktreeManager {
         crate::worktree::conflicts_with_integration(&self.work_dir, repo_name, cfg, head)
     }
 
+    fn nothing_left(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<Option<NothingLeft>> {
+        super::landed::nothing_left(&self.work_dir, repo_name, cfg, head)
+    }
+
     fn changed_lines(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<Option<usize>> {
         crate::worktree::changed_lines(&self.work_dir, repo_name, cfg, head).map(Some)
     }
@@ -452,6 +460,7 @@ mod tests {
             None
         );
         assert!(!MinimalWorktree.heads_merge_cleanly("demo", &cfg, "abc", "def"));
+        assert_eq!(MinimalWorktree.nothing_left("demo", &cfg, "abc")?, None);
         assert!(!MinimalWorktree.conflicts_with_integration("demo", &cfg, "abc")?);
         let lane = MinimalWorktree.prepare_for_lane("demo", &cfg, 1, "b", &FakeLaneRunner::new())?;
         assert_eq!(lane, (PathBuf::from("/tmp"), None));

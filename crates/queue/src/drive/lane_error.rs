@@ -58,7 +58,13 @@ impl LaneCtx<'_> {
         Ok(())
     }
 
-    fn prepare(&self, worktrees: &dyn WorktreeManager, issue: u64, branch: &str, actor: &str) -> Result<PathBuf> {
+    pub(super) fn prepare(
+        &self,
+        worktrees: &dyn WorktreeManager,
+        issue: u64,
+        branch: &str,
+        actor: &str,
+    ) -> Result<PathBuf> {
         let (cwd, saved) = worktrees.prepare_for_lane(self.repo_name, self.cfg, issue, branch, self.lanes)?;
         if let Some(saved) = saved {
             let data = json!({"branch": branch, "path": cwd, "saved": saved});
@@ -76,10 +82,21 @@ impl LaneCtx<'_> {
         branch: &str,
         actor: &str,
     ) -> Result<Option<PathBuf>> {
-        match self.prepare(worktrees, entry.issue, branch, actor) {
-            Ok(cwd) => {
+        let tried = self.prepare(worktrees, entry.issue, branch, actor);
+        self.ready_or_hold(entry, expected, actor, tried)
+    }
+
+    pub(super) fn ready_or_hold<T>(
+        &self,
+        entry: &mut QueueEntry,
+        expected: &ExpectedPrState,
+        actor: &str,
+        tried: Result<T>,
+    ) -> Result<Option<T>> {
+        match tried {
+            Ok(ready) => {
                 self.checkout_ready(entry, expected, actor)?;
-                Ok(Some(cwd))
+                Ok(Some(ready))
             }
             Err(err) => {
                 self.hold_failed(entry, expected, LaneStep::Worktree, err, actor)?;

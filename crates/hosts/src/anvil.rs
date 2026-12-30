@@ -505,7 +505,7 @@ fn merge_failure(pr_number: u64, status: u16, body: &str) -> anyhow::Error {
     }
     if status == 409 && said("code") == "merge_conflict" {
         let reason = format!("Anvil reported a Git merge conflict for PR #{pr_number}");
-        return MergeRefused { reason, refresh: true }.into();
+        return MergeRefused::new(reason, true).into();
     }
     let action = match status {
         404 | 405 => "check Anvil supports merge-reviewed",
@@ -515,7 +515,7 @@ fn merge_failure(pr_number: u64, status: u16, body: &str) -> anyhow::Error {
     let reason = format!("Anvil merge refused (HTTP {status}), {action}{detail}");
     if (400..500).contains(&status) {
         let refresh = status == 409;
-        MergeRefused { reason, refresh }.into()
+        MergeRefused::new(reason, refresh).into()
     } else {
         MergeDeferred(reason).into()
     }

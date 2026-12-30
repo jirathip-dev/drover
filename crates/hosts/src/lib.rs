@@ -264,6 +264,21 @@ mod tests {
     }
 
     #[test]
+    fn bug_361_anvil_says_when_a_pr_has_nothing_to_merge() -> Result<()> {
+        let (target, grant) = merge_of(7, &"b".repeat(40))?;
+        for (detail, empty) in [
+            ("squashing `drover/issue-12` into staging: no changes to squash", true),
+            ("required check drover/checks failed", false),
+        ] {
+            let (base, _) = serve(move |_| (400, json!({ "error": detail }).to_string()))?;
+            let refused = host_at(ProviderKind::Anvil, base)?.merge_pr(&target, &grant).err();
+            let refused = refused.as_ref().and_then(|e| e.downcast_ref::<MergeRefused>());
+            assert_eq!(refused.map(|r| r.empty), Some(empty), "{detail}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bug_354_forgejo_names_the_head_branch_of_a_pr_after_the_branch_is_deleted() -> Result<()> {
         for (shown, label, branch) in [
             ("refs/pull/7/head", "drover/batch-1", "drover/batch-1"),

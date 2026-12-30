@@ -49,11 +49,11 @@ pub(super) fn owner_question(
     ))
 }
 
-pub(super) fn keep_escalation(decided: Option<FlowAction>, routed: FlowAction) -> FlowAction {
-    match (decided, routed) {
-        (Some(FlowAction::EscalateAsk { question, options }), FlowAction::Wait { reason }) => FlowAction::EscalateAsk {
+pub(super) fn keep_escalation(planned: &FlowAction, routed: FlowAction) -> FlowAction {
+    match (planned, routed) {
+        (FlowAction::EscalateAsk { question, options }, FlowAction::Wait { reason }) => FlowAction::EscalateAsk {
             question: format!("{question}\n{reason}"),
-            options,
+            options: options.clone(),
         },
         (_, routed) => routed,
     }

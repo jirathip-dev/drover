@@ -192,6 +192,15 @@ pub(crate) fn unconfirmed_merge(host: &str, pr: u64, why: &anyhow::Error) -> any
 pub struct MergeRefused {
     pub reason: String,
     pub refresh: bool,
+    /// The host found nothing to merge: the integration branch already has the PR's content.
+    pub empty: bool,
+}
+
+impl MergeRefused {
+    pub(crate) fn new(reason: String, refresh: bool) -> Self {
+        let empty = reason.contains("no changes to squash");
+        Self { reason, refresh, empty }
+    }
 }
 
 impl std::fmt::Display for MergeRefused {

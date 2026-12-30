@@ -23,9 +23,9 @@ use crate::model::stage::{stage_feedback_key, PreImplStage};
 use crate::model::{
     allocate_fresh_branch, claim_wait_reason, is_park_answer, match_offered_adopt_pr, offered_adopt_prs,
     resolve_ask_choice, AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem,
-    SpikeDecision, SpikeState, WorkflowState, APPROVE_STAGE_OPTION, BODY_ASK_KIND, DEFAULT_CLAIM_TTL_SECS, FLEET_SCOPE,
-    MERGE_ASK_KIND, PARK_OPTION, REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS,
-    ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
+    SpikeDecision, SpikeState, WorkflowState, APPROVE_STAGE_OPTION, DEFAULT_CLAIM_TTL_SECS, FLEET_SCOPE, PARK_OPTION,
+    REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES,
+    START_FRESH_PR_OPTION,
 };
 use crate::records::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
@@ -2938,11 +2938,8 @@ impl Store {
             return Ok(None);
         }
         self.apply_spike_answer(&mut entry, ask, resolved, actor, events)?;
-        if drive_owned && ask.kind == MERGE_ASK_KIND {
-            entry.workflow.merge_retry = None;
-        }
-        if drive_owned && ask.kind == BODY_ASK_KIND {
-            entry.workflow.body_gate = None;
+        if drive_owned {
+            entry.workflow.ask_answered(&ask.kind, resolved);
         }
         if is_park_answer(resolved) {
             entry.stage = IssueStage::Parked;
@@ -3481,8 +3478,7 @@ fn apply_adopted_pr_to_entry(entry: &mut QueueEntry, pr: &HostPr, now: i64) -> R
     if pr_changed || head_changed || had_claim {
         if pr_changed || head_changed {
             entry.last_verdict = None;
-            entry.workflow.verify = None;
-            entry.workflow.update_conflict = None;
+            entry.workflow.head_replaced();
             entry.workflow.notes.remove(LAST_FAILURE_NOTE);
             entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE);
             if pr_changed {

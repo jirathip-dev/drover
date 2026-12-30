@@ -6,7 +6,7 @@ mod failed;
 mod in_flight;
 mod lane;
 mod machines;
-mod merge;
+pub mod merge;
 pub mod notes;
 mod remote_check;
 pub mod report;
@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 pub const PARK_OPTION: &str = "Park issue";
 pub const PARK_FOR_INSPECTION_OPTION: &str = "Park issue for owner inspection";
-pub(crate) const PARK_ANSWERS: [&str; 3] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION];
+pub(crate) const PARK_ANSWERS: [&str; 4] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION, merge::KEEP_EMPTY_PR];
 pub const ONE_MORE_ROUND_OPTION: &str = "Give one more fix round";
 pub const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
 pub const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
@@ -32,8 +32,6 @@ pub const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
 pub const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
 pub const RETRY_MERGE_OPTION: &str = "Retry after fixing the checkout";
 pub const RETRY_IMPL_OPTION: &str = "Retry impl lane";
-pub const RETRY_STUCK_MERGE_OPTION: &str = "Retry the merge";
-pub const MERGE_ASK_KIND: &str = "merge-stuck";
 pub const RETRY_BODY_OPTION: &str = "Try the PR body again";
 pub const BODY_ASK_KIND: &str = "pr-body-stuck";
 pub(crate) const ADOPT_PR_OPTION_PREFIX: &str = "Adopt PR #";
@@ -226,7 +224,7 @@ pub use failed::{Failed, FailedCheck};
 pub use in_flight::{InFlight, CAP_WAIT};
 pub use lane::{LaneError, LaneInfo, LaneStep};
 pub use machines::{CheckRun, CheckSlots, Place, RunningCheck, RunsOn, SlotNeed};
-pub use merge::{MergeRetry, MergeTurn};
+pub use merge::{MergeRetry, MergeTurn, MERGE_ASK_KIND, RETRY_STUCK_MERGE_OPTION};
 pub use remote_check::{RemotePass, RunnerSkip};
 pub use spike::{SpikeDecision, SpikeState, SpikeTarget, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION};
 pub use stop::{CloudUnclosed, LaneStop, StopReason};
@@ -446,6 +444,10 @@ pub struct WorkflowState {
     /// Failed tries to merge the current PR head, and when the next one is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_retry: Option<MergeRetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_pr: Option<merge::EmptyPr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_branch: Option<merge::LeftBranch>,
     /// Place in the order of merges: later places wait while this PR can still land.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_turn: Option<MergeTurn>,
@@ -570,13 +572,6 @@ impl WorkflowState {
                 ..t
             }
         });
-    }
-
-    pub fn merge_landed(&mut self) {
-        self.pending_merge = None;
-        self.merge_retry = None;
-        self.merge_turn = None;
-        self.heavy_bypasses = 0;
     }
 
     pub fn body_gate_for(&mut self, pr: u64) -> &mut BodyGate {

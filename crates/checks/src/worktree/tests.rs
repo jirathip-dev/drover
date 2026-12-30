@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 
 mod bare;
 mod checkout;
+mod landed;
 mod leases;
 mod measure;
 mod merge;
+mod moving;
 mod resolve;
 
 type Env = BTreeMap<String, String>;

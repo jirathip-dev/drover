@@ -132,7 +132,14 @@ impl Merging<'_> {
         expected: &ExpectedPrState,
         err: &anyhow::Error,
         report: &mut DriveReport,
+        opened_asks: &mut Vec<AskRecord>,
     ) -> Result<bool> {
+        let empty = err.downcast_ref::<MergeRefused>().is_some_and(|r| r.empty);
+        if empty && self.all_published(entry).is_ok() {
+            let left = self.nothing_left().ok().flatten();
+            self.ask_empty(entry, expected, left, report, opened_asks)?;
+            return Ok(true);
+        }
         let (reason, unconfirmed, refresh) = if let Some(deferred) = err.downcast_ref::<MergeDeferred>() {
             (&deferred.0, true, false)
         } else if let Some(refused) = err.downcast_ref::<MergeRefused>() {
@@ -163,6 +170,14 @@ impl Merging<'_> {
         entry.workflow.merge_retry = Some(retry);
         self.record(entry, expected, &data, &reason, report)?;
         Ok(true)
+    }
+
+    pub(super) fn note_failure(&self, issue: u64, error: &str) -> Result<()> {
+        let data = json!({"pr": self.pr.number, "head_sha": self.pr.head_sha, "error": error});
+        self.ctx
+            .store
+            .with(|s| s.append_event(self.ctx.repo_name, Some(issue), "merge-failed", self.actor, &data))?;
+        Ok(())
     }
 
     pub(super) fn law_refused(
@@ -213,7 +228,7 @@ impl Merging<'_> {
         Ok(())
     }
 
-    fn say(&self, entry: &QueueEntry, report: &mut DriveReport, what: &str) {
+    pub(super) fn say(&self, entry: &QueueEntry, report: &mut DriveReport, what: &str) {
         report.actions.push(format!(
             "{}#{}: PR #{} {what}",
             self.ctx.repo_name, entry.issue, self.pr.number

@@ -1,5 +1,5 @@
 use super::{
-    checked_out_head, committer, is_dirty, merge_parent, pending_operation, probe::merge_tree, run_check_command_code,
+    checked_out_head, committer, is_dirty, landed::merge_tree, merge_parent, pending_operation, run_check_command_code,
     untracked_files, Bounds, INDEX_LOCK,
 };
 use crate::config::RepoConfig;
@@ -80,7 +80,7 @@ pub(super) fn slot(cfg: &RepoConfig, cwd: &Path, base: &str) -> Result<Slot> {
     let Some(pool) = cfg.command_pool.as_ref().filter(|_| cfg.resolve_cmd.is_some()) else {
         return Ok(Slot::Unneeded);
     };
-    if merge_tree(cwd, "HEAD", base) == Some(0) {
+    if matches!(merge_tree(cwd, &["HEAD", base]), Some((0, _))) {
         return Ok(Slot::Unneeded);
     }
     Ok(pool.rebuild()?.map_or(Slot::Full, Slot::Held))

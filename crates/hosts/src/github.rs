@@ -724,11 +724,8 @@ impl RepoHost for GithubHost {
         }
         let detail = trim_err(&body);
         if status == 409 || status == 405 {
-            return Err(MergeRefused {
-                reason: format!("GitHub merge refused (HTTP {status}): {detail}"),
-                refresh: status == 409,
-            }
-            .into());
+            let reason = format!("GitHub merge refused (HTTP {status}): {detail}");
+            return Err(MergeRefused::new(reason, status == 409).into());
         }
         Err(MergeDeferred(format!("GitHub merge failed (HTTP {status}): {detail}")).into())
     }
