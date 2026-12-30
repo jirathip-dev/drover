@@ -2,11 +2,12 @@ use super::{Change, Rig, LATER, MERGE_LIMIT_SECS};
 use crate::db::{Store, StoreAccess};
 use crate::drive::batch::BatchCtx;
 use crate::drive::checks::Reservation;
-use crate::drive::{DriveReport, LaneAccounts, LaneCtx};
+use crate::drive::{DriveReport, DriveTurn, LaneAccounts, LaneCtx};
 use crate::host::fake::{FakeHost, FakeState};
 use crate::model::{HostPr, IssueStage};
 use crate::records::batch::{Batch, Phase, BRANCH_PREFIX};
 use crate::shed::FakeLaneRunner;
+use crate::test_support::drive_turn;
 use anyhow::{anyhow, ensure, Result};
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -54,6 +55,17 @@ impl Rig {
     fn change_pr(&self, number: u64, change: Change) -> Result<()> {
         self.host.with_state(|s| s.prs.get_mut(&number).map(change))?;
         Ok(())
+    }
+
+    fn drive_in(&self, turn: &mut DriveTurn) -> Result<DriveReport> {
+        let lanes = FakeLaneRunner::new();
+        for _ in 0..6 {
+            let report = drive_turn(&self.cfg, &self.store, &self.host, &lanes, &self.tree, turn, None)?;
+            if report.is_some() || turn.request.is_some() {
+                return Ok(report.unwrap_or_default());
+            }
+        }
+        Err(anyhow!("the drive did not end"))
     }
 
     fn advance_beside(&self, running: &[Reservation]) -> Result<()> {
@@ -373,4 +385,37 @@ fn bug_354_a_pause_that_ends_during_the_cleanup_of_an_older_batch_holds_until_th
     rig.drive()?;
     assert_eq!(rig.merges_sent()?, 2);
     rig.assert_held()
+}
+
+#[test]
+fn issue_541_a_claimed_member_keeps_its_place_until_the_check_of_its_dissolved_batch_ends() -> Result<()> {
+    let mut rig = Rig::asked(|_| Ok(()))?;
+    rig.store = Store::open_memory()?;
+    rig.host = FakeHost::new();
+    for issue in [1, 2] {
+        rig.reviewed(issue)?;
+    }
+    let turn = |checking: Vec<Reservation>| -> Result<(DriveTurn, DriveReport)> {
+        let mut turn = DriveTurn {
+            background: true,
+            checking,
+            ..DriveTurn::default()
+        };
+        let report = rig.drive_in(&mut turn)?;
+        Ok((turn, report))
+    };
+    let (started, _) = turn(Vec::new())?;
+    let work = started.request.ok_or_else(|| anyhow!("no check was asked for"))?;
+    let saved = serde_json::to_value(work.reservation(&rig.cfg))?;
+    for issue in [1, 2] {
+        rig.store
+            .queue_claim_with_event("demo", issue, None, None, "alice", None, true, None, "t")?;
+    }
+    for _ in 0..2 {
+        let (_, report) = turn(vec![serde_json::from_value(saved.clone())?])?;
+        assert_eq!((rig.members()?, report.in_flight), (vec![], 2), "{:?}", report.actions);
+    }
+    assert_eq!(rig.events("batch-dissolved")?.len(), 1);
+    assert_eq!(turn(Vec::new())?.1.in_flight, 0);
+    Ok(())
 }

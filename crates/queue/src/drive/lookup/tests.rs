@@ -1,16 +1,15 @@
 use crate::config::{Config, ProviderKind, RepoConfig};
-use crate::db::{Store, StoreAccess};
+use crate::db::Store;
 use crate::drive::checks::ERROR_WAIT;
-use crate::drive::{drive_repo_with_context, DriveReport, DriveTurn};
+use crate::drive::{DriveReport, DriveTurn};
 use crate::heavy::{HeavyHolder, HeavySlots, HEAVY_WAIT};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
-use crate::liveness::LaneAccounts;
 use crate::model::{CheckState, EventRecord, FailedInput, IssueStage, QueueEntry};
 use crate::schedule::DriveBudget;
 use crate::scratch::ScratchDir;
 use crate::shed::{FakeLaneRunner, LaneRunner};
-use crate::spike::Fleet;
+use crate::test_support::drive_turn;
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 
@@ -93,24 +92,16 @@ impl Bench {
         turn: &mut DriveTurn,
         mut slots: Option<&mut HeavySlots>,
     ) -> Result<DriveReport> {
+        let cfg = self.all.repo("demo")?;
         for _ in 0..6 {
-            let report = drive_repo_with_context(
-                "demo",
-                self.all.repo("demo")?,
-                StoreAccess::Direct(&self.store),
+            let report = drive_turn(
+                cfg,
+                &self.store,
                 &self.host,
                 lanes,
                 &NoCheckout(folder),
-                "daemon",
-                &[],
-                None,
-                LaneAccounts::default(),
                 turn,
                 slots.as_deref_mut(),
-                &mut || None,
-                &mut Vec::new(),
-                None,
-                Fleet::default(),
             )?;
             if let Some(report) = report {
                 return Ok(report);
@@ -565,4 +556,21 @@ fn issue_148_a_failed_lookup_keeps_the_mark_of_a_check_that_has_to_run_again() -
         assert_eq!(bench.count("spawn-fix")?, 0, "{lost}");
     }
     Ok(())
+}
+
+#[test]
+fn count_in_flight_takes_working_stages_and_open_prs() {
+    let entry = |stage, pr| QueueEntry {
+        pr_number: pr,
+        ..crate::test_support::sample_entry(12, stage)
+    };
+    let count = |entries: &[QueueEntry]| {
+        let (cfg, mut report) = (RepoConfig::default(), DriveReport::default());
+        super::count_in_flight(&cfg, entries, &super::Running::default(), &mut report)
+    };
+    let (merged, queued) = (entry(IssueStage::Merged, Some(1)), entry(IssueStage::Queued, Some(2)));
+    assert_eq!(count(std::slice::from_ref(&queued)), 1);
+    assert_eq!(count(std::slice::from_ref(&merged)), 0);
+    let (waits, works) = (entry(IssueStage::Queued, None), entry(IssueStage::Impl, None));
+    assert_eq!(count(&[merged, queued, waits, works]), 2);
 }

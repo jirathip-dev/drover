@@ -1,8 +1,12 @@
 use crate::config::RepoConfig;
-use crate::db::Store;
+use crate::db::{Store, StoreAccess};
+use crate::drive::{drive_repo_with_context, DriveReport, DriveTurn};
+use crate::heavy::HeavySlots;
 use crate::host::RepoHost;
+use crate::liveness::LaneAccounts;
 use crate::model::{HostPr, IssueStage, QueueEntry};
 use crate::shed::LaneRunner;
+use crate::spike::Fleet;
 use crate::worktree::manager::WorktreeManager;
 use anyhow::Result;
 use drover_store::test_support::queue_entry;
@@ -13,8 +17,40 @@ pub fn drive_demo(
     host: &dyn RepoHost,
     lanes: &dyn LaneRunner,
     worktrees: &dyn WorktreeManager,
-) -> Result<crate::drive::DriveReport> {
+) -> Result<DriveReport> {
     crate::drive::drive_repo("demo", cfg, store, host, lanes, worktrees, "daemon")
+}
+
+/// One pass of `demo` with `turn` kept between passes. It is `None` when the drive wants another pass.
+pub fn drive_turn(
+    cfg: &RepoConfig,
+    store: &Store,
+    host: &dyn RepoHost,
+    lanes: &dyn LaneRunner,
+    worktrees: &dyn WorktreeManager,
+    turn: &mut DriveTurn,
+    slots: Option<&mut HeavySlots>,
+) -> Result<Option<DriveReport>> {
+    let (store, accounts, asks) = (StoreAccess::Direct(store), LaneAccounts::default(), &mut Vec::new());
+    let fleet = Fleet::default();
+    drive_repo_with_context(
+        "demo",
+        cfg,
+        store,
+        host,
+        lanes,
+        worktrees,
+        "daemon",
+        &[],
+        None,
+        accounts,
+        turn,
+        slots,
+        &mut || None,
+        asks,
+        None,
+        fleet,
+    )
 }
 
 pub fn sample_entry(issue: u64, stage: IssueStage) -> QueueEntry {

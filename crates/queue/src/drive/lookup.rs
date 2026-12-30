@@ -1,11 +1,13 @@
+use super::machines::Running;
 use super::{
     auto_adopt_candidates_trusted, is_first_impl_candidate, match_default_branch_pr, match_eligible_pr_for_entry,
 };
-use super::{checks, is_open_ready_same_repo_pr, pr_body, DriveReport, ExpectedPrState, HeavyPlanCtx, PrSnapshot};
+use super::{checks, is_open_ready_same_repo_pr, pr_body, sync_snapshot_entry};
+use super::{DriveReport, ExpectedPrState, HeavyPlanCtx, LaneCtx, PrSnapshot};
 use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
-use crate::flow::next_pre_impl_stage;
-use crate::model::{CheckState, HostPr, IssueStage, QueueEntry};
+use crate::flow::{in_flight_limit, next_pre_impl_stage, takes_place, FlowAction};
+use crate::model::{CheckState, HostPr, InFlight, IssueStage, QueueEntry, CAP_WAIT};
 use crate::records::pr_match::default_impl_branch;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -70,13 +72,60 @@ pub(super) fn planned_matched_pr(
     match_eligible_pr_for_entry(entry, cfg, prs, snapshot_entries, extra_trusted)
 }
 
-pub(super) fn count_in_flight(entries: &[QueueEntry]) -> usize {
-    entries
-        .iter()
-        .filter(|e| {
-            e.stage.is_in_flight() || e.stopping().is_some() || (!e.stage.is_terminal() && e.pr_number.is_some())
-        })
-        .count()
+pub(super) fn count_in_flight(
+    cfg: &RepoConfig,
+    entries: &[QueueEntry],
+    running: &Running,
+    report: &mut DriveReport,
+) -> usize {
+    let limit = in_flight_limit(cfg, entries, |e| running.works_on(e));
+    report.effective_cap = limit.effective_cap;
+    report.recovery_active = limit.recovery_active;
+    report.recovery_issues = limit.recovery_issues;
+    let stopping = |e: &&QueueEntry| e.stopping().is_some() && !takes_place(e, running.works_on(e));
+    limit.in_flight + entries.iter().filter(stopping).count()
+}
+
+pub(super) fn name_limit(action: FlowAction, in_flight: usize, cfg: &RepoConfig, report: &DriveReport) -> FlowAction {
+    if !matches!(&action, FlowAction::Wait { reason } if reason == CAP_WAIT) {
+        return action;
+    }
+    FlowAction::Wait {
+        reason: cap_reason(in_flight, cfg, report),
+    }
+}
+
+fn cap_reason(in_flight: usize, cfg: &RepoConfig, report: &DriveReport) -> String {
+    let failing = report.recovery_active.then(|| report.recovery_issues.clone());
+    InFlight::new(in_flight, cfg.max_in_flight, report.effective_cap, failing).wait_reason()
+}
+
+impl LaneCtx<'_> {
+    pub(super) fn gives_place_back(
+        &self,
+        entry: &mut QueueEntry,
+        expected: &ExpectedPrState,
+        snapshot_entries: &mut [QueueEntry],
+        in_flight: &mut usize,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
+        if *in_flight <= report.effective_cap || !entry.stage.is_in_flight() {
+            return Ok(false);
+        }
+        let reason = cap_reason(*in_flight, self.cfg, report);
+        entry.stage = IssueStage::Queued;
+        entry.waiting = Some(reason.clone());
+        entry.updated_at = Store::now_ts();
+        if self.store.with(|s| s.queue_save_drive_expected(entry, expected))? {
+            *in_flight = in_flight.saturating_sub(1);
+            sync_snapshot_entry(snapshot_entries, entry);
+            let name = format!("{}#{}", self.repo_name, entry.issue);
+            report
+                .actions
+                .push(format!("{name}: its PR is gone, returned to queued: {reason}"));
+        }
+        Ok(true)
+    }
 }
 
 pub(super) fn record_new_in_flight(in_flight: &mut usize, loaded_stage: IssueStage, had_pr: bool) -> bool {

@@ -48,6 +48,17 @@ To follow changes, read the event stream `GET /api/v1/stream` and ask again afte
 over HTTP send one at once. Lanes, mirrors and changes made with the CLI show up with the next drive or mirror pass.
 To be called instead, add a [webhook](configuration.md#watch-what-needs-you) for `needs_you.opened` and `needs_you.cleared`.
 
+## The in-flight limit in the status
+
+Each entry of `repos` in `GET /api/v1/status` says how full its repo is:
+
+- `in_flight` counts the issues that take a place under `max_in_flight` (`configured_cap`). A claimed issue takes one only
+  while a lane or a check of it runs. `effective_cap` is the limit in effect.
+- `recovery_active` is true while `auto_recovery` holds new starts because two or more issues failed again and again.
+  `recovery_issues` lists their numbers, and is left out while it is off.
+- An issue that waits for this has the reason in `waiting`: `in-flight cap reached`, `auto_recovery holds new starts …`
+  with the issues, or both. It is text for people and can change.
+
 ## Batches in the status
 
 `GET /api/v1/status` adds two optional fields to an entry of `queue_items` in a repo that

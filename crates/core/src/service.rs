@@ -6,7 +6,7 @@ use crate::config::{Config, RepoConfig};
 use crate::db::{Store, StoreAccess};
 use crate::disk::evict::{Candidate, Eviction, Trash, Verdict};
 use crate::drive::{drive_repo_with_context, machines, DriveReport, DriveTurn, GitWorktreeManager, WorktreeManager};
-use crate::flow::effective_in_flight_cap;
+use crate::flow::{in_flight_limit, takes_place};
 use crate::heavy::HeavySlots;
 use crate::host::{build_host, civil_date, without_private_names, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
@@ -921,7 +921,8 @@ impl DroverService {
     }
 
     fn status_with_projection(&self, done_hours: u64) -> Result<(Option<u64>, StatusSnapshot)> {
-        let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let listed = self.lanes.list_lanes(None).ok();
+        let active_lanes = listed.clone().unwrap_or_default();
         let (cfg_all, configured_providers, config_gen) = self.read_cfg_with_gen()?;
         let listed_accounts = self.list_accounts_with_providers(&configured_providers);
         let open_prs_fetch = self.fetch_active_open_prs(&cfg_all, config_gen);
@@ -970,7 +971,9 @@ impl DroverService {
         })?;
         snapshot.heavy.refresh_commands(&cfg_all)?;
         let checks = self.ci.readable();
-        let running = self.with_read_store(|s| machines::Running::load(s, checks, open_prs))?;
+        let running = self
+            .with_read_store(|s| machines::Running::load(s, checks, open_prs))?
+            .with_lanes(listed.as_deref());
         machines::show(&mut snapshot, &cfg_all, &running, self.checks_held().as_deref());
         snapshot.self_update = self.self_update_status();
         Ok((cached_gen, snapshot))
@@ -1185,7 +1188,7 @@ impl DroverService {
         let mut rows = Vec::new();
         for name in targets {
             let rcfg = cfg_all.repo(&name)?;
-            let (entries, asks, hold, bundled_done) = self.with_read_store(|s| {
+            let (entries, asks, hold, bundled_done, running) = self.with_read_store(|s| {
                 let mut entries = s.queue_list(Some(&name), true)?;
                 s.show_bundles(Some(&name), &mut entries)?;
                 Ok((
@@ -1193,19 +1196,16 @@ impl DroverService {
                     s.list_asks(Some(&name), true)?,
                     s.land_hold_for(&name)?,
                     s.bundle_done(&name)?,
+                    machines::Running::load(s, self.ci.readable(), Arc::default())?.with_lanes(Some(&lanes)),
                 ))
             })?;
-            let (effective_cap, recovery_active) =
-                effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, &entries);
             let facts = RepoFacts {
                 repo: &name,
                 paused: rcfg.paused,
                 entries: &entries,
                 open_asks: &asks,
                 lanes: &lanes,
-                effective_cap,
-                configured_cap: rcfg.max_in_flight,
-                recovery_active,
+                limit: in_flight_limit(rcfg, &entries, |e| running.works_on(e)),
                 land_hold: hold.as_ref(),
                 bundled_done,
                 now,
@@ -1696,7 +1696,8 @@ impl DroverService {
     }
 
     pub fn stats(&self) -> Result<DashboardStats> {
-        let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let listed = self.lanes.list_lanes(None).ok();
+        let active_lanes = listed.as_deref().unwrap_or_default();
         let busy = active_lanes.iter().filter(|l| l.is_live()).count();
         self.with_read_store(|store| {
             let now = Store::now_ts();
@@ -1705,13 +1706,13 @@ impl DroverService {
             let approval = asks.iter().filter(|a| a.kind == "approval").count();
             let owner = asks.iter().filter(|a| a.kind == "owner" || a.kind == "fleet").count();
             let entries = store.queue_list(None, false)?;
-            let rate_limited = count_rate_limited(&entries, &active_lanes);
+            let rate_limited = count_rate_limited(&entries, active_lanes);
             let in_progress = entries.iter().filter(|e| e.stage.is_in_flight()).count();
             let queued = entries.iter().filter(|e| e.stage == IssueStage::Queued).count();
-            let in_flight = entries
-                .iter()
-                .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
-                .count();
+            let running =
+                machines::Running::load(store, self.ci.readable(), Arc::default())?.with_lanes(listed.as_deref());
+            let takes = |e: &&QueueEntry| takes_place(e, running.works_on(e));
+            let in_flight = entries.iter().filter(takes).count();
             let cfg_all = self.read_cfg()?;
             let in_flight_cap = active_in_flight_cap(&cfg_all);
             let rounds_per_issue = if avg_rounds_ev > 1.0 {
@@ -4375,12 +4376,6 @@ fn build_repo_status(
     for entry in repo_entries.iter_mut() {
         entry.show_batch(batching);
     }
-    let (effective_cap, recovery_active) =
-        effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, repo_entries);
-    let in_flight = repo_entries
-        .iter()
-        .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
-        .count();
     let open_asks = all_asks.iter().filter(|a| a.repo == name).count();
     RepoStatus {
         name: name.to_string(),
@@ -4389,10 +4384,7 @@ fn build_repo_status(
         integration: rcfg.integration.clone(),
         paused: rcfg.paused,
         auto_recovery: rcfg.auto_recovery,
-        recovery_active,
-        in_flight,
-        effective_cap,
-        configured_cap: rcfg.max_in_flight,
+        limit: in_flight_limit(rcfg, repo_entries, |e| e.lane.is_some()),
         queued: repo_entries.len(),
         open_asks,
         web_url: rcfg.web_base(),

@@ -1017,6 +1017,7 @@ fn classify_heavy_case(
         },
     )]);
     let (empty_done, empty_facts) = (HashSet::new(), HashMap::new());
+    let running = super::machines::Running::default();
     let small_files = HashMap::from([(12u64, vec!["a.rs".into()])]);
     let plan = super::HeavyPlanCtx {
         worktrees: &StubWt(HashMap::new()),
@@ -1032,6 +1033,7 @@ fn classify_heavy_case(
         pr_files: &small_files,
         trusted_authors: &[],
         verify_enabled: false,
+        running: &running,
         in_flight,
         effective_cap: 2,
         now: 100,
@@ -1199,24 +1201,13 @@ fn harvest_tail_lines_and_kind() {
 }
 
 #[test]
-fn count_in_flight_and_tracked_pr_to_hydrate() {
+fn only_an_open_tracked_pr_that_nobody_was_asked_about_is_hydrated() {
     use std::collections::HashSet;
 
     let mut merged_with_pr = entry(IssueStage::Merged);
     merged_with_pr.pr_number = Some(1);
     let mut queued_with_pr = entry(IssueStage::Queued);
     queued_with_pr.pr_number = Some(2);
-    assert_eq!(super::count_in_flight(std::slice::from_ref(&queued_with_pr)), 1);
-    assert_eq!(super::count_in_flight(std::slice::from_ref(&merged_with_pr)), 0);
-    assert_eq!(
-        super::count_in_flight(&[
-            merged_with_pr.clone(),
-            queued_with_pr.clone(),
-            entry(IssueStage::Queued),
-            entry(IssueStage::Impl),
-        ]),
-        2
-    );
     let (asked, no_asked) = (HashSet::from([12u64]), HashSet::new());
     let mut parked_with_pr = entry(IssueStage::Parked);
     parked_with_pr.pr_number = Some(3);

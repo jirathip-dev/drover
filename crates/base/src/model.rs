@@ -1,6 +1,7 @@
 mod checked;
 mod claim;
 pub mod events;
+mod in_flight;
 mod lane;
 mod machines;
 mod merge;
@@ -218,6 +219,7 @@ impl IssueStage {
 }
 
 pub use checked::FailedInput;
+pub use in_flight::{InFlight, CAP_WAIT};
 pub use lane::{LaneError, LaneInfo, LaneStep};
 pub use machines::{CheckRun, CheckSlots, Place, RunningCheck, RunsOn, SlotNeed};
 pub use merge::{MergeRetry, MergeTurn};
@@ -808,10 +810,8 @@ pub struct RepoStatus {
     pub integration: String,
     pub paused: bool,
     pub auto_recovery: bool,
-    pub recovery_active: bool,
-    pub in_flight: usize,
-    pub effective_cap: usize,
-    pub configured_cap: usize,
+    #[serde(flatten)]
+    pub limit: InFlight,
     pub queued: usize,
     pub open_asks: usize,
     pub web_url: String,

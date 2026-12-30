@@ -4,7 +4,7 @@ use super::{
 use crate::config::{ProviderKind, RepoConfig};
 use crate::db::{ExpectedPrState, Store};
 use crate::host::{anvil_host, RepoHost};
-use crate::model::{HostPr, IssueStage, PendingMerge, QueueEntry};
+use crate::model::{is_forbidden_head_branch, HostPr, IssueStage, PendingMerge, QueueEntry};
 use crate::records::outbound::SameTree;
 use crate::records::part::PrText;
 use crate::same_tree;
@@ -61,6 +61,19 @@ pub(super) fn pre_merge_aborted(
         || open_ask_now
         || fresh.workflow.still_holds().is_some()
         || !crate::flow::unresolved_blockers(fresh, done_issues).is_empty()
+}
+
+pub(super) fn is_lost(entry: &QueueEntry, pr: &HostPr, cfg: &RepoConfig, report: &mut DriveReport) -> bool {
+    let foreign_issue = pr.issue.is_some_and(|n| n != entry.issue);
+    let forbidden_head =
+        pr.state.eq_ignore_ascii_case("open") && is_forbidden_head_branch(&pr.head_branch, &cfg.integration);
+    if forbidden_head {
+        report.actions.push(format!(
+            "{}#{}: dropped PR #{}, its head `{}` is a protected branch",
+            entry.repo, entry.issue, pr.number, pr.head_branch
+        ));
+    }
+    pr.state.eq_ignore_ascii_case("closed") || foreign_issue || forbidden_head
 }
 
 pub(super) fn detach_pr(entry: &mut QueueEntry) {

@@ -8,8 +8,8 @@ use crate::dispatch::{
     DispatchClass,
 };
 use crate::flow::{
-    decide, effective_in_flight_cap, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, overlap_wait_reason,
-    stage_feedback_key, unresolved_blockers, FlowAction, IssueFacts, PreImplStage,
+    decide, find_overlap, is_dependency_of_occupied, next_pre_impl_stage, overlap_wait_reason, stage_feedback_key,
+    unresolved_blockers, FlowAction, IssueFacts, PreImplStage,
 };
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
 use crate::host::RepoHost;
@@ -37,7 +37,7 @@ pub use closing::{mark_part, only_part, settle_issue};
 pub use landing::mirror_targets;
 use landing::pre_merge_aborted;
 use lane_error::prepare_verified_checkout;
-use lookup::{count_in_flight, planned_matched_pr, record_new_in_flight};
+use lookup::{count_in_flight, name_limit, planned_matched_pr, record_new_in_flight};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1856,6 +1856,7 @@ struct HeavyPlanCtx<'a> {
     pr_files: &'a HashMap<u64, Vec<String>>,
     trusted_authors: &'a [String],
     verify_enabled: bool,
+    running: &'a machines::Running,
     in_flight: usize,
     effective_cap: usize,
     now: i64,
@@ -1890,7 +1891,7 @@ fn classify_entry_for_heavy_plan(entry: &QueueEntry, plan: &HeavyPlanCtx<'_>) ->
     let Ok(checks) = plan.checks(&planned_entry, matched_pr.as_ref()) else {
         return DispatchClass::NonHeavy;
     };
-    let dep_override = is_dependency_of_occupied(entry.issue, plan.snapshot_entries);
+    let dep_override = is_dependency_of_occupied(entry.issue, plan.snapshot_entries, |e| plan.running.works_on(e));
     let can_start_new = !plan.cfg.paused && (plan.in_flight < plan.effective_cap || dep_override);
     let facts = IssueFacts {
         entry: planned_entry.clone(),
@@ -2205,6 +2206,7 @@ pub fn drive_repo_with_context(
         actor,
     };
 
+    let running = store.with(|s| machines::Running::load(s, turn.checking.clone(), std::sync::Arc::default()))?;
     let state = if let Some(mut pending) = turn.pending.take() {
         if pending.remaining.is_empty() {
             pending.remaining = turn.next_check_pass();
@@ -2477,13 +2479,9 @@ pub fn drive_repo_with_context(
             HashSet::new()
         };
 
-        let (effective_cap, recovery_active) =
-            effective_in_flight_cap(cfg.max_in_flight, cfg.auto_recovery, cfg.paused, &entries);
-        report.effective_cap = effective_cap;
-        report.recovery_active = recovery_active;
-
         let found = pr_snapshot.found(&entries, pre_impl_enabled);
-        let in_flight = count_in_flight(&entries) + unclosed + found.len();
+        let counted = count_in_flight(cfg, &entries, &running, &mut report);
+        let in_flight = counted + unclosed + found.len();
 
         let asked: HashSet<u64> = open_asks.iter().filter_map(|a| a.issue).collect();
         for entry in &entries {
@@ -2509,8 +2507,9 @@ pub fn drive_repo_with_context(
                 pr_files: &pr_files,
                 trusted_authors: &trusted_authors,
                 verify_enabled: cfg.role_enabled("verify"),
+                running: &running,
                 in_flight,
-                effective_cap,
+                effective_cap: report.effective_cap,
                 now: Store::now_ts(),
             };
             plan_heavy_entries(&entries, &plan, slots, &mut turn.deferred_checks)
@@ -2623,7 +2622,9 @@ pub fn drive_repo_with_context(
                 entry,
                 open_ask,
                 &mut pr_snapshot,
+                &running,
                 &mut snapshot_entries,
+                &mut in_flight,
                 actor,
                 &mut report,
             )?
@@ -2643,7 +2644,7 @@ pub fn drive_repo_with_context(
         let hold_wait = entry.stage == IssueStage::Parked || open_ask;
         let lane_live = is_lane_live_for_entry(entry, lanes_known, &lane_by_name);
 
-        let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries);
+        let dep_override = is_dependency_of_occupied(entry.issue, &snapshot_entries, |e| running.works_on(e));
         let others = in_flight.saturating_sub(usize::from(found.contains(&issue)));
         let can_start_new = !cfg.paused && (others < effective_cap || dep_override);
 
@@ -2716,19 +2717,16 @@ pub fn drive_repo_with_context(
         }
 
         if let Some(pr) = &matched_pr {
-            let foreign_issue = pr.issue.is_some_and(|n| n != entry.issue);
-            let forbidden_head =
-                pr.state.eq_ignore_ascii_case("open") && is_forbidden_head_branch(&pr.head_branch, &cfg.integration);
-            if forbidden_head {
-                report.actions.push(format!(
-                    "{repo_name}#{}: dropped PR #{}, its head `{}` is a protected branch",
-                    entry.issue, pr.number, pr.head_branch
-                ));
-            }
-            if pr.state.eq_ignore_ascii_case("closed") || foreign_issue || forbidden_head {
+            if landing::is_lost(entry, pr, cfg, &mut report) {
                 landing::detach_pr(entry);
                 matched_pr =
                     match_eligible_pr_for_entry(entry, cfg, &pr_snapshot.prs, &snapshot_entries, &trusted_authors);
+                let over = matched_pr.is_none() && !hold_wait && !lane_live && !can_start_new;
+                if over
+                    && ctx.gives_place_back(entry, &expected_pr, &mut snapshot_entries, &mut in_flight, &mut report)?
+                {
+                    continue;
+                }
             }
         }
 
@@ -2820,6 +2818,7 @@ pub fn drive_repo_with_context(
             continue;
         }
         let decided = decide(&facts, can_start_new, &done_issues);
+        let decided = name_limit(decided, others, cfg, &report);
         let decided = stuck_merge::route(&facts, decided);
         let decided = lane_push::fix_leak(&facts, decided);
         let decided = crate::bundle::limit_size(&ctx, worktrees, &facts, decided)?;

@@ -1600,9 +1600,9 @@ fn run_status_cmd(svc: &DroverService, json: bool) -> Result<()> {
                 r.name,
                 r.provider,
                 r.slug,
-                r.in_flight,
-                r.effective_cap,
-                if r.recovery_active { "(rec)" } else { "" },
+                r.limit.in_flight,
+                r.limit.effective_cap,
+                r.limit.recovery_tag(),
                 r.queued,
                 r.open_asks
             );

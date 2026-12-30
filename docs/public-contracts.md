@@ -726,6 +726,16 @@ Default: none, so the part applies its rules to no measured rows.
 
 ## [`crates/queue/src/flow.rs`](../crates/queue/src/flow.rs)
 
+- `takes_place` is the one rule for what counts toward `max_in_flight`. The drive, `auto_recovery`, `drover waiting`, the
+  status and the dashboard numbers all use it. An issue with a claim, also an ended one that Drover has not released yet,
+  counts only while a lane or a check of it runs, and is never a repeated failure for `auto_recovery`. The check of a
+  batch counts for each PR in it until the check ends, also when the batch is dissolved before that. The drive counts a
+  lane until it has closed it; the status, the dashboard numbers and `drover waiting` stop counting it once it ended. When
+  shed can't list the lanes, every saved lane counts.
+- `is_dependency_of_occupied` lets a blocker start in a full repo only for an issue that takes a place by the same rule.
+- An issue whose PR is gone and that has no lane goes back to `queued` when the repo is over its limit. So an issue whose
+  claim ended starts no new lane beside those that already fill the repo.
+
 - `FlowAction::Update` — Merge `origin/<integration>` into the PR branch before its review lane.
 
 - `FlowAction::SpawnSpike` — Spawn the time-boxed spike lane on its `wip/spike-*` branch.
@@ -1338,9 +1348,10 @@ resuming after the last event seen. Runs until `keep_going` returns false (check
 
 - `WaitKind::Conflict` — The PR conflicts with the integration branch: drive starts a rebase round.
 
-- `WaitKind::Recovery` — Repeated failures cut the in-flight cap: new starts wait until a failing issue recovers.
+- `WaitKind::Recovery` — Only `auto_recovery` holds the issue: `max_in_flight` has a free place, but two or more issues
+  failed again and again. `why` names them.
 
-- `WaitKind::CapReached` — The in-flight cap is full: it starts when a slot frees.
+- `WaitKind::CapReached` — `max_in_flight` is full. When `auto_recovery` holds new starts as well, `why` names it too.
 
 - `WaitKind::Ready` — Nothing holds it: drive acts on its next tick.
 

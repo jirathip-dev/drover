@@ -1,8 +1,10 @@
+use crate::config::RepoConfig;
 pub use crate::model::stage::PreImplStage;
 pub use crate::model::stage::{stage_feedback_key, unresolved_blockers};
 use crate::model::{
-    CheckState, HostPr, IssueStage, QueueEntry, SpikeDecision, SpikeState, TakenOut, ONE_MORE_ROUND_OPTION,
-    PARK_FOR_INSPECTION_OPTION, PARK_OPTION, REBASE_ROUND_OPTION, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION,
+    CheckState, HostPr, InFlight, IssueStage, QueueEntry, SpikeDecision, SpikeState, TakenOut, CAP_WAIT,
+    ONE_MORE_ROUND_OPTION, PARK_FOR_INSPECTION_OPTION, PARK_OPTION, REBASE_ROUND_OPTION, SPIKE_DROP_OPTION,
+    SPIKE_PROMOTE_OPTION,
 };
 use drover_laws::flow_guard::{is_spike_branch, recovery_cap, round_outcome, start_work_gate, RoundOutcome, StartGate};
 use drover_laws::issue::{admits, Class};
@@ -116,22 +118,21 @@ pub enum FlowAction {
     DropSpike,
 }
 
-fn is_occupied(e: &QueueEntry) -> bool {
-    e.stage.is_in_flight() || (e.pr_number.is_some() && !e.stage.is_terminal())
+/// Whether `e` takes a place under `max_in_flight`. A claimed issue does so only while it is `active`: a lane or a check of it runs.
+#[must_use]
+pub fn takes_place(e: &QueueEntry, active: bool) -> bool {
+    let occupied = e.stage.is_in_flight() || (e.pr_number.is_some() && !e.stage.is_terminal());
+    occupied && (!e.has_claim() || active)
 }
 
-/// Repeated-failure recovery cap (#3392): when `auto_recovery` is enabled and 2+ occupied issues have failed at 2+ distinct heads, freeze new starts at the currently occupied count so existing work drains instead of piling on.
-#[must_use]
-pub fn effective_in_flight_cap(
-    configured_cap: usize,
-    auto_recovery: bool,
-    paused: bool,
-    entries: &[QueueEntry],
-) -> (usize, bool) {
-    let occupied: Vec<&QueueEntry> = entries.iter().filter(|e| is_occupied(e)).collect();
-    let repeated_failures = occupied.iter().filter(|e| is_repeated_failure(e)).count();
-    let res = recovery_cap(configured_cap, auto_recovery, paused, occupied.len(), repeated_failures);
-    (res.cap, res.active)
+/// Repeated-failure recovery cap (#3392): when `auto_recovery` is enabled and 2+ unclaimed issues that take a place have failed at 2+ distinct heads, freeze new starts at the places taken now so existing work drains instead of piling on.
+pub fn in_flight_limit(cfg: &RepoConfig, entries: &[QueueEntry], active: impl Fn(&QueueEntry) -> bool) -> InFlight {
+    let taken: Vec<&QueueEntry> = entries.iter().filter(|e| takes_place(e, active(e))).collect();
+    let failing = taken.iter().filter(|e| !e.has_claim() && is_repeated_failure(e));
+    let failing: Vec<u64> = failing.map(|e| e.issue).collect();
+    let (cap, in_flight) = (cfg.max_in_flight, taken.len());
+    let res = recovery_cap(cap, cfg.auto_recovery, cfg.paused, in_flight, failing.len());
+    InFlight::new(in_flight, cap, res.cap, res.active.then_some(failing))
 }
 
 #[must_use]
@@ -142,19 +143,16 @@ pub fn is_repeated_failure(e: &QueueEntry) -> bool {
     ) {
         return false;
     }
-    let distinct: BTreeSet<String> = e
-        .failed_heads
-        .iter()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let heads = e.failed_heads.iter().filter(|s| !s.is_empty());
+    let distinct: BTreeSet<String> = heads.map(|s| s.to_ascii_lowercase()).collect();
     distinct.len() >= 2
 }
 
-/// Returns true if `issue` is a direct blocker of any currently occupied issue (#3392 deadlock escape).
+/// Returns true if `issue` is a direct blocker of any issue that takes a place (#3392 deadlock escape).
 #[must_use]
-pub fn is_dependency_of_occupied(issue: u64, entries: &[QueueEntry]) -> bool {
-    entries.iter().any(|e| is_occupied(e) && e.blocked_by.contains(&issue))
+pub fn is_dependency_of_occupied(issue: u64, entries: &[QueueEntry], active: impl Fn(&QueueEntry) -> bool) -> bool {
+    let mut blocked = entries.iter().filter(|e| e.blocked_by.contains(&issue));
+    blocked.any(|e| takes_place(e, active(e)))
 }
 
 /// Pure deterministic transition decision for one issue — no I/O, Kani-verified merge gate.
@@ -568,7 +566,7 @@ fn decide_spike(facts: &IssueFacts, spike: &SpikeState, can_start_new: bool) -> 
     }
     if !can_start_new && !e.stage.is_in_flight() {
         return FlowAction::Wait {
-            reason: "in-flight cap reached".into(),
+            reason: CAP_WAIT.into(),
         };
     }
     FlowAction::SpawnSpike
@@ -583,7 +581,7 @@ fn start_work(facts: &IssueFacts, can_start_new: bool) -> FlowAction {
         facts.entry.workflow.impl_retry_after,
     ) {
         StartGate::InFlightCap => FlowAction::Wait {
-            reason: "in-flight cap reached".into(),
+            reason: CAP_WAIT.into(),
         },
         StartGate::RetryBackoff { remaining_secs } => FlowAction::Wait {
             reason: format!("impl retry backoff ({remaining_secs}s remaining)"),

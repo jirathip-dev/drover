@@ -6,6 +6,7 @@ use crate::host::RepoHost;
 use crate::model::{IssueStage, LaneInfo, QueueEntry};
 use crate::service::{is_rate_limit_waiting, DroverService};
 use crate::shed::FakeLaneRunner;
+use crate::waiting::WaitKind;
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
 
@@ -537,4 +538,54 @@ fn bug_104_impl_retry_backoff_separation_and_rate_limit_boundaries() {
     ] {
         assert!(is_rate_limit_waiting(rl), "missed rate limit: {rl}");
     }
+}
+
+#[test]
+fn issue_541_status_stats_and_waiting_count_no_claimed_pr_and_name_the_brake() -> Result<()> {
+    let (svc, host, _) = demo_service(RepoConfig::default())?;
+    for title in ["Parse rows", "Sort rows", "Print rows", "Next"] {
+        let issue = host.create_issue(title, "AC", &[])?.number;
+        svc.queue_add("demo", issue, "test")?;
+    }
+    for issue in 1..=3 {
+        update_entry(&svc, issue, |e| {
+            (e.stage, e.pr_number) = (IssueStage::Fix, Some(issue + 70));
+            e.failed_heads = vec!["a".repeat(40), "b".repeat(40)];
+        })?;
+    }
+    let brake = "auto_recovery holds new starts until fewer than two of #1, #2, #3 keep failing (3/4 in flight)";
+    let ready = "next in the queue: drive starts it on its next tick";
+    for (claimed, places, failing, why) in [(vec![], 3, vec![1, 2, 3], brake), (vec![2, 3], 1, vec![], ready)] {
+        for issue in claimed {
+            svc.queue_claim("demo", issue, "alice", None, true, "test")?;
+        }
+        let limits: Vec<_> = svc.status()?.repos.iter().map(|r| r.limit.clone()).collect();
+        assert_eq!((limits[0].in_flight, &limits[0].recovery_issues), (places, &failing));
+        assert_eq!(svc.stats()?.in_flight, places);
+        assert!(svc.waiting(Some("demo"))?.iter().any(|r| r.issue == 4 && r.why == why));
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_541_an_ended_lane_of_a_claimed_issue_frees_its_place_unless_shed_cannot_say() -> Result<()> {
+    let (svc, host, lanes) = demo_service(RepoConfig {
+        max_in_flight: 1,
+        ..RepoConfig::default()
+    })?;
+    for title in ["Parse rows", "Next"] {
+        svc.queue_add("demo", host.create_issue(title, "AC", &[])?.number, "test")?;
+    }
+    svc.drive_now(Some("demo"), "daemon")?;
+    svc.queue_claim("demo", 1, "alice", None, true, "test")?;
+    let places = || -> Result<_> { Ok((svc.status()?.repos[0].limit.in_flight, svc.stats()?.in_flight)) };
+    let next = || -> Result<_> { Ok(svc.waiting(Some("demo"))?.iter().find(|r| r.issue == 2).map(|r| r.kind)) };
+    assert_eq!((places()?, next()?), ((1, 1), Some(WaitKind::CapReached)));
+
+    let lane = entry(&svc, 1)?.lane.ok_or_else(|| anyhow!("no lane"))?;
+    lanes.finish_lane(&lane, 0, "done")?;
+    assert_eq!((places()?, next()?), ((0, 0), Some(WaitKind::Ready)));
+    lanes.with_state(|s| s.fail_list = true)?;
+    assert_eq!(places()?, (1, 1));
+    Ok(())
 }

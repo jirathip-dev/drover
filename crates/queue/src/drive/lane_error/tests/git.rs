@@ -1,9 +1,7 @@
 use super::*;
-use crate::db::StoreAccess;
-use crate::drive::{drive_repo_with_context, DriveTurn};
-use crate::liveness::LaneAccounts;
+use crate::drive::DriveTurn;
 use crate::scratch::ScratchDir;
-use crate::spike::Fleet;
+use crate::test_support::drive_turn;
 use crate::waiting::WaitKind;
 use crate::worktree::manager::GitWorktreeManager;
 use drover_checks::test_support::{git, init_git_fixture, push_change};
@@ -87,24 +85,7 @@ fn issue_360_a_lane_that_fails_here_after_no_vm_was_free_shows_its_own_error() -
         cloud: true,
         ..DriveTurn::default()
     };
-    let report = drive_repo_with_context(
-        "demo",
-        &git.cfg,
-        StoreAccess::Direct(&git.store),
-        &git.host,
-        &rig,
-        &git.trees,
-        "t",
-        &[],
-        None,
-        LaneAccounts::default(),
-        &mut turn,
-        None,
-        &mut || None,
-        &mut Vec::new(),
-        None,
-        Fleet::default(),
-    )?;
+    let report = drive_turn(&git.cfg, &git.store, &git.host, &rig, &git.trees, &mut turn, None)?;
     assert!(report.is_some_and(|r| r.lane_failed));
     assert_eq!(rig.lanes.with_state(|s| s.cloud_asked.clone())?, ["drv-demo-1-impl"]);
     let held = entry(&git.store, 1)?;
@@ -130,7 +111,7 @@ fn issue_360_a_checkout_a_live_lane_uses_is_a_wait_and_not_an_error() -> Result<
         let facts = RepoFacts {
             repo: "demo",
             entries: &entries,
-            effective_cap: 1,
+            limit: crate::model::InFlight::new(0, 1, 1, None),
             ..RepoFacts::default()
         };
         let row = explain(&held, &facts).ok_or_else(|| anyhow!("no row"))?;

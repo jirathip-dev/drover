@@ -4,7 +4,10 @@ use crate::check_runner::{Offers, RUNNER_WAIT, WORKER_WAIT};
 use crate::config::runners::{RunnerConfig, RunnerName};
 use crate::config::Config;
 use crate::db::Store;
-use crate::model::{CheckSlots, HostPr, LaneInfo, Place, QueueEntry, RunnerSkip, RunsOn, SlotNeed, StatusSnapshot};
+use crate::flow::in_flight_limit;
+use crate::model::{
+    CheckSlots, HostPr, LaneInfo, Place, QueueEntry, RepoStatus, RunnerSkip, RunsOn, SlotNeed, StatusSnapshot,
+};
 use crate::records::batch::Batch;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -14,10 +17,12 @@ use std::sync::Arc;
 pub type OpenPrs = HashMap<String, Arc<[HostPr]>>;
 
 /// The checks that run now, with the saved batches of their repos to tell which pull requests a batch check has.
+#[derive(Default)]
 pub struct Running {
     checks: Vec<Reservation>,
     batches: Vec<Batch>,
     open: Arc<OpenPrs>,
+    live: Option<HashSet<String>>,
 }
 
 impl Running {
@@ -25,12 +30,34 @@ impl Running {
         let repos: BTreeSet<_> = checks.iter().filter_map(Reservation::batch_repo).collect();
         let found: Vec<_> = repos.into_iter().map(|r| store.batches(r)).collect::<Result<_>>()?;
         let batches = found.into_iter().flatten().collect();
-        Ok(Self { checks, batches, open })
+        Ok(Self {
+            checks,
+            batches,
+            open,
+            live: None,
+        })
+    }
+
+    /// Counts only the lanes that `listed` shows as live. Without a list, every saved lane counts as one that runs.
+    #[must_use]
+    pub fn with_lanes(self, listed: Option<&[LaneInfo]>) -> Self {
+        let live = |lanes: &[LaneInfo]| lanes.iter().filter(|l| l.is_live()).map(|l| l.name.clone()).collect();
+        Self {
+            live: listed.map(live),
+            ..self
+        }
     }
 
     fn check(&self, entry: &QueueEntry) -> Option<&Reservation> {
         let check = self.checks.iter().find(|r| r.checks(entry, &self.batches))?;
         (!self.moved(entry)).then_some(check)
+    }
+
+    /// Whether a lane of this issue runs, or a check of it, alone or in a batch and at whatever head.
+    pub fn works_on(&self, entry: &QueueEntry) -> bool {
+        let lane = |name: &String| self.live.as_ref().is_none_or(|live| live.contains(name));
+        let covers = |c: &Reservation| c.covers(&entry.repo, entry.issue, &self.batches);
+        entry.lane.as_ref().is_some_and(lane) || self.checks.iter().any(covers)
     }
 
     fn moved(&self, entry: &QueueEntry) -> bool {
@@ -92,6 +119,7 @@ pub fn show(snapshot: &mut StatusSnapshot, cfg: &Config, now: &Running, held: Op
         BTreeMap::new()
     };
     snapshot.check_slots = slots(cfg, running, &waiting);
+    recount(snapshot, cfg, now);
     let run = |entry: &QueueEntry| now.check(entry).map(|r| r.run(cfg));
     if snapshot.queue_items.iter().any(|e| run(e).is_some()) {
         let with_check = |entry: &QueueEntry| QueueEntry {
@@ -100,6 +128,28 @@ pub fn show(snapshot: &mut StatusSnapshot, cfg: &Config, now: &Running, held: Op
         };
         snapshot.queue_items = snapshot.queue_items.iter().map(with_check).collect();
     }
+}
+
+fn recount(snapshot: &mut StatusSnapshot, cfg: &Config, now: &Running) {
+    let items = &snapshot.queue_items;
+    let claimed = items.iter().filter(|e| e.has_claim());
+    let repos: BTreeSet<&str> = claimed.map(|e| e.repo.as_str()).collect();
+    if repos.is_empty() {
+        return;
+    }
+    let count = |status: &RepoStatus| {
+        let mut status = status.clone();
+        if let Some(repo) = cfg
+            .repo
+            .get(&status.name)
+            .filter(|_| repos.contains(status.name.as_str()))
+        {
+            let own: Vec<_> = items.iter().filter(|e| e.repo == status.name).cloned().collect();
+            status.limit = in_flight_limit(repo, &own, |e| now.works_on(e));
+        }
+        status
+    };
+    snapshot.repos = snapshot.repos.iter().map(count).collect();
 }
 
 fn lane_machine(cfg: &Config, lane: &LaneInfo) -> RunsOn {

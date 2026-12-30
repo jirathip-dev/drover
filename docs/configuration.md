@@ -921,10 +921,11 @@ before giving an implementation a turn. At the default of two and one free slot,
 starts give the first waiting implementation priority for the next opportunity. Ticks with zero repair
 starts earn no credit. Uncontested work can use all available slots.
 
-The normal in-flight cap and recovery policy still apply. Tracked PRs count toward the cap, so a large
-import may temporarily leave no eligible new starts. Check `drover waiting` for the reason. To revert,
-set `finish_prs_first = false` and reload the configuration. Setting the bypass limit to zero also
-disables this ordering. Queue positions are preserved throughout.
+The normal in-flight cap and recovery policy still apply. Tracked PRs count toward the cap, except those of a
+claimed issue while no lane and no check of it runs. So a large import may temporarily leave no eligible
+new starts. Check `drover waiting` for the reason. To revert, set `finish_prs_first = false` and reload
+the configuration. Setting the bypass limit to zero also disables this ordering. Queue positions are
+preserved throughout.
 
 ## Review rounds
 

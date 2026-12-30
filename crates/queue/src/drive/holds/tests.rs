@@ -3,7 +3,7 @@ use crate::db::Store;
 use crate::drive::tests::StubWt;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
-use crate::model::{CheckRunInfo, CheckState, IssueStage, ProviderKind, QueueEntry};
+use crate::model::{CheckRunInfo, CheckState, InFlight, IssueStage, ProviderKind, QueueEntry};
 use crate::shed::FakeLaneRunner;
 use crate::test_support::{drive_demo, sample_entry};
 use crate::waiting::{explain, RepoFacts, WaitKind};
@@ -115,7 +115,7 @@ fn bug_358_a_green_check_alone_never_merges_and_the_owner_reads_why() -> Result<
             assert_eq!(rig.holds()?, 1, "said once, not at every drive");
             let facts = RepoFacts {
                 repo: "demo",
-                effective_cap: 1,
+                limit: InFlight::new(0, 1, 1, None),
                 ..RepoFacts::default()
             };
             let row = explain(&rig.entry()?, &facts).context("no row")?;

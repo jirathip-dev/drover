@@ -187,6 +187,11 @@ All notable changes to this project are documented here. The format follows
 - Drover's own conflict tests follow the `.gitattributes` of a repo, as the real merge does. Before, a file set to
   `merge=union` still counted as a conflict there. This needs Git 2.41 or newer; an older Git tests as before. This repo
   now sets it for `CHANGELOG.md`, so two PRs that each add an entry no longer cost a fix round (#486).
+- A claimed issue no longer takes a place under `max_in_flight` while no lane and no check of it runs, and it no longer
+  counts as a repeated failure for `auto_recovery`. Before, PRs that somebody else worked on could keep every new lane
+  from starting. When `auto_recovery` holds an issue, `drover waiting` and the status now name it with the issues that
+  keep failing (`recovery_issues`), and it is no longer blamed when only `max_in_flight` is full. An issue whose PR was
+  closed waits for a free place when the repo is over `max_in_flight` (#541).
 - A PR that says it does only part of its issue no longer closes it. With `Refs #N` or `Part of #N` in the body, and no
   `Fixes #N` or `Closes #N`, the issue stays open with a comment that the rest is still to do, and is not queued again by
   itself. This also holds for batches, owner merges and rethinks. See

@@ -23,6 +23,8 @@ pub struct Reservation {
     batch: bool,
     #[serde(default)]
     batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    members: Vec<u64>,
     #[serde(default)]
     since: Option<i64>,
 }
@@ -40,6 +42,7 @@ impl Reservation {
             runner: check.runner.name,
             batch: false,
             batch_id: None,
+            members: Vec::new(),
             since: Some(Store::now_ts()),
         }
     }
@@ -56,12 +59,20 @@ impl Reservation {
             runner: check.runner.name,
             batch: true,
             batch_id: Some(check.id.clone()),
+            members: check.members.iter().take(check.count).map(|m| m.issue).collect(),
             since: Some(Store::now_ts()),
         }
     }
 
     pub(in crate::drive) fn holds(&self, repo: &str, issue: u64) -> bool {
         !self.batch && self.repo == repo && self.issue == issue
+    }
+
+    pub(in crate::drive) fn covers(&self, repo: &str, issue: u64, batches: &[Batch]) -> bool {
+        let member = |b: &Batch| self.runs_batch(repo, b) && b.members.iter().any(|m| m.issue == issue);
+        self.holds(repo, issue)
+            || self.batch && self.repo == repo && self.members.contains(&issue)
+            || self.members.is_empty() && batches.iter().any(|b| b.repo == repo && member(b))
     }
 
     pub(in crate::drive) fn runs_batch(&self, repo: &str, batch: &Batch) -> bool {

@@ -24,8 +24,9 @@ fails. Read-only.
 One line per queued or in-flight issue: `<repo> #<n> <who>: <why> (<stage>, <age>) → <next command>`. `who` is
 `owner`, `drive`, `ci`, `reviewer` or `lane`. The first that applies wins: repo paused, parked, open owner ask,
 unmerged blocker (naming an unqueued one), a live review or work lane, a land hold, a held PR that needs a setting or an
-answer from the owner, conflict, checks pending, checks failing, then for issues not started yet the recovery-cut cap,
-the full in-flight cap, or "next in the queue".
+answer from the owner, conflict, checks pending, checks failing, then for issues not started yet the full in-flight cap,
+`auto_recovery` with the issues that keep failing, or "next in the queue". When the cap and `auto_recovery` both hold an
+issue, the line names both.
 It refuses to answer when shed can't list lanes, since it then can't tell a live lane from a gone one.
 
 ### A lane or check that cannot start

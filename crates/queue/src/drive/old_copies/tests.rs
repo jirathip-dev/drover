@@ -3,14 +3,14 @@ use crate::config::runners::{RunnerConfig, RunnerName};
 use crate::config::{Config, RepoConfig};
 use crate::db::Store;
 use crate::disk::old_copies::OldCopies;
-use crate::drive::{drive_repo_with_context, DriveTurn, Fleet, LaneAccounts, StoreAccess};
+use crate::drive::DriveTurn;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{CheckState, IssueStage};
 use crate::needs::{self, Need};
 use crate::scratch::ScratchDir;
 use crate::shed::{FakeLaneRunner, LaneRunner};
-use crate::test_support::{drive_demo, green_pr, sample_entry};
+use crate::test_support::{drive_demo, drive_turn, green_pr, sample_entry};
 use crate::worktree::manager::WorktreeManager;
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -165,24 +165,7 @@ fn bug_462_a_body_lane_starts_after_the_cleanup_also_when_the_check_runs_elsewhe
         store.queue_upsert(&entry)?;
         let mut turn = turn_on(runner, &cfg);
         for _ in 0..2 {
-            drive_repo_with_context(
-                "demo",
-                &cfg,
-                StoreAccess::Direct(&store),
-                &host,
-                &lanes,
-                &tree,
-                "daemon",
-                &[],
-                None,
-                LaneAccounts::default(),
-                &mut turn,
-                None,
-                &mut || None,
-                &mut Vec::new(),
-                None,
-                Fleet::default(),
-            )?;
+            drive_turn(&cfg, &store, &host, &lanes, &tree, &mut turn, None)?;
         }
         let mut seen = tree.seen();
         seen.sort();

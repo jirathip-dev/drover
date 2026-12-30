@@ -60,7 +60,7 @@ function renderHeader() {
   document.getElementById("repos").innerHTML = repos.map(r => `
     <span class="repo-chip">
       ${link(r.web_url, `<strong>${esc(r.name)}</strong>`)}
-      <span class="cap">${r.in_flight}/${r.effective_cap}${r.recovery_active ? " rec" : ""}</span>
+      <span class="cap">${r.in_flight}/${r.effective_cap}${r.recovery_active ? ` auto_recovery ${(r.recovery_issues || []).map(n => `#${n}`).join(", ")}` : ""}</span>
       ${r.paused ? `<span class="badge warn">paused</span>` : ""}
       ${r.open_asks ? `<span class="badge accent">${r.open_asks} ask</span>` : ""}
     </span>
