@@ -168,6 +168,27 @@ After three failed tries for a PR, Drover asks the owner once, naming the PR and
 with three new tries. An update made by Drover keeps the count; any other new commit starts it again. A
 [rule](configuration.md#answers-drover-may-give-itself) can allow one more try before you are asked.
 
+### An impl lane that ends without a PR
+
+An impl lane that finds that no PR is needed, or that none is possible now, ends its last message with one line:
+
+| Line | Meaning |
+|---|---|
+| `NO PR: blocked - <reason>` | Something the work needs is missing |
+| `NO PR: already done - <reason>` | The change is there already |
+| `NO PR: not a code problem - <reason>` | The cause is outside the repo |
+
+Drover then starts no other lane. It asks the owner at once, with the lane's last message in the question. Commits that are
+in the checkout stay there: Drover does not push them and opens no PR, unless the issue has an open PR. It never closes
+the issue by itself: if nothing is left to do, park the issue and close it on the host.
+
+A lane that ends without a PR and without such a line, for example after a crash, is tried again, after up to 5 minutes and
+at most `max_rounds` times. The last question holds what the last lane said. In both cases the next impl lane is told the
+last message of the one before.
+
+The `lane-ended` event has the reported kind in `no_pr` and the end of the last message in `tail`. Private names are masked
+there, in the question and in the next prompt, and secrets are taken out.
+
 Drover ignores curl configuration and refuses redirects. It saves the reviewed PR, branch, commit and
 target before sending a merge. If the response is lost, the next drive can confirm that exact merge
 from Anvil. A direct merge answer counts only when it names the same repo, PR, branch, target and commit.

@@ -1,7 +1,7 @@
 use super::super::liveness::backdate;
 use super::super::{acted, entry};
 use super::{commit, git, Rig, LANE};
-use crate::config::ProviderKind;
+use crate::config::{ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::RepoHost;
 use crate::model::{IssueStage, RETRY_IMPL_OPTION};
@@ -15,6 +15,8 @@ use shed_client::proto::{ErrorCode, Method, Reported, RpcError, RunParams};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod no_pr;
+
 struct Vm {
     rig: Rig,
     server: Server,
@@ -24,10 +26,14 @@ struct Vm {
 
 impl Vm {
     fn start(tag: &str) -> Result<Self> {
+        Self::start_with(tag, |_| {})
+    }
+
+    fn start_with(tag: &str, change: impl Fn(&mut RepoConfig)) -> Result<Self> {
         let server = cloud_server("cloud")?;
         let runner = Arc::new(ShedRunner::beside(&server));
         let fake = Arc::new(FakeLaneRunner::new());
-        let rig = Rig::on(tag, ProviderKind::Anvil, true, |_| {}, fake, runner)?;
+        let rig = Rig::on(tag, ProviderKind::Anvil, true, change, fake, runner)?;
         rig.queue("AC: notes")?;
         rig.tick()?;
         let cwd = server.with(|w| w.terminal(LANE).map(|t| t.cwd.clone()));
@@ -326,7 +332,7 @@ fn a_turn_that_failed_opens_no_pr_and_goes_on_here() -> Result<()> {
             vm.answers(UNSAVED)?;
             let done = vm.rig.tick()?;
             assert!(acted(&done, "was stopped before its work was done"), "{stop}: {done:?}");
-            vm.goes_on_here()?;
+            assert!(vm.goes_on_here()?.contains(text));
         }
     }
     Ok(())

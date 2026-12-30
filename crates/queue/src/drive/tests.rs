@@ -1687,7 +1687,7 @@ fn harvest_impl_or_fix_clears_retry_only_for_impl_with_open_pr() -> anyhow::Resu
             "t",
             &mut e,
             "l",
-            None,
+            &super::no_pr::Ending::default(),
             &mut snap,
             &[],
             3,

@@ -192,6 +192,10 @@ All notable changes to this project are documented here. The format follows
   event names the issue for each row of failures, and the next try waits 30 seconds, then up to 5 minutes. A checkout
   that a live lane still uses is a normal wait in `drover waiting`. See
   [a lane or check that cannot start](docs/operations.md#a-lane-or-check-that-cannot-start) (#360).
+- An impl lane that rightly stops without a PR is no longer started again up to `max_rounds` times. It ends with a line such
+  as `NO PR: blocked - <reason>`, and Drover asks the owner once, with that reason. After a crash the next lane is still
+  started, and it is told what the last one said. See
+  [an impl lane that ends without a PR](docs/operations.md#an-impl-lane-that-ends-without-a-pr) (#438).
 - A new lane, also of a scheduled job, no longer starts on an account that is at its limit. Drover takes the next account
   with headroom first. If there is none, no lane starts and `drover waiting` shows when the first limit ends, instead of a
   `drive-error` at every drive. See

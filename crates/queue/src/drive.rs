@@ -965,44 +965,6 @@ impl PrSnapshot<'_> {
     }
 }
 
-fn record_impl_no_pr(
-    repo_name: &str,
-    entry: &mut QueueEntry,
-    lane_name: &str,
-    ended_at: Option<i64>,
-    max_rounds: u32,
-    report: &mut DriveReport,
-) -> (Option<String>, Option<i64>) {
-    entry.workflow.impl_attempts = entry.workflow.impl_attempts.saturating_add(1);
-    let attempts = entry.workflow.impl_attempts;
-    let elapsed = entry
-        .workflow
-        .impl_started_at
-        .zip(ended_at)
-        .map(|(started, ended)| ended.min(entry.updated_at).saturating_sub(started));
-    entry.workflow.impl_started_at = None;
-    if attempts >= max_rounds {
-        entry.workflow.impl_retry_after = None;
-        let prompt = format!(
-            "{repo_name}#{} impl lane `{lane_name}` ended without opening a PR after {attempts} attempt(s) — how should we proceed?",
-            entry.issue
-        );
-        return (Some(prompt), None);
-    }
-    let backoff = impl_retry_backoff_secs(attempts, elapsed);
-    if let Some(delay) = backoff {
-        entry.workflow.impl_retry_after = Some(entry.updated_at.saturating_add(delay));
-        entry.waiting = Some(format!("impl retry backoff ({delay}s remaining)"));
-        report.actions.push(format!(
-            "{repo_name}#{}: impl lane {lane_name} ended without opening a PR (attempt {attempts}/{max_rounds}); backing off {delay}s",
-            entry.issue
-        ));
-    } else {
-        entry.workflow.impl_retry_after = None;
-    }
-    (None, backoff)
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "harvest helper updates store, entry, PR snapshot, report, and newly opened asks"
@@ -1013,7 +975,7 @@ fn harvest_impl_or_fix(
     actor: &str,
     entry: &mut QueueEntry,
     lane_name: &str,
-    ended_at: Option<i64>,
+    ending: &no_pr::Ending,
     pr_snapshot: &mut PrSnapshot<'_>,
     harvest_entries: &[QueueEntry],
     max_rounds: u32,
@@ -1023,10 +985,11 @@ fn harvest_impl_or_fix(
     let has_open_pr = pr_snapshot.has_open_pr_for_impl_harvest(entry, harvest_entries)?;
     let options = [RETRY_IMPL_OPTION.to_string(), PARK_OPTION.to_string()];
     let (prompt, backoff_secs) = if entry.stage == IssueStage::Impl && !has_open_pr {
-        record_impl_no_pr(repo_name, entry, lane_name, ended_at, max_rounds, report)
+        no_pr::record(repo_name, entry, lane_name, ending, max_rounds, report)
     } else {
         if entry.stage == IssueStage::Impl && has_open_pr {
             entry.workflow.clear_impl_retry();
+            no_pr::forget(entry);
             crate::records::cloud::forget_left(entry);
         }
         (None, None)
@@ -1051,6 +1014,8 @@ fn harvest_impl_or_fix(
             "has_open_pr": has_open_pr,
             "impl_attempts": entry.workflow.impl_attempts,
             "backoff_secs": backoff_secs,
+            "no_pr": ending.report,
+            "tail": (!has_open_pr).then_some(ending.said.as_str()).filter(|said| !said.is_empty()),
         }),
     );
     if let Some((ask, created)) =
@@ -1097,7 +1062,7 @@ fn harvest_missing_lane(
             actor,
             entry,
             lane_name,
-            None,
+            &no_pr::Ending::default(),
             pr_snapshot,
             harvest_entries,
             cfg.max_rounds,
@@ -2351,6 +2316,10 @@ pub fn drive_repo_with_context(
             } else {
                 Vec::new()
             };
+            let ending = no_pr::Ending {
+                at: impl_terminal_ts(lane),
+                ..no_pr::read(lanes, &lane_name, entry.stage, cfg, read.as_deref().ok())
+            };
             if entry.stage == IssueStage::Impl {
                 pr_snapshot.has_open_pr_for_impl_harvest(entry, &harvest_entries)?;
             }
@@ -2366,6 +2335,7 @@ pub fn drive_repo_with_context(
                 unclosed_lanes.push(lane_name);
                 continue;
             };
+            no_pr::remember(entry, &ending);
             if closing.settle(entry, &lane_name, &ended, &mut report, opened_asks)? {
                 continue;
             }
@@ -2425,7 +2395,9 @@ pub fn drive_repo_with_context(
                 HarvestKind::ImplOrFix => {
                     let push = lane_push::LanePush { ctx: &ctx, host, actor };
                     let cwd = Path::new(&lane.cwd);
-                    if push.harvest(entry, &lane_name, cwd, &mut pr_snapshot, &mut report, opened_asks)? {
+                    let declined = ending.report.is_some()
+                        && !pr_snapshot.has_open_pr_for_impl_harvest(entry, &harvest_entries)?;
+                    if !declined && push.harvest(entry, &lane_name, cwd, &mut pr_snapshot, &mut report, opened_asks)? {
                         continue;
                     }
                     harvest_impl_or_fix(
@@ -2434,7 +2406,7 @@ pub fn drive_repo_with_context(
                         actor,
                         entry,
                         &lane_name,
-                        impl_terminal_ts(lane),
+                        &ending,
                         &mut pr_snapshot,
                         &harvest_entries,
                         cfg.max_rounds,
@@ -3025,8 +2997,9 @@ pub fn drive_repo_with_context(
                 let bundle_note = crate::bundle::builder_note(&ctx, entry)?;
                 let part_howto = closing::part_howto(entry.issue, &bundle_note);
                 let notes = format!(
-                    "{}{}{bundle_note}{}",
+                    "{}{}{}{bundle_note}{}",
                     stage_notes_section(entry),
+                    no_pr::section(entry),
                     cloud::close::left_section(entry),
                     lane_push::leak_section(entry, cfg)
                 );
@@ -3035,8 +3008,8 @@ pub fn drive_repo_with_context(
                 let finish_turn = finish_turn(cfg);
                 let ask = |conventions: &str, how: &str| {
                     format!(
-                        "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conventions}{notes}\n{how}{part_howto}",
-                        entry.issue, cfg.integration
+                        "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conventions}{notes}\n{how}{part_howto}{}",
+                        entry.issue, cfg.integration, no_pr::HOWTO
                     )
                 };
                 let prompt = ask(
@@ -3848,6 +3821,7 @@ mod lane_push;
 mod lookup;
 pub mod machines;
 mod merge_turn;
+mod no_pr;
 mod old_copies;
 mod passing;
 mod pr_body;

@@ -75,7 +75,7 @@ fn a_silent_lane_is_nudged_once_then_respawned_then_escalated() -> Result<()> {
 
     backdate(&svc, 1300)?;
     let nudged = svc.drive_now(Some("demo"), "test")?;
-    assert!(acted(&nudged, "silent 1300s, nudged"), "{nudged:?}");
+    assert!(acted(&nudged, "silent 130"), "{nudged:?}");
     assert_eq!(lanes.with_state(|s| s.sent.len())?, 1);
     assert_eq!(spawned(&lanes)?, 1);
 

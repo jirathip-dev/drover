@@ -53,6 +53,8 @@ flowchart TD
 <!-- end of workflow diagram -->
 
 A lane that ends without a result starts again at the same step. If that keeps happening, Drover asks the owner.
+An impl lane that finds that no PR is needed or possible says so, and
+[Drover asks at once](operations.md#an-impl-lane-that-ends-without-a-pr).
 
 ## Step by step
 

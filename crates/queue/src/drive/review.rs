@@ -373,8 +373,12 @@ fn shorten(text: &str, max: usize) -> String {
     )
 }
 
+pub(super) fn safe_text(cfg: &RepoConfig, text: &str) -> String {
+    without_secrets(text).map_or_else(|| SECRET_TAIL.into(), |safe| cfg.scrub(&safe.text))
+}
+
 fn safe_event_text(cfg: &RepoConfig, review: &str) -> String {
-    without_secrets(review).map_or_else(|| SECRET_TAIL.into(), |safe| event_text(&cfg.scrub(&safe.text)))
+    event_text(&safe_text(cfg, review))
 }
 
 fn event_text(review: &str) -> String {
