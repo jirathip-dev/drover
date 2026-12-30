@@ -3,7 +3,8 @@ mod auth;
 pub use auth::{git_command, is_redirect, refusal};
 
 use crate::config::RepoConfig;
-use anyhow::{anyhow, bail, Context, Result};
+use crate::process::HostFault;
+use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -32,11 +33,12 @@ where
     let out = run(real_git().arg("-C").arg(dir).args(args))
         .with_context(|| format!("git {} in {}", args.join(" "), dir.display()))?;
     if !out.status.success() {
-        bail!(
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(HostFault::or_plain(format!(
             "git {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+            said.trim()
+        )));
     }
     Ok(out.stdout)
 }

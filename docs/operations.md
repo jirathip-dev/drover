@@ -129,6 +129,22 @@ Not taken back are a repeat of failed gates, a ratchet measurement, a batch chec
 are ended the same way and start over. If only the ratchet measurement was cut off, the result of the check before it still
 counts. On Linux, systemd by default ends everything in the unit, also after a crash, so checks start over there.
 
+### A check that the host breaks
+
+A disk or an open-file table that is full says nothing about the PR. When the check on this host ends for that reason,
+Drover records `checks-error`, posts no status, and starts no fix lane. This counts as a host error:
+
+- Gatekeeper itself stops with exit code 2 and its own `gatekeeper: ...` line names the problem. The same words in the
+  output of a gate do not count, because a test can print them.
+- Gatekeeper stops with exit code 2 without that line, and the disk has no room for it.
+- The ratchet part cannot read a file or start a command, or its git command names the problem.
+
+If a gate had failed before that, or the ratchet part refuses the PR for something it did measure, the check has failed as
+usual. A ratchet measure of your own that fails in its shell command is a failed measurement, whatever it prints.
+
+The check runs again after 1 minute, then after 2, 4 and 8. After five host errors in a row at one commit Drover asks you:
+free up the host, then answer `Run the check again`. A batch has [its own count](configuration.md#batches-of-reviewed-pull-requests).
+
 ## `drover amend <repo> <issue> "<line>" [--replace]`
 
 Only for a queued or in-flight issue. The line is added (or with `--replace`, set) as

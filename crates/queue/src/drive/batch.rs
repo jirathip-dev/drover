@@ -393,7 +393,7 @@ impl Guards<'_> {
                 body: &m.body,
             };
             let outcome = run_with_access(self.store, &pr, self.lab()?.as_deref_mut(), self.actor)?;
-            self.in_time()?;
+            self.in_time().and_then(|()| outcome.host_worked())?;
             left_out.extend(outcome.checks_alone().map(|why| (m.clone(), self.scrubbed(&why))));
         }
         self.tree.switch(self.cfg, &check.cwd, &check.head)?;

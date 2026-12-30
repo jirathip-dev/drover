@@ -26,6 +26,7 @@ use std::time::Duration;
 
 mod chained;
 mod handoff;
+mod host_error;
 mod planning;
 mod private;
 mod waiting;
@@ -72,6 +73,7 @@ row() {
     fake) seen='{"passed":false}' ;;
     cut) code=1; return 1 ;;
     lost) return 1 ;;
+    full) echo "gatekeeper: $gate.log: No space left on device (os error 28)" >&2; exit 2 ;;
   esac
   seen="{\"id\":\"$gate\",\"outcome\":$seen,\"log\":\"target/gatekeeper/$name.log\"}"
 }

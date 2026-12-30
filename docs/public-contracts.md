@@ -341,7 +341,7 @@ brand-new ask was inserted.
 
 - `WorktreeManager::run_checks` — Run `check_cmd` in `cwd` with `env` added. Whether it passed, and its output tail.
 
-- `WorktreeManager::run_checks_limited` — The same within `Bounds`: a time limit, and a `stop` that ends the command with `TERM` when it turns true. The error is then `Stopped`. The default ignores the bounds.
+- `WorktreeManager::run_checks_limited` — The same within `Bounds`: a time limit, and a `stop` that ends the command with `TERM` when it turns true. The error is then `Stopped`. The default ignores the bounds. The error is a `HostFault` when Gatekeeper itself exits with 2, names a full disk or open-file table, and had no failed gate before.
 
 - `WorktreeManager::confirm_base` — Makes sure `origin/<integration>` resolves in `cwd` before a command or the ratchet part
   compares with it, with one fetch if it does not. The lookups and the fetch together end at the limit of `Bounds`, or
@@ -412,6 +412,8 @@ Default: none, so the part applies its rules to no measured rows.
 
 ## [`crates/base/src/process.rs`](../crates/base/src/process.rs)
 
+- `is_host_fault` looks at the error codes `ENOSPC`, `EDQUOT`, `EMFILE` and `ENFILE` in the chain of an error, and at
+  `HostFault`. Text decides only for what git or Gatekeeper says about itself, never for the output of a check.
 - A check, a ratchet measure or another command that can be stopped gets `TERM` for its whole process group at a stop
   and at its time limit. A measure gets it also when nothing can stop it, as in a batch. The group has 30 seconds to end
   before `KILL`, even when its first process ends at once: a shell dies on `TERM` while the script it started still
@@ -574,6 +576,9 @@ Default: none, so the part applies its rules to no measured rows.
   leaves out. A failed review or second review adds one to `free` at once, and a fix round Drover starts at the same head
   moves it to `round`, so one failed review is never two rounds. A review or second review that ends without a verdict
   adds one to `free` under a claim, and to `round` otherwise. A round the owner grants moves back to `free`.
+  `granted` counts those alone, so `fix_rounds()` is what an ask shows. It misses rounds granted before the field existed.
+- `WorkflowState::host_errors` counts the host errors in a row at one PR head. A check result or an answered ask of Drover
+  clears it, and another head starts at one.
 - `ReviewRounds::fix` is the fix round a lane was last started for. When Drover stops that lane for a stall or to change
   its account, `interrupted` makes the next lane at the same head go on with the same round and reason, also in the last
   round. The respawn limit still ends repeated stalls. A new head, another stage or a claim ends this. A new holder of

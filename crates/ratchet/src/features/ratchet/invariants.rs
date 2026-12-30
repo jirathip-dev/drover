@@ -113,7 +113,7 @@ pub(crate) fn scan_law_gates_dir(root: &Path) -> Result<Vec<LawGate>> {
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let rel = format!("{gates}/{sub_rel}");
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(text) = crate::process::text_of(&path)? {
             if let Some(gate) = parse_law_gate(stem, &rel, &text) {
                 out.push(gate);
             }
@@ -272,11 +272,11 @@ pub fn scan_invariants(root: &Path, lang: Option<Lang>) -> Result<InvariantRepor
     for (rel, path) in walk_files(root)? {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
         if want_rust && ext == "rs" {
-            if let Ok(src) = std::fs::read_to_string(&path) {
+            if let Some(src) = crate::process::text_of(&path)? {
                 scan_rust_invariants(&rel, &src, &mut kani_proofs, &mut property_tests);
             }
         } else if want_ts && is_ts_ext(ext) {
-            if let Ok(src) = std::fs::read_to_string(&path) {
+            if let Some(src) = crate::process::text_of(&path)? {
                 scan_ts_invariants(&rel, &src, &mut property_tests);
             }
         }

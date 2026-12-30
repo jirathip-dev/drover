@@ -104,7 +104,8 @@ fn issue_439_a_check_without_a_base_is_an_error_and_no_failed_head() -> Result<(
         assert!(format!("{err:#}").contains("`origin/staging` is missing"), "{err:#}");
         assert!(rig.log().is_err(), "{name:?}: a gate ran");
         let store = StoreAccess::Direct(&rig.store);
-        assert!(check.marker().record_error(store, &format!("{err:#}"))?);
+        check.marker().record(&rig.cfg, store, &err, "test");
+        assert_eq!(rig.events("checks-error")?.len(), 1);
         let entry = saved(&rig)?;
         assert!(is_errored(&entry), "{:?}", entry.waiting);
         assert_eq!((entry.failed_heads.len(), entry.round), (0, 0));
@@ -209,7 +210,7 @@ fn a_remote_check_that_can_not_be_written_down_here_skips_no_runner() -> Result<
 
 fn errored_without_blame(rig: &Rig, check: &Check, err: &anyhow::Error) -> Result<()> {
     let store = StoreAccess::Direct(&rig.store);
-    assert!(check.marker().record_error(store, &format!("{err:#}"))?);
+    check.marker().record(&rig.cfg, store, err, "test");
     let entry = saved(rig)?;
     assert!(is_errored(&entry), "{:?}", entry.waiting);
     assert!(entry.workflow.runner_skips.is_empty() && entry.failed_heads.is_empty());

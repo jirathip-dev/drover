@@ -147,6 +147,9 @@ On macOS the jobs are LaunchAgent plists, on Linux `systemctl --user` units. `de
 `drover serve`, kept alive and logging to `serve.log` beside the state DB. `dev.drover.backup` runs
 `drover backup stream` when `[backup]` is set. A job file with other contents is kept unless you pass `--force`.
 
+launchd lets a job hold only 256 files open. `drover serve` raises that to 10,240 when it starts, or to the most the host
+allows, and its checks and lanes get the same limit. The job file does not set it, so `--force` does not lose it.
+
 GitHub `ci` compares a staging push with the previous tip from the push event, including every
 commit delivered together. A missing, unrelated or empty range runs the full regular checks, as
 does every main push. Pull requests use their base, head and body. The Actions summary names the

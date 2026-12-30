@@ -33,6 +33,7 @@ pub const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round
 pub const RETRY_MERGE_OPTION: &str = "Retry after fixing the checkout";
 pub const RETRY_IMPL_OPTION: &str = "Retry impl lane";
 pub const RETRY_BODY_OPTION: &str = "Try the PR body again";
+pub const RETRY_CHECK_OPTION: &str = "Run the check again";
 pub const BODY_ASK_KIND: &str = "pr-body-stuck";
 pub(crate) const ADOPT_PR_OPTION_PREFIX: &str = "Adopt PR #";
 pub const START_FRESH_PR_OPTION: &str = "Start fresh (new branch)";
@@ -219,7 +220,7 @@ impl IssueStage {
 }
 
 pub use agent_key::AgentKeyInfo;
-pub use checked::FailedInput;
+pub use checked::{FailedInput, HostErrors};
 pub use failed::{Failed, FailedCheck};
 pub use in_flight::{InFlight, CAP_WAIT};
 pub use lane::{LaneError, LaneInfo, LaneStep};
@@ -408,6 +409,9 @@ pub struct WorkflowState {
     pub checked_input: Option<FailedInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_check: Option<FailedCheck>,
+    /// Host errors in a row that kept the check of one PR head from a result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_errors: Option<HostErrors>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_gate: Option<BodyGate>,
     /// Check runners that could not finish this head's check, each left out until its time.

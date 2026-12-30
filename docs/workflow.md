@@ -142,7 +142,8 @@ one, the command that moves it. The limits and switches behind each step are in 
 - **Check runners** are the places an official check can run. The default is the Drover host alone. A repo can list
   other machines in order of preference, and each runner can be set to take more than one check at once. A check goes
   to the first runner in the list with a free slot. If a runner is unavailable or gives no verdict, the next one gets
-  the check. That is not a failed check and uses no fix round. If no runner is left, the issue waits. Batches are
+  the check. That is not a failed check and uses no fix round. If no runner is left, the issue waits. A check that
+  this host breaks, such as with a full disk, [runs again](operations.md#a-check-that-the-host-breaks). Batches are
   always checked on the Drover host, and none form while another machine is the repo's first choice.
   See [check runners](configuration.md#check-runners).
 - **A paused repo** starts nothing: no lanes, checks, reviews, merges or scheduled jobs. Lanes already running carry

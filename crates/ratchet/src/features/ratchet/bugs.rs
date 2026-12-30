@@ -437,11 +437,11 @@ pub fn scan_bugs(root: &Path, lang: Option<Lang>, fixed_bugs: Option<&BTreeSet<u
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
         if want_rust && ext == "rs" {
-            if let Ok(src) = std::fs::read_to_string(&path) {
+            if let Some(src) = crate::process::text_of(&path)? {
                 scan_rust_file(&rel, &src, &mut hits);
             }
         } else if want_ts && is_ts_ext(ext) {
-            if let Ok(src) = std::fs::read_to_string(&path) {
+            if let Some(src) = crate::process::text_of(&path)? {
                 scan_ts_file(&rel, &src, &mut hits);
             }
         }

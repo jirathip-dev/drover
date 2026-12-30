@@ -59,7 +59,7 @@ impl Kept {
             self.leave();
         }
         let out = ended?;
-        Ok(Some((out.status.success(), crate::worktree::output_tail(&out))))
+        crate::worktree::judge(&out).map(Some)
     }
 }
 

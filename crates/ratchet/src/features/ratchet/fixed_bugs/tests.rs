@@ -68,11 +68,8 @@ fn bug_273_a_count_from_before_the_import_is_measured_again() -> Result<()> {
                 ("speed-app".into(), metric("status-ms")),
             ]
             .into(),
-            values: [].into(),
             changed: vec!["src/main.rs".into()],
-            measured: Vec::new(),
-            broken: Vec::new(),
-            law_change: None,
+            ..FakeLab::default()
         };
         let pr = Pr {
             repo: REPO,

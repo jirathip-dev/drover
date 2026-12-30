@@ -2,8 +2,8 @@ use super::check::Lab;
 use super::measure::{self, Runner};
 use super::recipe::{self, Metric, Resolved, Tree};
 use crate::config::RepoConfig;
-use crate::process::Stop;
-use anyhow::{anyhow, bail, Context, Result};
+use crate::process::{is_host_fault, Stop};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -286,12 +286,11 @@ impl Lab for GitLab {
             return Ok(sha.clone());
         }
         let base = format!("origin/{}", self.integration);
-        if git(
+        if let Err(e) = git(
             &self.head,
             &["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")],
-        )
-        .is_err()
-        {
+        ) {
+            ensure!(!is_host_fault(&e), e);
             bail!(
                 "`{base}` is missing in {}: the PR's base can't be found until `git fetch origin {}` succeeds",
                 self.head.display(),

@@ -258,7 +258,7 @@ impl WorktreeManager for GitWorktreeManager {
         lease: Option<&std::fs::File>,
         bounds: &Bounds<'_>,
     ) -> Result<(bool, String)> {
-        crate::worktree::run_check_command_leased(cwd, check_cmd, env, lease, bounds)
+        super::gate_abort::run_check(cwd, check_cmd, env, lease, bounds)
     }
 
     fn confirm_base(&self, cfg: &RepoConfig, cwd: &Path, bounds: &Bounds<'_>) -> Result<()> {

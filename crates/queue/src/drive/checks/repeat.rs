@@ -4,8 +4,8 @@ use crate::db::StoreAccess;
 use crate::drive::fix_check::Report;
 use crate::drive::remote::{self, gate_passed, gates_to_repeat, one_gate, Plan, Repeat};
 use crate::model::Failed;
-use crate::process::{is_timeout, Clock, Limit};
-use anyhow::{anyhow, ensure, Result};
+use crate::process::{is_host_fault, is_timeout, Clock, Limit};
+use anyhow::{anyhow, ensure, Error, Result};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -47,6 +47,19 @@ struct Round {
 }
 
 impl Round {
+    fn of_gates(said: &[String], failed: Failed, repeat_all: bool) -> Self {
+        Self {
+            ok: failed.gates.is_empty(),
+            tail: said.join("\n"),
+            next: if repeat_all {
+                Next::AllAsked
+            } else {
+                Next::Gates(failed.gates.clone())
+            },
+            failed,
+        }
+    }
+
     fn unplanned(ok: bool, tail: String) -> Self {
         Self {
             ok,
@@ -62,6 +75,8 @@ pub(in crate::drive) struct Ended {
     pub tail: String,
     pub failed: Failed,
     pub clock: Option<Clock>,
+    /// The host fault that ended a repeat of a red round, which stays red.
+    pub cut: Option<Error>,
 }
 
 pub(in crate::drive) fn event(mut data: Value, repeat: &Repeat<'_>, cfg: &RepoConfig) -> Value {
@@ -113,18 +128,20 @@ impl Rounds<'_> {
     ) -> Result<Ended> {
         let plan = OnceCell::new();
         let mut round = self.once(first, only, clock.as_ref(), &plan)?;
+        let mut cut = None;
         for _ in 0..repeats {
             if round.ok {
                 break;
             }
             clock = self.limit.map(Clock::start);
-            let gates = self.next(round.next, only, clock.as_ref(), &plan)?;
-            (self.note)(&Repeat {
-                failed: &round.failed.gates,
-                gates: gates.as_deref().unwrap_or_default(),
-                tail: &round.tail,
-            })?;
-            round = self.once(None, gates.as_deref(), clock.as_ref(), &plan)?;
+            match self.again(&round, only, clock.as_ref(), &plan) {
+                Err(err) if is_host_fault(&err) => {
+                    round.tail = format!("{}\nThe repeat had no result: {err:#}", round.tail);
+                    cut = Some(err);
+                    break;
+                }
+                next => round = next?,
+            }
         }
         Ok(Ended {
             ok: round.ok,
@@ -134,7 +151,24 @@ impl Rounds<'_> {
                 tests: round.failed.tests,
             },
             clock,
+            cut,
         })
+    }
+
+    fn again(
+        &self,
+        red: &Round,
+        only: Option<&[String]>,
+        clock: Option<&Clock>,
+        plan: &OnceCell<Plan>,
+    ) -> Result<Round> {
+        let gates = self.next(&red.next, only, clock, plan)?;
+        (self.note)(&Repeat {
+            failed: &red.failed.gates,
+            gates: gates.as_deref().unwrap_or_default(),
+            tail: &red.tail,
+        })?;
+        self.once(None, gates.as_deref(), clock, plan)
     }
 
     fn ready(&self, clock: Option<&Clock>) -> Result<Option<Limit>> {
@@ -171,14 +205,14 @@ impl Rounds<'_> {
 
     fn next(
         &self,
-        next: Next,
+        next: &Next,
         asked: Option<&[String]>,
         clock: Option<&Clock>,
         known: &OnceCell<Plan>,
     ) -> Result<Option<Vec<String>>> {
         Ok(match next {
             Next::AllAsked => asked.map(<[String]>::to_vec),
-            Next::Gates(gates) => Some(gates),
+            Next::Gates(gates) => Some(gates.clone()),
             Next::FromReport => {
                 let plan = self.plan(clock, known)?;
                 plan.and_then(|plan| gates_to_repeat(self.cwd, plan)).ok().flatten()
@@ -196,6 +230,22 @@ impl Rounds<'_> {
         Ok((seen(), tail, report.failed(self.cfg)))
     }
 
+    fn whole(&self, first: Option<&First<'_>>, clock: Option<&Clock>) -> Result<Round> {
+        let run = first.map_or(self.run, |first| first.run);
+        let (report, left) = match first.and_then(|first| first.since) {
+            Some(since) => (Report::since(self.cwd, since), None),
+            None => (Report::before(self.cwd), self.ready(clock)?),
+        };
+        let (ok, tail) = run(self.command, left)?;
+        let narrow = !ok && report.came_back() && list_command(self.command).is_some();
+        Ok(Round {
+            ok,
+            tail,
+            failed: if ok { Failed::default() } else { report.failed(self.cfg) },
+            next: if narrow { Next::FromReport } else { Next::AllAsked },
+        })
+    }
+
     fn once(
         &self,
         first: Option<&First<'_>>,
@@ -204,19 +254,7 @@ impl Rounds<'_> {
         known: &OnceCell<Plan>,
     ) -> Result<Round> {
         let Some(gates) = only else {
-            let run = first.map_or(self.run, |first| first.run);
-            let (report, left) = match first.and_then(|first| first.since) {
-                Some(since) => (Report::since(self.cwd, since), None),
-                None => (Report::before(self.cwd), self.ready(clock)?),
-            };
-            let (ok, tail) = run(self.command, left)?;
-            let narrow = !ok && report.came_back() && list_command(self.command).is_some();
-            return Ok(Round {
-                ok,
-                tail,
-                failed: if ok { Failed::default() } else { report.failed(self.cfg) },
-                next: if narrow { Next::FromReport } else { Next::AllAsked },
-            });
+            return self.whole(first, clock);
         };
         if gates.is_empty() {
             return Ok(Round::unplanned(true, String::new()));
@@ -235,7 +273,15 @@ impl Rounds<'_> {
                 red.push(format!("{gate} did not run: a gate it runs after failed"));
                 continue;
             }
-            let (seen, tail, named) = self.alone(gate, plan, self.ready(clock)?)?;
+            let ran = self.ready(clock).and_then(|left| self.alone(gate, plan, left));
+            let (seen, tail, named) = match ran {
+                Err(err) if is_host_fault(&err) && !failed.is_empty() => {
+                    unclear = true;
+                    red.push(format!("{gate} had no result: {err:#}"));
+                    break;
+                }
+                ran => ran?,
+            };
             match seen {
                 Ok(true) => {
                     passed.push(tail);
@@ -250,18 +296,9 @@ impl Rounds<'_> {
             failed.push(gate.clone());
             tests.extend(named.tests);
         }
-        let ok = failed.is_empty();
-        let chained = failed.iter().any(|gate| plan.is_chained(gate));
-        Ok(Round {
-            ok,
-            tail: if ok { passed } else { red }.join("\n"),
-            next: if unclear || chained {
-                Next::AllAsked
-            } else {
-                Next::Gates(failed.clone())
-            },
-            failed: Failed { gates: failed, tests },
-        })
+        let said = if failed.is_empty() { passed } else { red };
+        let all = unclear || failed.iter().any(|gate| plan.is_chained(gate));
+        Ok(Round::of_gates(&said, Failed { gates: failed, tests }, all))
     }
 }
 

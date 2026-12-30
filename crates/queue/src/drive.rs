@@ -659,8 +659,7 @@ fn count_failed_lane_round(
             entry.add_free_round();
         }
         let ended = json!({"lane": lane_name, "stage": stage, "note": why, "claimed_by": entry.claimed_by});
-        let ended = ("lane-ended", ended);
-        store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[ended], actor))?;
+        store.with(|s| s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[("lane-ended", ended)], actor))?;
         return Ok(());
     }
     entry.round = entry.round.saturating_add(1);
@@ -672,9 +671,10 @@ fn count_failed_lane_round(
         ));
         return Ok(());
     }
+    let rounds = entry.fix_rounds();
     let prompt = format!(
-        "{}#{} {stage} lane `{lane_name}` ended without a result ({why}) after {} round(s) — how should we proceed?",
-        entry.repo, entry.issue, entry.round
+        "{}#{} {stage} lane `{lane_name}` ended without a result ({why}) after {rounds} round(s) — how should we proceed?",
+        entry.repo, entry.issue
     );
     if let Some(ask) = retry_ask::open(store, actor, entry, lane_name, &prompt, event, opened_asks)? {
         report.actions.push(format!(
@@ -2795,7 +2795,7 @@ pub fn drive_repo_with_context(
         let decide = |f: &IssueFacts| decide(f, can_start_new, &done_issues);
         let decided = ctx.decide_round(entry, &mut expected_pr, &mut facts, decide, actor, &mut report)?;
         let decided = stuck_merge::route(&facts, name_limit(decided, others, cfg, &report));
-        let decided = lane_push::fix_leak(&facts, decided);
+        let decided = lane_push::fix_leak(&facts, checks::host_error::route(&facts, decided));
         let decided = crate::bundle::limit_size(&ctx, worktrees, &facts, decided)?;
         let decided = crate::bundle::hold_closed(&ctx, host, entry.issue, decided)?;
         let decided = holds::explain(&ctx, host, &pr_snapshot.prs, &facts, decided, actor, &mut report)?;
@@ -3320,7 +3320,7 @@ pub fn drive_repo_with_context(
                     entry.clone_from(&check.entry);
                     let expected_pr = ExpectedPrState::from_entry(entry);
                     let marker = check.marker();
-                    let failed = |err: &anyhow::Error| marker.note(cfg, store, err);
+                    let failed = |err: &anyhow::Error| marker.record(cfg, store, err, actor);
                     let ran = check.run_inline(turn.slots.as_ref(), cfg, store, worktrees, actor);
                     match ran.inspect_err(failed)? {
                         checks::Ran::Done(result) => check

@@ -206,6 +206,13 @@ All notable changes to this project are documented here. The format follows
   `full_data` and pushes to a browser or phone show `***` for the names of every repo and say so. `drover move` to GitHub
   stops when the old slug holds such a name. See [private names in what Drover
   sends](docs/configuration.md#private-names-in-what-drover-sends) (#555).
+- A check that ends because this host is out of disk space or open files no longer counts as a failed check. Drover
+  records `checks-error`, blames no commit and starts no fix lane. It checks again after 1 minute and waits longer each
+  time. After five such errors in a row at one commit it asks you, and the ask names the problem. A gate or a ratchet
+  measurement that really failed still fails the check. `drover serve` now raises its own open-file limit, because
+  launchd starts it with 256. See [a check that the host breaks](docs/operations.md#a-check-that-the-host-breaks) (#288).
+- The ask after the last fix round counts the rounds you granted. It said 20 after 29 fix lanes. Rounds granted before
+  this version are not counted (#288).
 - An issue whose lane or checkout cannot be started no longer stops its whole repo. Before, the error ended the pass, so
   the issues behind it got no update, check, review or merge until it cleared. Now the pass goes on. One `drive-error`
   event names the issue for each row of failures, and the next try waits 30 seconds, then up to 5 minutes. A checkout

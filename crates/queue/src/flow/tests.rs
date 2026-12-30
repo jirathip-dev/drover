@@ -574,3 +574,22 @@ fn flow_never_merges_a_spike_or_a_spike_branch() {
     );
     assert!(!crate::dispatch::action_needs_slot(&FlowAction::SpawnSpike));
 }
+
+#[test]
+fn issue_288_the_ask_counts_the_rounds_the_owner_granted() {
+    let mut entry = sample_entry(7, IssueStage::Checking);
+    entry.round = 20;
+    for _ in 0..9 {
+        entry.grant_round();
+        entry.start_round(20, HEAD, "checks failed");
+    }
+    for mergeable in [true, false] {
+        let mut pr = green_pr(HEAD);
+        pr.mergeable = mergeable;
+        let mut facts = facts(entry.clone(), Some(pr), CheckState::Fail);
+        facts.max_rounds = 20;
+        let asked = format!("{:?}", decide(&facts, true, &HashSet::new()));
+        let words = ["EscalateAsk", "after 29 rounds"];
+        assert!(words.iter().all(|w| asked.contains(w)), "{asked}");
+    }
+}

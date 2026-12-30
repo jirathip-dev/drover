@@ -92,6 +92,7 @@ pub struct MergeTurn {
 
 impl WorkflowState {
     pub fn ask_answered(&mut self, kind: &str, answer: &str) {
+        self.host_errors = None;
         match kind {
             MERGE_ASK_KIND => self.merge_retry = None,
             BODY_ASK_KIND => self.body_gate = None,

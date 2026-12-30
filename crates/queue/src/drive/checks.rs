@@ -8,7 +8,7 @@ use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
 use crate::model::notes::record_findings;
 use crate::model::{AskRecord, Failed, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, SlotNeed};
-use crate::process::{is_timeout, unless_stopped, Clock, Left, Stopped, TimedOut};
+use crate::process::{is_host_fault, is_timeout, unless_stopped, Clock, Left, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
 use crate::worktree::BaseMissing;
 use anyhow::Result;
@@ -18,12 +18,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod here;
+pub(super) mod host_error;
 mod inline;
 mod lab;
 pub mod note;
 mod outdated;
 mod reservation;
 mod save;
+pub use host_error::ErrorMarker;
 pub use inline::{STARTED, TAKEN_BACK};
 pub(crate) use outdated::LOOK_EVERY;
 pub use outdated::{HeadWatch, Outdated, Settled, STALE};
@@ -195,23 +197,6 @@ pub struct Check {
     pub retry: bool,
     pub(crate) runner: Runner,
     pub(crate) kept: note::Kept,
-}
-
-pub struct ErrorMarker {
-    repo: String,
-    issue: u64,
-    expected: ExpectedPrState,
-}
-
-impl ErrorMarker {
-    pub fn record_error(&self, store: StoreAccess<'_>, error: &str) -> Result<bool> {
-        let reason = format!("{ERROR_WAIT}: {error}");
-        store.with(|s| s.queue_replace_check_wait(&self.repo, self.issue, &self.expected, RUNNING, &reason))
-    }
-
-    pub(super) fn note(&self, cfg: &RepoConfig, store: StoreAccess<'_>, error: &anyhow::Error) {
-        drop(self.record_error(store, &cfg.scrub(&format!("{error:#}"))));
-    }
 }
 
 pub struct ResultAtHead {
@@ -403,7 +388,7 @@ impl Check {
                 let confirm = || self.confirm_base(cfg, worktrees, Some(&clock), Some(&stop));
                 self.after_remote(cfg, store, worktrees, actor, pass, &tail, &confirm)
             }
-            Err(err) if is_timeout(&err) || err.is::<BaseMissing>() => Err(err),
+            Err(err) if is_timeout(&err) || err.is::<BaseMissing>() || is_host_fault(&err) => Err(err),
             Err(err) => {
                 let why = cfg.scrub(&format!("{:#}", unless_stopped(err)?));
                 Ok(Ran::Held(Held::NotRun(why.chars().take(300).collect())))
@@ -529,6 +514,7 @@ impl Check {
         entry.head_sha = Some(head.clone());
         entry.workflow.heavy_bypasses = 0;
         entry.workflow.forget_runners();
+        entry.workflow.host_errors = None;
         entry.waiting = if !ok {
             Some(desc.into())
         } else if law_waiting {
@@ -547,14 +533,6 @@ impl Check {
             .actions
             .push(format!("{}#{}: PR #{pr} {desc}{end}", entry.repo, entry.issue));
         Ok(())
-    }
-
-    pub fn marker(&self) -> ErrorMarker {
-        ErrorMarker {
-            repo: self.entry.repo.clone(),
-            issue: self.entry.issue,
-            expected: ExpectedPrState::from_entry(&self.entry),
-        }
     }
 
     fn failure(&self, cfg: &RepoConfig) -> crate::model::FailedInput {

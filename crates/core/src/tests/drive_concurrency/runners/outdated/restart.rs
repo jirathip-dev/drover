@@ -12,6 +12,7 @@ echo run >>CTL/log
 i=0
 while [ ! -e CTL/go ] && [ -d CTL ] && [ $i -lt 1200 ]; do i=$((i+1)); sleep 0.05; done
 echo "the check says $(cat CTL/exit)"
+[ ! -e CTL/says ] || cat CTL/says >&2
 mkdir -p target/gatekeeper
 echo '{"jobs":[{"gates":[{"id":"core/pin","outcome":{"failed":{"exit":1}}}]}]}' >target/gatekeeper/report.json
 echo done >>CTL/log
@@ -165,5 +166,32 @@ fn issue_430_a_restart_ends_the_check_of_an_old_head_before_it_checks_the_new_on
     next.wait_check_worker();
     assert_eq!(r.log()?, ["run", "cleaned", "run", "done"]);
     assert_eq!((r.state(&head)?, r.state(&new)?), (None, Some(CheckState::Pass)));
+    Ok(())
+}
+
+#[test]
+fn issue_288_a_kept_check_that_the_host_stopped_is_no_verdict_also_after_a_restart() -> Result<()> {
+    for restart in [false, true] {
+        let r = rig("restart-full", 2)?;
+        std::fs::write(
+            r.ctl.join("says"),
+            "gatekeeper: target: No space left on device (os error 28)",
+        )?;
+        let (issue, head) = r.pr("evidence")?;
+        let next = if restart {
+            drover_ends_during_the_check(&r, issue)?;
+            let next = r.restarted()?;
+            next.drive_daemon(None, "tick")?;
+            next
+        } else {
+            r.start()?;
+            r.svc.clone()
+        };
+        r.let_go("go")?;
+        next.wait_check_worker();
+        assert_eq!((r.log()?, r.state(&head)?), (vec!["run".into(), "done".into()], None));
+        assert!(r.waiting(issue)?.contains("the host broke (try 1 of 5)"), "{restart}");
+        assert_eq!(std::fs::read_dir(place(&r, issue))?.count(), 0);
+    }
     Ok(())
 }

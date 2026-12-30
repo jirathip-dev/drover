@@ -158,6 +158,9 @@ pub(super) fn settle(out: &mut Outcome) {
         out.refusals.clear();
     } else {
         out.open_counts.clear();
+        if only_counts && out.rejected_counts.is_none() && out.errors.only_of_the_host() {
+            out.refusals.clear();
+        }
         let said_no = out
             .rejected_counts
             .iter()

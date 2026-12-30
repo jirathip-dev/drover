@@ -147,13 +147,10 @@ impl DroverService {
 
     fn finish_check(&self, check: Check, cfg: &RepoConfig, actor: &str, held: &Claimed) -> bool {
         let marker = check.marker();
-        let (repo, issue) = (check.entry.repo.clone(), check.entry.issue);
         match self.complete_check(check, cfg, actor, held) {
             Ok(wake) => wake,
             Err(err) => {
-                let error = cfg.scrub(&format!("{err:#}"));
-                drop(marker.record_error(self.store_access(), &error));
-                drop(self.append_event(&repo, Some(issue), "checks-error", actor, &json!({"error": error})));
+                marker.record(cfg, self.store_access(), &err, actor);
                 false
             }
         }

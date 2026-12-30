@@ -52,6 +52,7 @@ impl Check {
         if lab.is_some_and(|l| l.must_measure) {
             return Ok(Ran::Held(Held::Here(pass)));
         }
+        outcome.host_worked()?;
         let (ok, tail) = with_ratchet(&outcome, tail.into());
         Ok(Self::done(cfg, ok, &tail, Failed::default(), Some(outcome), Some(pass)))
     }

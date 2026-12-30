@@ -15,7 +15,7 @@ pub(super) fn assess_law_change(
         Ok(Some(c)) => c,
         Ok(None) => return Ok(()),
         Err(e) => {
-            out.errors.push(format!("the PR's `[law]` gate list: {e:#}"));
+            out.errors.add("the PR's `[law]` gate list", &e);
             return Ok(());
         }
     };

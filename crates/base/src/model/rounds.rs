@@ -29,6 +29,9 @@ pub struct FixRound {
 pub struct ReviewRounds {
     /// Failed reviews without a fix round of Drover, claimed reviews without a verdict, and rounds the owner granted.
     pub free: u32,
+    /// The rounds in `free` that the owner granted.
+    #[serde(skip_serializing_if = "super::is_default")]
+    pub granted: u32,
     /// The head of the last failed review, until Drover starts a fix round or a review passes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unanswered: Option<String>,
@@ -41,6 +44,11 @@ impl QueueEntry {
     /// All rounds of the PR, also those `max_rounds` does not count.
     pub fn all_rounds(&self) -> u32 {
         self.round.saturating_add(self.workflow.review_rounds.free)
+    }
+
+    /// The fix rounds Drover spent on the PR, also those the owner granted.
+    pub fn fix_rounds(&self) -> u32 {
+        self.round.saturating_add(self.workflow.review_rounds.granted)
     }
 
     /// The number of the PR's next review, from 1.
@@ -133,6 +141,8 @@ impl QueueEntry {
         if self.round > 0 {
             self.round -= 1;
             self.add_free_round();
+            let rounds = &mut self.workflow.review_rounds;
+            rounds.granted = rounds.granted.saturating_add(1);
         }
     }
 
@@ -217,9 +227,10 @@ mod tests {
         assert_eq!((entry.round, entry.review_round()), (2, 5));
         entry.start_round(3, "aaa", "checks failed");
         assert_eq!((entry.round, entry.review_round()), (3, 5));
+        assert_eq!(entry.fix_rounds(), 4, "the failed review is none");
 
         entry.reset_rounds();
-        assert_eq!((entry.round, entry.review_round()), (0, 1));
+        assert_eq!((entry.round, entry.review_round(), entry.fix_rounds()), (0, 1, 0));
         Ok(())
     }
 

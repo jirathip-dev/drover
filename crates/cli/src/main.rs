@@ -9,6 +9,7 @@ mod heavy;
 mod held;
 mod key;
 mod promote;
+mod serve;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use drover_core::config::{Config, ProviderKind, RepoConfig};
@@ -1741,22 +1742,6 @@ enum TrustCmd {
 
 #[cold]
 #[inline(never)]
-fn run_serve(
-    svc: Arc<DroverService>,
-    addr: &str,
-    hooks_bind: Option<&str>,
-    drive_secs: u64,
-    ui_dir: Option<PathBuf>,
-) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("starting tokio runtime for `drover serve`")?;
-    rt.block_on(drover_server::serve_with_hooks(
-        svc, addr, hooks_bind, drive_secs, ui_dir,
-    ))
-}
-
 fn run_workflow(page: Option<&std::path::Path>) -> Result<()> {
     if let Some(path) = page {
         let text = std::fs::read_to_string(path)?;
@@ -2357,7 +2342,7 @@ fn main() -> Result<()> {
         } => {
             let addr = bind.unwrap_or(bind_default);
             heavy::warn_bypass(&svc.config_snapshot()?.heavy_bypass);
-            run_serve(svc, &addr, hooks_bind.as_deref(), drive_secs, ui_dir.or(ui_dir_default))?;
+            serve::run(svc, &addr, hooks_bind.as_deref(), drive_secs, ui_dir.or(ui_dir_default))?;
         }
         Cmd::Move {
             repo,

@@ -1,4 +1,5 @@
 use crate::config::Config;
+pub use crate::process::raise_open_files;
 use anyhow::{anyhow, Result};
 use farrier_service::{Env, Files, Job, Launchd, Log, ProcessType, Restart, Schedule, Service};
 use serde::Serialize;

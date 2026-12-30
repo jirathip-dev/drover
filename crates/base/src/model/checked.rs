@@ -31,3 +31,12 @@ impl FailedInput {
         self.body_digest == digest || self.refused.iter().any(|f| f == fingerprint)
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostErrors {
+    pub head: String,
+    pub tries: u32,
+    /// Unix timestamp (seconds) before which Drover does not run the check again.
+    pub retry_at: i64,
+    pub why: String,
+}

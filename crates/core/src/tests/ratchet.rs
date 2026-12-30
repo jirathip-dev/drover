@@ -63,25 +63,24 @@ impl WorktreeManager for RatchetWorktree {
         _cwd: &Path,
         _fixed_bugs: std::collections::BTreeSet<u64>,
     ) -> Option<Box<dyn Lab>> {
-        let (recipes, changed) = if self.law_change.is_some() {
-            (BTreeMap::new(), vec![".gatekeeper/gates/law-new.toml".into()])
-        } else {
-            let jobs = [
-                ("speed-app", SPEED),
-                ("speed-build", SPEED_BUILD),
-                ("invariants", PROOFS),
-            ];
-            let recipes = jobs.map(|(job, recipe)| (job.to_string(), recipe.to_string()));
-            let changed = self.values.contains_key("kani-proofs").then(|| "src/lib.rs".into());
-            (recipes.into(), changed.into_iter().collect())
-        };
+        if self.law_change.is_some() {
+            return Some(Box::new(FakeLab {
+                changed: vec![".gatekeeper/gates/law-new.toml".into()],
+                law_change: self.law_change.clone(),
+                ..FakeLab::default()
+            }));
+        }
+        let recipes = [
+            ("speed-app", SPEED),
+            ("speed-build", SPEED_BUILD),
+            ("invariants", PROOFS),
+        ];
+        let changed = self.values.contains_key("kani-proofs").then(|| "src/lib.rs".into());
         Some(Box::new(FakeLab {
-            recipes,
+            recipes: recipes.map(|(job, text)| (job.into(), text.into())).into(),
             values: self.values.clone(),
-            changed,
-            measured: vec![],
-            broken: vec![],
-            law_change: self.law_change.clone(),
+            changed: changed.into_iter().collect(),
+            ..FakeLab::default()
         }))
     }
 }

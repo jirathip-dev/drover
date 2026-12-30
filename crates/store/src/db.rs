@@ -1586,7 +1586,8 @@ impl Store {
         self.queue_edit_check_wait(repo, issue, expected_pr, from, |e| e.waiting = Some(to.to_string()))
     }
 
-    fn queue_edit_check_wait(
+    /// Edit an entry whose check waits as `from`. `false` if its stage, lane, wait or PR changed.
+    pub fn queue_edit_check_wait(
         &self,
         repo: &str,
         issue: u64,

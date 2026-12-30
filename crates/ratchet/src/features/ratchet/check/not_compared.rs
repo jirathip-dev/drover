@@ -16,15 +16,14 @@ pub struct NotCompared {
 impl Outcome {
     pub(crate) fn missed(&mut self, job: &str, what: &str, err: anyhow::Error) -> Result<()> {
         let err = unless_stopped(err)?;
-        let why = format!("{err:#}");
         if err.is::<BaseOnly>() {
             self.not_compared.push(NotCompared {
                 job: job.into(),
                 what: what.into(),
-                why,
+                why: format!("{err:#}"),
             });
         } else {
-            self.errors.push(format!("{job} {what}: {why}"));
+            self.errors.add_of_job(job, format!("{job} {what}"), &err);
         }
         Ok(())
     }

@@ -12,7 +12,7 @@ pub(crate) const MERGE_TRIES: u32 = 3;
 const REFUSED_SECS: i64 = 60;
 pub(crate) const UNCONFIRMED_SECS: i64 = 600;
 
-fn pause(first: i64, tries: u32) -> i64 {
+pub(super) fn pause(first: i64, tries: u32) -> i64 {
     first.saturating_mul(1_i64 << tries.saturating_sub(1).min(6))
 }
 

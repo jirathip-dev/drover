@@ -1,5 +1,5 @@
 use super::{budget, command, shown_value, Limits, Runner};
-use crate::process::unless_stopped;
+use crate::process::{is_host_fault, unless_stopped};
 use crate::ratchet::recipe::Metric;
 use anyhow::{anyhow, bail, Context, Error, Result};
 use std::path::Path;
@@ -28,8 +28,12 @@ impl std::fmt::Display for BaseOnly {
 }
 
 fn base_failed(err: Error, at_head: impl FnOnce() -> Result<()>) -> Error {
+    if is_host_fault(&err) {
+        return err;
+    }
     let both = |err: Error| match at_head().map_err(unless_stopped) {
         Ok(()) => err.context(BaseOnly),
+        Err(Ok(head)) if is_host_fault(&head) => head,
         Err(Ok(head)) => anyhow!("{err:#}; {head:#}"),
         Err(Err(stopped)) => stopped,
     };

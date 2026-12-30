@@ -45,6 +45,9 @@ impl Guards<'_> {
             return Ok(Some(Verdict::HostError(why)));
         }
         let ended = ended?;
+        if let Some(cut) = ended.cut {
+            return Err(cut);
+        }
         self.clock = ended.clock;
         Ok((!ended.ok).then(|| Verdict::Red(cfg.scrub(&ended.tail), ended.failed)))
     }
@@ -55,6 +58,7 @@ impl Guards<'_> {
         };
         let outcome = run_guards(lab.as_mut(), &self.check.base, &self.check.head)?;
         self.in_time()?;
+        outcome.host_worked()?;
         if !outcome.refusals.is_empty() {
             return Ok(Verdict::Red(self.cfg.scrub(&outcome.report()), Failed::default()));
         }

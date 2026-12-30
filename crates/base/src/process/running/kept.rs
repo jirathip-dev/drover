@@ -118,6 +118,12 @@ impl Running {
         })
     }
 
+    /// Fails if this host cannot write next to the output of a kept check, so that the end of that output may be lost.
+    pub fn room(&self) -> Result<()> {
+        let run = self.0.as_ref().context("nothing was kept")?;
+        std::fs::write(run.join("room"), [0; 4096]).context("writing next to the output of a check")
+    }
+
     /// Leaves the check and its files to the next Drover.
     pub fn leave(mut self) {
         self.0 = None;

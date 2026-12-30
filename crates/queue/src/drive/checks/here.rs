@@ -178,6 +178,7 @@ impl Check {
             let outcome = crate::ratchet::check::run_with_access(store, &self.part(), lab.as_deref_mut(), actor)?;
             go_on(stop.as_deref())?;
             clock.as_ref().map(Clock::left).transpose()?;
+            outcome.host_worked()?;
             (ok, tail) = with_ratchet(&outcome, tail);
             Some(outcome)
         } else {

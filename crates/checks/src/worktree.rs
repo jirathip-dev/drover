@@ -2,6 +2,7 @@ mod bare;
 pub mod batch_tree;
 mod bounds;
 mod checkout;
+mod gate_abort;
 pub mod hold;
 mod kept;
 mod landed;
@@ -23,6 +24,7 @@ pub use bare::{ensure_bare, BaseMissing, FETCH_BRANCHES};
 pub use bounds::Bounds;
 pub(crate) use checkout::checked_out_head;
 pub use checkout::{edited_files, is_dirty, merge_parent, Checkout};
+pub use gate_abort::judge;
 pub use kept::{output_tail, Keep};
 use landed::merge_tree;
 pub use landed::{Landing, NothingLeft};
@@ -489,13 +491,7 @@ pub(crate) fn run_check_command_code(
     lease: Option<&std::fs::File>,
     bounds: &Bounds<'_>,
 ) -> Result<(Option<i32>, String)> {
-    if let Some(ran) = bounds.keep.map(|keep| keep.run(cwd, check_cmd, env, lease, bounds)) {
-        return ran;
-    }
-    let mut check_env = env.clone();
-    let _scratch = drover_lanes::check_env::prepare(&mut check_env, cwd)?;
-    let (code, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease, bounds)?;
-    Ok((code, tail))
+    kept::run(cwd, check_cmd, env, lease, bounds).map(|(code, _, tail)| (code, tail))
 }
 
 fn run_shell_command(

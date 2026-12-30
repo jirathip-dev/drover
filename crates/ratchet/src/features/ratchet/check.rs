@@ -12,8 +12,10 @@ use crate::model::{AloneCode, ChecksAlone};
 use anyhow::Result;
 use std::cell::Cell;
 
+mod errors;
 mod laws;
 mod not_compared;
+use errors::Errors;
 pub use not_compared::NotCompared;
 
 /// A PR's base and head trees: what the part measures with. Tests use a fake.
@@ -52,7 +54,7 @@ pub struct Outcome {
     pub rows: Vec<RowAt>,
     pub refusals: Vec<Refusal>,
     /// Measurements that failed: they fail the part too.
-    pub errors: Vec<String>,
+    pub errors: Errors,
     pub not_compared: Vec<NotCompared>,
     /// `[law]` gate list change at this head, when any `[law]` gate was added or reworded.
     pub law_change: Option<LawListChange>,
@@ -80,19 +82,15 @@ impl Outcome {
             return Some(ChecksAlone::new(AloneCode::Ratchet, why));
         }
         if self.refusals.is_empty() {
-            return self.failed_measurement();
+            return (!self.errors.is_empty()).then(|| unmeasured(&self.errors));
         }
         let refused: Vec<String> = self.refusals.iter().map(ToString::to_string).collect();
         Some(ChecksAlone::new(AloneCode::Ratchet, refused.join("; ")))
     }
 
-    fn failed_measurement(&self) -> Option<ChecksAlone> {
-        (!self.errors.is_empty()).then(|| unmeasured(&self.errors))
-    }
-
     pub fn report(&self) -> String {
         let mut lines: Vec<String> = self.refusals.iter().map(ToString::to_string).collect();
-        lines.extend(self.errors.iter().map(|e| format!("ratchet: {e}")));
+        lines.extend(self.errors.lines().map(|e| format!("ratchet: {e}")));
         lines.extend(self.rows.iter().map(|r| {
             let row = &r.row;
             format!(
@@ -125,12 +123,12 @@ pub fn glob(pat: &str, path: &str) -> bool {
     go(pat.as_bytes(), path.as_bytes())
 }
 
-fn recipe_of(lab: &mut dyn Lab, job: &str, errors: &mut Vec<String>) -> Vec<Metric> {
+fn recipe_of(lab: &mut dyn Lab, job: &str, errors: &mut Errors) -> Vec<Metric> {
     match lab.resolve(job) {
         Ok(Resolved::Recipe { metrics, .. }) => metrics,
         Ok(Resolved::Skip(_)) => Vec::new(),
         Err(e) => {
-            errors.push(format!("{job}'s recipe at the base: {e:#}"));
+            errors.add_of_job(job, format!("{job}'s recipe at the base"), &e);
             Vec::new()
         }
     }
@@ -138,7 +136,7 @@ fn recipe_of(lab: &mut dyn Lab, job: &str, errors: &mut Vec<String>) -> Vec<Metr
 
 type Wanted = Vec<(String, Metric)>;
 
-fn wanted(lab: &mut dyn Lab, job: Option<&str>, linked_job: Option<&str>, errors: &mut Vec<String>) -> Wanted {
+fn wanted(lab: &mut dyn Lab, job: Option<&str>, linked_job: Option<&str>, errors: &mut Errors) -> Wanted {
     let mut jobs: Vec<String> = job.into_iter().map(String::from).collect();
     if let Some(j) = linked_job.filter(|j| !jobs.iter().any(|k| k == j)) {
         jobs.push(j.to_string());
@@ -147,16 +145,18 @@ fn wanted(lab: &mut dyn Lab, job: Option<&str>, linked_job: Option<&str>, errors
     for j in &jobs {
         out.extend(recipe_of(lab, j, errors).into_iter().map(|m| (j.clone(), m)));
     }
+    let mut unread = Errors::default();
     let guarded: Wanted = RATCHET_JOBS
         .iter()
         .filter(|j| !jobs.iter().any(|k| k == *j))
         .flat_map(|j| {
-            recipe_of(lab, j, &mut Vec::new())
+            recipe_of(lab, j, &mut unread)
                 .into_iter()
                 .filter(|m| m.guard == Guard::Pr)
                 .map(|m| ((*j).to_string(), m))
         })
         .collect();
+    errors.add_host_errors(unread);
     if guarded.is_empty() {
         return out;
     }
@@ -166,9 +166,7 @@ fn wanted(lab: &mut dyn Lab, job: Option<&str>, linked_job: Option<&str>, errors
                 .into_iter()
                 .filter(|(_, m)| changed.iter().any(|f| m.paths.iter().any(|p| glob(p, f)))),
         ),
-        Err(e) => errors.push(format!(
-            "the PR's changed files, for the `guard = \"pr\"` metrics: {e:#}"
-        )),
+        Err(e) => errors.add("the PR's changed files, for the `guard = \"pr\"` metrics", &e),
     }
     out
 }
@@ -205,7 +203,7 @@ fn measure_rows(
     let base_sha = match lab.base_sha() {
         Ok(sha) => sha,
         Err(e) => {
-            out.errors.push(format!("the PR's base: {e:#}"));
+            out.errors.add("the PR's base", &e);
             return Ok(());
         }
     };
@@ -276,8 +274,8 @@ fn scope(store: StoreAccess<'_>, pr: &Pr<'_>) -> Result<Scope> {
 
 const LAW_REASON: &str = "it changes the `[law]` gate list";
 
-fn unmeasured(errors: &[String]) -> ChecksAlone {
-    let why = format!("its ratchet part could not be measured: {}", errors.join("; "));
+fn unmeasured(errors: &Errors) -> ChecksAlone {
+    let why = format!("its ratchet part could not be measured: {}", errors.joined());
     ChecksAlone::new(AloneCode::Error, why)
 }
 
@@ -299,11 +297,11 @@ pub fn involvement(store: StoreAccess<'_>, pr: &Pr<'_>, lab: Option<&mut (dyn La
         Err(bad) => return ratchet(format!("its `Idea:` link does not count: {bad}")),
     }
     let Some(lab) = lab else { return Ok(Involvement::Free) };
-    let mut errors = Vec::new();
+    let mut errors = Errors::default();
     match lab.law_list_change() {
         Ok(None) => {}
         Ok(Some(_)) => return Ok(Involvement::Alone(ChecksAlone::new(AloneCode::Law, LAW_REASON))),
-        Err(e) => errors.push(format!("the PR's `[law]` gate list: {e:#}")),
+        Err(e) => errors.add("the PR's `[law]` gate list", &e),
     }
     let wanted = wanted(lab, None, None, &mut errors);
     Ok(if !errors.is_empty() {
@@ -318,7 +316,7 @@ pub fn involvement(store: StoreAccess<'_>, pr: &Pr<'_>, lab: Option<&mut (dyn La
 pub fn run_guards(lab: &mut (dyn Lab + 'static), base: &str, head: &str) -> Result<Outcome> {
     let mut out = Outcome::default();
     if let Err(e) = lab.compare_with(base) {
-        out.errors.push(format!("the batch base: {e:#}"));
+        out.errors.add("the batch base", &e);
         return Ok(out);
     }
     let wanted = wanted(lab, None, None, &mut out.errors);
@@ -392,7 +390,9 @@ pub fn run_with_access(
         out.refusals
             .extend(no_baseline(j, playbook.as_deref(), &out, pr.head_sha));
     }
-    out.ask_no_proof(job.as_ref().map(|(j, _)| j.as_str()));
+    let job = job.as_ref().map(|(j, _)| j.as_str());
+    out.ask_no_proof(job);
+    out.drop_unmeasured(job);
     lower_counts::settle(&mut out);
     Ok(out)
 }

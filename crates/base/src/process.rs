@@ -9,13 +9,17 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+mod fault;
 mod group;
 mod login;
+mod open_files;
 mod pipe;
 pub mod running;
 mod words;
 
+pub use fault::{is_host_fault, text_of, HostFault};
 pub use login::{login_shell, LOGIN, SAVED_ANSWERS};
+pub use open_files::raise_open_files;
 use pipe::Pipe;
 use rustix::process::Pid;
 pub use words::{last_words, Ends};

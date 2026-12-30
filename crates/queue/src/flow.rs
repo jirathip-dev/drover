@@ -346,10 +346,8 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             } else {
                 "review"
             };
-            let question = format!(
-                "{}#{} (PR #{}) failed {stage_name} after {} rounds — how should we proceed?",
-                e.repo, e.issue, pr.number, e.round
-            );
+            let failed = after_rounds(e, pr, &format!("failed {stage_name}"));
+            let question = format!("{failed} — how should we proceed?");
             fix_or_ask(facts, pr, format!("{stage_name} failed"), question)
         }
         Err(Refused::CiNotGreen) => FlowAction::RunChecks {
@@ -363,12 +361,16 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
 }
 
 fn checks_failed(facts: &IssueFacts, pr: &HostPr, reason: String) -> FlowAction {
-    let e = &facts.entry;
-    let question = format!(
-        "{}#{} (PR #{}) failed checks after {} rounds — how should we proceed?",
-        e.repo, e.issue, pr.number, e.round
-    );
-    fix_or_ask(facts, pr, reason, question)
+    let failed = after_rounds(&facts.entry, pr, "failed checks");
+    fix_or_ask(facts, pr, reason, format!("{failed} — how should we proceed?"))
+}
+
+fn after_rounds(e: &QueueEntry, pr: &HostPr, problem: &str) -> String {
+    let rounds = e.fix_rounds();
+    format!(
+        "{}#{} (PR #{}) {problem} after {rounds} rounds",
+        e.repo, e.issue, pr.number
+    )
 }
 
 fn spawn_fix(pr: &HostPr, next_round: u32, reason: String) -> FlowAction {
@@ -407,7 +409,7 @@ pub(crate) fn over_bundle_limit(
     let e = &facts.entry;
     let question = format!(
         "{}#{} (PR #{}) is a bundle that still changes {lines} lines after {} rounds, over `bundle_max_lines` ({max}). Raise that limit, take an issue out with `drover triage unbundle`, or choose below.",
-        e.repo, e.issue, pr.number, e.round
+        e.repo, e.issue, pr.number, e.fix_rounds()
     );
     fix_or_ask(facts, pr, reason, question)
 }
@@ -417,7 +419,7 @@ fn drop_taken_out(facts: &IssueFacts, pr: &HostPr, gone: &TakenOut) -> FlowActio
     let issues = crate::bundle::hashes(gone.issues.iter().copied());
     let question = format!(
         "{}#{} (PR #{}) still holds the change for {issues}, taken out of the bundle ({}), after {} rounds — how should we proceed?",
-        e.repo, e.issue, pr.number, gone.why, e.round
+        e.repo, e.issue, pr.number, gone.why, e.fix_rounds()
     );
     fix_or_ask(facts, pr, crate::bundle::left_note(&gone.issues, &gone.why), question)
 }
@@ -426,10 +428,7 @@ pub(crate) fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, p
     let e = &facts.entry;
     match next_fix(e, pr, facts.max_rounds) {
         RoundOutcome::Escalate => FlowAction::EscalateAsk {
-            question: format!(
-                "{}#{} (PR #{}) {problem} after {} rounds",
-                e.repo, e.issue, pr.number, e.round
-            ),
+            question: after_rounds(e, pr, problem),
             options: vec![REBASE_ROUND_OPTION.into(), PARK_OPTION.into()],
         },
         RoundOutcome::Fix { next_round } => spawn_fix(pr, next_round, reason),

@@ -11,6 +11,7 @@ use crate::shed::FakeLaneRunner;
 use crate::tests::finish;
 use crate::worktree::{Bounds, Checkout};
 use anyhow::{Context, Result};
+use drover_ratchet::test_support::FakeLab;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -144,24 +145,8 @@ impl WorktreeManager for Trees {
         if self.measure == Measure::Hangs {
             return self.git.ratchet_lab(cfg, cwd, bugs);
         }
-        let recipe = "[[metric]]
-name = \"wall\"
-unit = \"ms\"
-better = \"lower\"
-measure = \"true\"
-guard = \"pr\"
-paths = [\"**\"]
-";
-        (self.measure == Measure::Fake).then(|| -> Box<dyn Lab> {
-            Box::new(drover_ratchet::test_support::FakeLab {
-                recipes: [("speed-build".to_string(), recipe.to_string())].into(),
-                values: BTreeMap::new(),
-                changed: vec!["a.rs".into()],
-                measured: Vec::new(),
-                broken: Vec::new(),
-                law_change: None,
-            })
-        })
+        (self.measure == Measure::Fake)
+            .then(|| -> Box<dyn Lab> { Box::new(FakeLab::guards(&[("wall", 1.0, 1.0)], &[])) })
     }
 }
 

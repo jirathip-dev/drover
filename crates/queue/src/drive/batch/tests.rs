@@ -1,4 +1,5 @@
 mod bodies;
+mod host_error;
 mod waits;
 use super::form::tests::reviewed_at;
 use super::merging::{overdue, MERGE_LIMIT_SECS};
@@ -8,6 +9,7 @@ use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage};
+use crate::ratchet::check::Lab;
 use crate::records::batch::{Batch, Phase};
 use crate::scratch::ScratchDir;
 use crate::shed::FakeLaneRunner;
@@ -15,8 +17,9 @@ use crate::test_support::drive_demo;
 use crate::worktree::batch_tree::{BatchTree, CheckRun};
 use crate::worktree::manager::WorktreeManager;
 use anyhow::{anyhow, Result};
+use drover_ratchet::test_support::FakeLab;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst};
@@ -39,6 +42,7 @@ struct Tree {
     checks: AtomicUsize,
     base_takes_secs: AtomicI64,
     compared_with: Mutex<Vec<String>>,
+    lab: Mutex<Option<&'static [&'static str]>>,
 }
 
 impl WorktreeManager for Tree {
@@ -49,6 +53,10 @@ impl WorktreeManager for Tree {
     }
     fn batch_tree(&self) -> Option<&dyn BatchTree> {
         Some(self)
+    }
+    fn ratchet_lab(&self, _: &RepoConfig, _: &Path, _: BTreeSet<u64>) -> Option<Box<dyn Lab>> {
+        let broken = (*self.lab.lock().ok()?)?;
+        Some(Box::new(FakeLab::guards(&[("bugs-covered", 1.0, 1.0)], broken)))
     }
 }
 
@@ -129,6 +137,7 @@ impl Rig {
                 checks: AtomicUsize::new(0),
                 base_takes_secs: AtomicI64::new(0),
                 compared_with: Mutex::default(),
+                lab: Mutex::default(),
             },
             cfg: RepoConfig {
                 check_cmd: Some("gate".into()),
