@@ -538,9 +538,10 @@ their prompt.
   lane or check it waits for, with its process group. A manual `drover drive` does not wait: the check says `waiting until another full check on this host ends` and is tried again at
   the next drive.
 - **Ending one that hangs.** A turn has no time limit. If `drover waiting` says `process group 4321`, run
-  `kill -TERM -4321`, with the minus sign before the number. If it is still there after a minute, run
-  `kill -KILL -4321`. That ends this check only, and it counts as failed. A check that Drover started never shows the
-  process of Drover itself: `between two steps of Drover` means that nothing of it runs at the moment, so look again.
+  `kill -TERM -- -4321`, with the `--` and the minus sign before the number. Without the `--`, `kill` can fail on Linux.
+  If it is still there after a minute, run `kill -KILL -- -4321`. That ends this check only, and it counts as failed. A
+  check that Drover started never shows the process of Drover itself: `between two steps of Drover` means that nothing of
+  it runs at the moment, so look again.
 - **With [command limits](#command-limits-for-heavy-repos).** A full check takes its turn first and then its build slots.
 - **Restarts.** A check that goes on while Drover restarts keeps its turn, and the new Drover takes both back. If such a
   check has no turn, for example because an older Drover started it, it counts at once, even beside a lane that has the

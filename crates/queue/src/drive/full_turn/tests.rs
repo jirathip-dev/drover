@@ -161,9 +161,9 @@ fn issue_527_the_process_group_that_waiting_names_ends_the_official_check_and_no
             let group = group.and_then(|(_, group)| group.strip_suffix(')'));
             let group = group.with_context(|| told.clone())?;
             let ended = std::process::Command::new("kill")
-                .args(["-TERM", &format!("-{group}")])
+                .args(["-TERM", "--", &format!("-{group}")])
                 .status()?;
-            anyhow::ensure!(ended.success(), "kill -{group}");
+            anyhow::ensure!(ended.success(), "kill -TERM -- -{group}");
             Ok(())
         });
         let ran = run(&rig, &check, LONG, &|| false)?;
