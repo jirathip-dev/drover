@@ -7,7 +7,7 @@ use crate::check_runner::{Need, Offers, Runner, FELL_BACK, REST_HERE};
 use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
 use crate::model::notes::record_findings;
-use crate::model::{AskRecord, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, SlotNeed};
+use crate::model::{AskRecord, Failed, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, SlotNeed};
 use crate::process::{go_on, is_timeout, unless_stopped, Clock, Left, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
 use crate::worktree::BaseMissing;
@@ -217,7 +217,7 @@ impl ErrorMarker {
 pub struct ResultAtHead {
     ok: bool,
     tail: String,
-    failed_gates: Vec<String>,
+    failed: Failed,
     ratchet: Option<Outcome>,
     remote: Option<RemotePass>,
 }
@@ -286,11 +286,11 @@ fn failure_message(cfg: &RepoConfig, command: &str, tail: &str) -> String {
     format!("Check command `{command}` failed:\n```\n{}\n```", tail.trim())
 }
 
-pub(super) fn record_failure(entry: &mut QueueEntry, pr: u64, head: &str, message: &str, gates: &[String]) {
+pub(super) fn record_failure(entry: &mut QueueEntry, pr: u64, head: &str, message: &str, failed: &Failed) {
     record_failed_head(entry, head);
     record_findings(entry, Some(head), message);
     let round = entry.round;
-    entry.workflow.record_failed_check(pr, round, gates);
+    entry.workflow.record_failed_check(pr, round, failed);
 }
 
 impl Check {
@@ -415,7 +415,7 @@ impl Check {
         cfg: &RepoConfig,
         ok: bool,
         tail: &str,
-        failed_gates: Vec<String>,
+        failed: Failed,
         ratchet: Option<Outcome>,
         remote: Option<RemotePass>,
     ) -> Ran {
@@ -425,7 +425,7 @@ impl Check {
         Ran::Done(Box::new(ResultAtHead {
             ok,
             tail: cfg.scrub(&tail),
-            failed_gates,
+            failed,
             ratchet,
             remote,
         }))
@@ -498,7 +498,7 @@ impl Check {
         let ResultAtHead {
             ok,
             tail,
-            failed_gates,
+            failed,
             remote,
             ..
         } = result;
@@ -520,7 +520,7 @@ impl Check {
             entry.workflow.failed_check = None;
         } else {
             let message = failure_message(cfg, &command, &tail);
-            record_failure(&mut entry, pr, &head, &message, &failed_gates);
+            record_failure(&mut entry, pr, &head, &message, &failed);
         }
         entry.stage = IssueStage::Checking;
         entry.head_sha = Some(head.clone());
@@ -535,7 +535,7 @@ impl Check {
         };
         entry.updated_at = Store::now_ts();
         host.post_commit_status(&head, state, "drover/checks", desc)?;
-        let failed = (!ok).then_some(failed_gates.as_slice());
+        let failed = (!ok).then_some(failed.gates.as_slice());
         let data = verdict(pr, &head, &tail, runner.name, remote.as_ref(), failed);
         let kind = if ok { "checks-pass" } else { "checks-fail" };
         let saved = save::end_posted(store, &entry, expected, actor, (kind, data))?;

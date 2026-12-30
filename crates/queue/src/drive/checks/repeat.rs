@@ -3,10 +3,12 @@ use crate::config::RepoConfig;
 use crate::db::StoreAccess;
 use crate::drive::fix_check::Report;
 use crate::drive::remote::{self, gate_passed, gates_to_repeat, one_gate, Plan, Repeat};
+use crate::model::Failed;
 use crate::process::{is_timeout, Clock, Limit};
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -40,7 +42,7 @@ enum Next {
 struct Round {
     ok: bool,
     tail: String,
-    failed: Vec<String>,
+    failed: Failed,
     next: Next,
 }
 
@@ -49,7 +51,7 @@ impl Round {
         Self {
             ok,
             tail,
-            failed: Vec::new(),
+            failed: Failed::default(),
             next: Next::AllAsked,
         }
     }
@@ -58,7 +60,7 @@ impl Round {
 pub(in crate::drive) struct Ended {
     pub ok: bool,
     pub tail: String,
-    pub failed: Vec<String>,
+    pub failed: Failed,
     pub clock: Option<Clock>,
 }
 
@@ -118,7 +120,7 @@ impl Rounds<'_> {
             clock = self.limit.map(Clock::start);
             let gates = self.next(round.next, only, clock.as_ref(), &plan)?;
             (self.note)(&Repeat {
-                failed: &round.failed,
+                failed: &round.failed.gates,
                 gates: gates.as_deref().unwrap_or_default(),
                 tail: &round.tail,
             })?;
@@ -127,7 +129,10 @@ impl Rounds<'_> {
         Ok(Ended {
             ok: round.ok,
             tail: round.tail,
-            failed: shown(&round.failed, self.cfg),
+            failed: Failed {
+                gates: shown(&round.failed.gates, self.cfg),
+                tests: round.failed.tests,
+            },
             clock,
         })
     }
@@ -181,14 +186,14 @@ impl Rounds<'_> {
         })
     }
 
-    fn alone(&self, gate: &str, plan: &Plan, left: Option<Limit>) -> Result<(Result<bool>, String)> {
+    fn alone(&self, gate: &str, plan: &Plan, left: Option<Limit>) -> Result<(Result<bool>, String, Failed)> {
         let report = Report::before(self.cwd);
         let (ok, tail) = (self.run)(&one_gate(self.command, gate), left)?;
         let seen = || {
             ensure!(report.fresh, "an old report is in the way");
             gate_passed(self.cwd, plan, gate, ok)
         };
-        Ok((seen(), tail))
+        Ok((seen(), tail, report.failed(self.cfg)))
     }
 
     fn once(
@@ -209,7 +214,7 @@ impl Rounds<'_> {
             return Ok(Round {
                 ok,
                 tail,
-                failed: if ok { Vec::new() } else { report.failed_gates(self.cfg) },
+                failed: if ok { Failed::default() } else { report.failed(self.cfg) },
                 next: if narrow { Next::FromReport } else { Next::AllAsked },
             });
         };
@@ -223,14 +228,14 @@ impl Rounds<'_> {
                 return Ok(Round::unplanned(false, tail));
             }
         };
-        let (mut passed, mut red, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut passed, mut red, mut failed, mut tests) = (Vec::new(), Vec::new(), Vec::new(), BTreeMap::new());
         let mut unclear = false;
         for gate in gates {
             if plan.is_blocked(gate, &failed) {
                 red.push(format!("{gate} did not run: a gate it runs after failed"));
                 continue;
             }
-            let (seen, tail) = self.alone(gate, plan, self.ready(clock)?)?;
+            let (seen, tail, named) = self.alone(gate, plan, self.ready(clock)?)?;
             match seen {
                 Ok(true) => {
                     passed.push(tail);
@@ -243,6 +248,7 @@ impl Rounds<'_> {
                 }
             }
             failed.push(gate.clone());
+            tests.extend(named.tests);
         }
         let ok = failed.is_empty();
         let chained = failed.iter().any(|gate| plan.is_chained(gate));
@@ -254,7 +260,7 @@ impl Rounds<'_> {
             } else {
                 Next::Gates(failed.clone())
             },
-            failed,
+            failed: Failed { gates: failed, tests },
         })
     }
 }

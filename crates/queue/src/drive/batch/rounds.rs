@@ -1,5 +1,6 @@
 use super::{host_fault, Guards, Verdict};
 use crate::drive::checks::repeat::{event, Rounds};
+use crate::model::Failed;
 use crate::ratchet::check::run_guards;
 use crate::worktree::Bounds;
 use anyhow::{anyhow, Result};
@@ -53,7 +54,7 @@ impl Guards<'_> {
         let outcome = run_guards(lab.as_mut(), &self.check.base, &self.check.head)?;
         self.in_time()?;
         if !outcome.refusals.is_empty() {
-            return Ok(Verdict::Red(self.cfg.scrub(&outcome.report()), Vec::new()));
+            return Ok(Verdict::Red(self.cfg.scrub(&outcome.report()), Failed::default()));
         }
         let Some(why) = outcome.checks_alone() else {
             return Ok(Verdict::Green(outcome.notes().map(|note| lab.mask(&note)).collect()));

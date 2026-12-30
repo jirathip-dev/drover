@@ -459,17 +459,31 @@ repo can leave the full run to the official check:
 
 ```toml
 [repo.my-repo]
-light_fix_checks = true   # default false
+light_fix_checks = true             # default false
+whole_suite_gates = ["rust/test"]   # default none: gates that run the whole test suite
 ```
 
 A fix lane then runs, on the exact commit it pushed:
 
-1. Each gate that failed in the last official check, on its own.
+1. Each gate that failed in the last official check, on its own. Of a gate in `whole_suite_gates`, only the tests that
+   failed, by name.
 2. The core gates (`--pack core`), which take seconds and include `core/pr-body`.
 3. Tests related to its change, with the repo's own quick command if its instructions name one.
 
+**Gates that run the whole suite.** Such a gate can keep the host busy for many minutes, so list it in
+`whole_suite_gates`, by its Gatekeeper name. A fix lane is then not asked to run it on its own. For each such
+gate Drover takes up to 50 names of failed tests from the `failed:` and `flaky:` lines that Gatekeeper writes to the log of
+a gate that times each test, such as `rust/test`. A check on another machine sends these lines back. For a gate without
+such lines Drover has no names, and the lane is told to take them from the check's output or the gate's log. The official
+check still runs the gate itself. A gate that is not on the list is asked for whole when it fails. The list does nothing
+without `light_fix_checks`: Drover then collects no names.
+
+**No failed gate on record.** Without a readable Gatekeeper report Drover knows only the command that failed. The lane is
+then told to rerun a failing command from the findings, but never the full check or a gate in `whole_suite_gates`.
+
 **Two failed fix rounds in a row.** When the official check has failed on two fix rounds of the same PR with no pass
-in between, each later fix lane also runs the full check once, until the official check passes.
+in between, each later fix lane also runs the full check once, until the official check passes. That run includes the
+gates in `whole_suite_gates`.
 
 **What does not change.** `drover/checks` on the exact commit still decides the merge, and a lane's own check never
 counts for it. A repo whose `check_cmd` does not start with `./.gatekeeper/run check` or `gatekeeper check` keeps the

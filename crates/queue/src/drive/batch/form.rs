@@ -4,7 +4,7 @@ use crate::drive::{
     LaneInfo, PrSnapshot,
 };
 use crate::flow::{decide, FlowAction};
-use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, IssueStage, QueueEntry};
+use crate::model::{AloneCode, CheckState, ChecksAlone, Failed, HostPr, IssueStage, QueueEntry};
 use crate::ratchet::check::{Involvement, Pr};
 use crate::records::batch::{numbers, short, Batch, Member, Phase};
 use crate::records::part::PrText;
@@ -270,7 +270,7 @@ impl BatchCtx<'_> {
             merge_refused: None,
             merge_stale: None,
             tree_checked: false,
-            failed_gates: Vec::new(),
+            failed: Failed::default(),
             members: stack.members.clone(),
         };
         self.save_new(&batch, &stack)?;

@@ -613,7 +613,9 @@ Default: none, so the part applies its rules to no measured rows.
 - `QueueEntry::all_rounds` is `round` plus `free`, and is the `round` of an issue in the API's issue list. The next
   review's number, `QueueEntry::review_round`, is one more. Adopting a different PR starts both over.
 - `WorkflowState::failed_check` holds the gates the last official check of one PR failed and how many fix rounds in a row
-  failed it. A pass clears it, another PR starts over, and a round counts once however often its check is repeated.
+  failed it. Its `tests` holds, by gate, the failed tests of the gates in `whole_suite_gates`, and stays empty without
+  `light_fix_checks`. A gate whose log named no test has no entry. A pass clears it, another PR starts over, and a round
+  counts once however often its check is repeated.
 - `failed_gates` on `checks-fail` and `batch-checks-fail` comes from the Gatekeeper report of that run only. The old
   report is removed before each run. A missing or unreadable report, or a failure outside the gates such as a ratchet,
   gives an empty list and never changes the result.

@@ -16,7 +16,7 @@ use crate::check_runner::{Runner, WORKER_WAIT};
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
-use crate::model::{AloneCode, BatchMark, BatchPeer, BatchPlace, ChecksAlone, HostPr, IssueStage, QueueEntry};
+use crate::model::{AloneCode, BatchMark, BatchPeer, BatchPlace, ChecksAlone, Failed, HostPr, IssueStage, QueueEntry};
 use crate::process::{is_timeout, Clock, TimedOut};
 use crate::ratchet::check::{run_with_access, Lab, Pr};
 use crate::repo_ctx::RepoConventions;
@@ -144,7 +144,7 @@ pub struct BatchCheck {
 
 pub enum Verdict {
     Green(Vec<String>),
-    Red(String, Vec<String>),
+    Red(String, Failed),
     HostError(String),
     LeftOut(Vec<(Member, ChecksAlone)>),
 }
@@ -287,9 +287,9 @@ impl BatchCheck {
                         batch.measured = true;
                         batch.log.clone_from(&tail);
                         if let Some(fields) = data.as_object_mut() {
-                            fields.insert("failed_gates".into(), json!(failed));
+                            fields.insert("failed_gates".into(), json!(failed.gates));
                         }
-                        batch.failed_gates = failed;
+                        batch.failed = failed;
                         settled_check(&mut batch, s)?;
                         ("batch-checks-fail", "tail", json!(tail))
                     }
@@ -699,7 +699,7 @@ impl BatchCtx<'_> {
                 }
                 e.workflow.batch_mark = Some(BatchMark::culprit(&culprit.head, &id));
                 e.waiting = Some(format!("checks failed in batch {id}"));
-                record_failure(e, culprit.pr, &culprit.head, &findings, &batch.failed_gates);
+                record_failure(e, culprit.pr, &culprit.head, &findings, &batch.failed);
             })?;
             self.event(
                 s,

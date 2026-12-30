@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `whole_suite_gates` under `[repo.<name>]` lists the gates that run the whole test suite. When one fails and
+  `light_fix_checks` is on, the fix lane is told to run only the tests that failed, by name, and not the gate. A check on
+  another machine sends these names back. With `light_fix_checks` and no Gatekeeper report, the lane is told not to rerun
+  the full check, even if that is the command that failed. Empty by default. See
+  [light checks](docs/configuration.md#light-checks-in-fix-lanes) (#531).
 - `heavy_remote` under `[repo.<name>]` lets lanes send long commands, such as `nextest`, to a build machine of the
   `runners` tool through the existing wrappers. Such a command takes no build slot of this host. If no machine takes it, it
   waits for a slot and runs here, and `drover heavy status` says why. Only a copy of the files is sent, after a scan for

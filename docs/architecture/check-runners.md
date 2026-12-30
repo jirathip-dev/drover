@@ -104,7 +104,8 @@ hosts. The host was a parameter in 31 files, and a fault on a second host could 
 
 A check needs none of that. It takes a commit and returns a report. It holds no agent, credential, conversation or
 Drover state, and nothing depends on the machine afterwards: if it is lost, the check runs here. The `runners` tool owns
-the machines, transport and spend. Drover starts one process and reads three files.
+the machines, transport and spend. Drover starts one process and reads three files, and a fourth with the names
+of failed tests if the repo has [`whole_suite_gates`](../configuration.md#light-checks-in-fix-lanes) in force.
 
 Keep it that way. A change that gives a remote machine an agent, a Drover command or a token needs a new decision.
 [Cloud lanes](cloud-lanes.md) are that decision for agents. Check runners themselves are unchanged.

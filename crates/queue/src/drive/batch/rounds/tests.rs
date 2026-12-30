@@ -34,7 +34,7 @@ fn issue_440_a_batch_repeats_only_its_failed_gates_and_names_them() -> Result<()
         let store = StoreAccess::Direct(&rig.store);
         match check.run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO)? {
             Some(Verdict::Green(_)) => assert!(green),
-            Some(Verdict::Red(_, failed)) => assert_eq!((green, failed), (false, vec!["rust/test".to_string()])),
+            Some(Verdict::Red(_, failed)) => assert_eq!((green, failed.gates), (false, vec!["rust/test".to_string()])),
             _ => anyhow::bail!("no verdict"),
         }
         assert_eq!(rig.log()?, ["here all", "here rust/test"]);

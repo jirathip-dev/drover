@@ -58,7 +58,10 @@ if [ "$1" = list ]; then
   exit 0
 fi
 only='' last='' code=0
+mkdir -p target/gatekeeper
 row() {
+  name=$(echo "$gate" | tr / -)
+  [ ! -f "$ctl/$name.says" ] || tee "target/gatekeeper/$name.log" <"$ctl/$name.says"
   case "$1" in
     pass) seen='{"passed":{"slow":false}}' ;;
     red) seen='{"failed":{"exit":1}}' code=1; echo "$gate is red" ;;
@@ -70,7 +73,7 @@ row() {
     cut) code=1; return 1 ;;
     lost) return 1 ;;
   esac
-  seen="{\"id\":\"$gate\",\"outcome\":$seen}"
+  seen="{\"id\":\"$gate\",\"outcome\":$seen,\"log\":\"target/gatekeeper/$name.log\"}"
 }
 for word in "$@"; do
   [ "$last" != --gate ] || only=$word
@@ -90,20 +93,22 @@ for gate in core/hygiene core/pin rust/test swift/test; do
   [ "$gate" != "$sharded" ] || ! row "${says#*+}" || more=$seen
 done
 [ -z "$only" ] || [ "$only" = "$sharded" ] || sharded=''
-mkdir -p target/gatekeeper
 jobs >target/gatekeeper/report.json
 exit "$code"
 "#;
 
 const RUNNERS: &str = r#"#!/bin/sh
 while [ "$1" != -- ]; do
-  case "$1" in --status) status=$2 ;; --dir) dir=$2 ;; esac
+  case "$1" in --status) status=$2 ;; --dir) dir=$2 ;; --out) outs="${outs:-} $2 " ;; esac
   shift
 done
 shift
 cd "$dir" || exit 1
 MACHINE=boat "$@"
 code=$?
+for f in target/gatekeeper/*; do
+  case "$outs" in *" $f "*) ;; *) rm -rf "$f" ;; esac
+done
 echo "outcome=ran machine=boat exit=$code" >"$status"
 exit "$code"
 "#;
@@ -174,6 +179,11 @@ impl Rig {
 
     pub(in crate::drive) fn break_the_plan(&self, how: &str) -> Result<()> {
         Ok(std::fs::write(self.dir.join("broken"), how)?)
+    }
+
+    pub(in crate::drive) fn logs(&self, gate: &str, log: &str) -> Result<()> {
+        let says = format!("{}.says", gate.replace('/', "-"));
+        Ok(std::fs::write(self.dir.join(says), log)?)
     }
 
     fn shard(&self, gate: &str) -> Result<()> {

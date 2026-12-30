@@ -3,7 +3,7 @@ use super::{
 };
 use crate::host::fake::FakeHost;
 use crate::model::notes::record_findings;
-use crate::model::{HostPr, IssueStage, LandHold, QueueEntry, FLEET_SCOPE};
+use crate::model::{Failed, HostPr, IssueStage, LandHold, QueueEntry, FLEET_SCOPE};
 use crate::records::pr_match::match_pr_for_issue;
 use crate::rethink::FOLLOW_THROUGH_PENDING;
 use drover_store::test_support::queue_entry;
@@ -345,7 +345,7 @@ fn a_light_fix_check_names_the_failed_gates_and_leaves_the_full_run_out() {
     assert!(!unnamed.contains("--gate"), "{unnamed}");
 
     let gates = ["core/pr-body".to_string(), "rust/test".to_string()];
-    queued.workflow.record_failed_check(7, 1, &gates);
+    queued.workflow.record_failed_check(7, 1, &gates.to_vec().into());
     assert_eq!(light_handoff(wrapper, false, &queued), off, "setting off");
     let named = light_handoff(wrapper, true, &queued);
     for tool in ["core/pr-body", "rust/test"].map(|g| format!("{wrapper} --gate '{g}' --base origin/staging")) {
@@ -354,7 +354,7 @@ fn a_light_fix_check_names_the_failed_gates_and_leaves_the_full_run_out() {
     for light in [&unnamed, &named] {
         assert!(light.contains(&format!("{wrapper} --pack core --base origin/staging --pr-body {body}")));
         assert!(light.contains("Tests related to your change") && light.contains(super::FINISH_TURN));
-        assert!(!light.contains(&full), "{light}");
+        assert!(!light.contains(&full) && !light.contains("too heavy"), "{light}");
     }
     assert!(light_handoff("gatekeeper check", true, &queued).contains("HEAD) gatekeeper check --pack core"));
 }
@@ -362,9 +362,9 @@ fn a_light_fix_check_names_the_failed_gates_and_leaves_the_full_run_out() {
 #[test]
 fn bug_337_a_fix_lane_is_never_told_to_push_when_drover_pushes() {
     let wrapper = crate::needs::gatekeeper_check_cmd();
-    let mut queued = entry(IssueStage::Fix);
+    let (mut queued, failed) = (entry(IssueStage::Fix), vec!["core/pr-body".to_string()].into());
     for _ in 0..3 {
-        queued.workflow.record_failed_check(7, 1, &["core/pr-body".to_string()]);
+        queued.workflow.record_failed_check(7, 1, &failed);
         queued.workflow.start_fix_round();
     }
     for light in [false, true] {
@@ -405,14 +405,14 @@ fn the_full_check_returns_after_two_failed_fix_rounds_in_a_row() {
             queued.workflow.start_fix_round();
         }
         last = round;
-        queued.workflow.record_failed_check(7, round, &[]);
+        queued.workflow.record_failed_check(7, round, &Failed::default());
         assert_eq!(asks_full(&queued), full, "round {round}");
     }
     queued.workflow.start_fix_round();
-    queued.workflow.record_failed_check(8, 1, &[]);
+    queued.workflow.record_failed_check(8, 1, &Failed::default());
     assert!(!asks_full(&queued), "another PR's failures do not count");
     queued.workflow.start_fix_round();
-    queued.workflow.record_failed_check(7, 1, &[]);
+    queued.workflow.record_failed_check(7, 1, &Failed::default());
     assert!(!asks_full(&queued), "a new PR starts over");
 }
 

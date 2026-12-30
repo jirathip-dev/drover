@@ -1,5 +1,5 @@
 use crate::db::Store;
-use crate::model::{BatchState, PendingMerge};
+use crate::model::{BatchState, Failed, PendingMerge};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
@@ -55,8 +55,8 @@ pub struct Batch {
     pub log: String,
     #[serde(default)]
     pub measured: bool,
-    #[serde(default)]
-    pub failed_gates: Vec<String>,
+    #[serde(flatten)]
+    pub failed: Failed,
     pub pr: Option<u64>,
     pub errors: u32,
     pub retry_at: i64,
@@ -221,7 +221,7 @@ pub fn numbers(issues: impl Iterator<Item = u64>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{member_notes, Batch, Member, Phase, Step};
+    use super::{member_notes, Batch, Failed, Member, Phase, Step};
     use anyhow::{anyhow, Result};
 
     fn member(n: u64) -> Member {
@@ -260,7 +260,7 @@ mod tests {
             merge_refused: None,
             merge_stale: None,
             tree_checked: false,
-            failed_gates: vec![],
+            failed: Failed::default(),
         }
     }
 

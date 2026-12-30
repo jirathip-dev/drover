@@ -2,7 +2,7 @@ use super::{with_ratchet, Check, Held, Ran};
 use crate::config::RepoConfig;
 use crate::db::StoreAccess;
 use crate::drive::remote::ReadingLab;
-use crate::model::RemotePass;
+use crate::model::{Failed, RemotePass};
 use crate::process::{Clock, Stop};
 use crate::ratchet::check::Lab;
 use crate::worktree::{manager::WorktreeManager, Bounds};
@@ -53,7 +53,7 @@ impl Check {
             return Ok(Ran::Held(Held::Here(pass)));
         }
         let (ok, tail) = with_ratchet(&outcome, tail.into());
-        Ok(Self::done(cfg, ok, &tail, Vec::new(), Some(outcome), Some(pass)))
+        Ok(Self::done(cfg, ok, &tail, Failed::default(), Some(outcome), Some(pass)))
     }
 
     pub(super) fn lab(

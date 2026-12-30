@@ -2,6 +2,7 @@ mod agent_key;
 mod checked;
 mod claim;
 pub mod events;
+mod failed;
 mod in_flight;
 mod lane;
 mod machines;
@@ -221,6 +222,7 @@ impl IssueStage {
 
 pub use agent_key::AgentKeyInfo;
 pub use checked::FailedInput;
+pub use failed::{Failed, FailedCheck};
 pub use in_flight::{InFlight, CAP_WAIT};
 pub use lane::{LaneError, LaneInfo, LaneStep};
 pub use machines::{CheckRun, CheckSlots, Place, RunningCheck, RunsOn, SlotNeed};
@@ -499,14 +501,6 @@ pub struct WorkflowState {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FailedCheck {
-    pub pr: u64,
-    pub gates: Vec<String>,
-    pub fix_rounds: u32,
-    round_counted: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BodyGate {
     pub pr: u64,
@@ -583,17 +577,6 @@ impl WorkflowState {
         self.merge_retry = None;
         self.merge_turn = None;
         self.heavy_bypasses = 0;
-    }
-
-    pub fn record_failed_check(&mut self, pr: u64, round: u32, gates: &[String]) {
-        let mut failed = self.failed_check.take().filter(|f| f.pr == pr).unwrap_or_default();
-        failed.pr = pr;
-        failed.gates = gates.to_vec();
-        if round > 0 && !failed.round_counted {
-            failed.fix_rounds = failed.fix_rounds.saturating_add(1);
-            failed.round_counted = true;
-        }
-        self.failed_check = Some(failed);
     }
 
     pub fn body_gate_for(&mut self, pr: u64) -> &mut BodyGate {
