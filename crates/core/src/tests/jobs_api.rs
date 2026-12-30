@@ -348,15 +348,7 @@ fn jobs_status_reports_schedule_lanes_open_issue_skip_and_ratchet_metrics() -> R
     seed_speed_app_ratchet_events(&store, now)?;
     seed_other_ratchet_events(&store, now)?;
 
-    let live_lanes = vec![LaneInfo {
-        name: "drv-alpha-job-advisory".into(),
-        repo: Some("alpha".into()),
-        issue: Some(0),
-        role: Some("advisory".into()),
-        state: "working".into(),
-        cwd: "/tmp/alpha-advisory".into(),
-        ..LaneInfo::default()
-    }];
+    let live_lanes = vec![job_lane("alpha", "advisory")];
     let mut running_jobs = HashSet::new();
     running_jobs.insert(("alpha".to_string(), "hotspots".to_string()));
 
@@ -398,24 +390,11 @@ fn demo_test_service(
 fn single_job_test_service_with_worktree(
     wt: Arc<dyn crate::drive::WorktreeManager>,
 ) -> Result<(Arc<DroverService>, Arc<FakeLaneRunner>)> {
-    let mut jobs = BTreeMap::new();
-    for name in ["advisory", "audit"] {
-        jobs.insert(
-            name.to_string(),
-            ScheduledJobConfig {
-                kind: "agent".into(),
-                prompt: Some(format!("Run {name}")),
-                ..ScheduledJobConfig::default()
-            },
-        );
-    }
+    let jobs = ["advisory", "audit"].map(|name| (name.to_string(), agent_job(&format!("Run {name}"))));
     demo_test_service(
         RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: "example/demo".into(),
             max_job_lanes: 1,
-            job: jobs,
-            ..RepoConfig::default()
+            ..example_repo("demo", BTreeMap::from(jobs))
         },
         wt,
     )
@@ -543,26 +522,15 @@ impl crate::drive::WorktreeManager for GatedJobWorktree {
 fn gated_non_ratchet_service(
     wt: Arc<dyn crate::drive::WorktreeManager>,
 ) -> Result<(Arc<DroverService>, Arc<FakeLaneRunner>)> {
-    let mut jobs = BTreeMap::new();
-    for name in ["rethink", "hotspots", "setup"] {
-        jobs.insert(name.to_string(), job_off());
-    }
-    jobs.insert(
-        "lint".to_string(),
-        ScheduledJobConfig {
-            kind: "cmd".into(),
-            cmd: Some("true".into()),
-            ..ScheduledJobConfig::default()
-        },
-    );
+    let lint = ScheduledJobConfig {
+        kind: "cmd".into(),
+        ..cmd_job("true")
+    };
     demo_test_service(
         RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: "example/demo".into(),
             local_nightly: true,
             nightly_cmd: Some("true".into()),
-            job: jobs,
-            ..RepoConfig::default()
+            ..example_repo("demo", with_builtins_off("lint", lint))
         },
         wt,
     )
@@ -710,20 +678,7 @@ fn external_lane_race_during_manual_run_records_error_instead_of_silently_deferr
     let permit = svc
         .begin_single_job("demo", "audit", true, "http")
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    lanes.with_state(|s| {
-        s.lanes.insert(
-            "drv-demo-job-advisory".into(),
-            LaneInfo {
-                name: "drv-demo-job-advisory".into(),
-                repo: Some("demo".into()),
-                issue: Some(0),
-                role: Some("advisory".into()),
-                state: "working".into(),
-                cwd: "/tmp/job-advisory".into(),
-                ..LaneInfo::default()
-            },
-        );
-    })?;
+    add_job_lane(&lanes, job_lane("demo", "advisory"))?;
     let rep = permit.run()?;
     assert_eq!(rep.status, "error", "manual run must not silently defer: {rep:?}");
     let status = svc.list_jobs_status(Some("demo"))?;
@@ -781,32 +736,16 @@ fn harvest_race_service(
     runner: Arc<dyn LaneRunner>,
 ) -> Result<(Arc<DroverService>, crate::scratch::ScratchDir)> {
     let tmp = crate::scratch::ScratchDir::new(label)?;
-    let mut jobs = BTreeMap::new();
-    for name in ["rethink", "hotspots", "setup"] {
-        jobs.insert(name.to_string(), job_off());
-    }
-    jobs.insert(
-        "advisory".to_string(),
-        ScheduledJobConfig {
-            kind: "agent".into(),
-            interval_secs: Some(86_400),
-            prompt: Some("Audit advisories".into()),
-            ..ScheduledJobConfig::default()
-        },
-    );
-    let mut repos = BTreeMap::new();
-    repos.insert(
-        "demo".to_string(),
-        RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: "example/demo".into(),
-            max_job_lanes: 1,
-            job: jobs,
-            ..RepoConfig::default()
-        },
-    );
+    let advisory = ScheduledJobConfig {
+        interval_secs: Some(86_400),
+        ..agent_job("Audit advisories")
+    };
+    let demo = RepoConfig {
+        max_job_lanes: 1,
+        ..example_repo("demo", with_builtins_off("advisory", advisory))
+    };
     let cfg = Config {
-        repo: repos,
+        repo: BTreeMap::from([("demo".to_string(), demo)]),
         work_dir: tmp.to_path_buf(),
         derived_data_max_age_hours: 0,
         ..Config::default()
@@ -1069,14 +1008,7 @@ fn assert_older_failed_lane_ended_does_not_poison_newer_spawn() -> Result<()> {
     let cfg = status_fixture_config();
     let now = 1_800_000_000_i64;
     seed_newer_spawn_after_old_failure(&store, now)?;
-    let live = LaneInfo {
-        name: "drv-alpha-job-advisory".into(),
-        repo: Some("alpha".into()),
-        issue: Some(0),
-        role: Some("advisory".into()),
-        state: "working".into(),
-        ..LaneInfo::default()
-    };
+    let live = job_lane("alpha", "advisory");
     let running_adv = find_job(
         &jobs_status_at(
             &store,
@@ -1134,20 +1066,11 @@ fn agent_job_status_reports_nonzero_exit_and_stalled_termination_correlated_with
 }
 
 fn demo_config_with_job(name: &str, job: ScheduledJobConfig, local_nightly: bool) -> Config {
-    let mut cfg = Config::default();
-    let mut jobs = BTreeMap::new();
-    jobs.insert(name.to_string(), job);
-    cfg.repo.insert(
-        "demo".to_string(),
-        RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: "example/demo".into(),
-            local_nightly,
-            nightly_cmd: local_nightly.then(|| "true".into()),
-            job: jobs,
-            ..RepoConfig::default()
-        },
-    );
+    let mut cfg = demo_config_with_jobs(&[(name, job)]);
+    if let Some(demo) = cfg.repo.get_mut("demo") {
+        demo.local_nightly = local_nightly;
+        demo.nightly_cmd = local_nightly.then(|| "true".into());
+    }
     cfg
 }
 
@@ -1185,26 +1108,15 @@ fn assert_config_validate_rejects_reserved_jobs() -> Result<()> {
 }
 
 fn unvalidated_nightly_override_repo_config() -> RepoConfig {
-    let mut jobs = BTreeMap::new();
-    for name in ["rethink", "hotspots", "setup"] {
-        jobs.insert(name.to_string(), job_off());
-    }
-    jobs.insert(
-        "nightly".to_string(),
-        ScheduledJobConfig {
-            kind: "cmd".into(),
-            cmd: Some("false".into()),
-            ratchet: true,
-            ..ScheduledJobConfig::default()
-        },
-    );
+    let nightly = ScheduledJobConfig {
+        kind: "cmd".into(),
+        ratchet: true,
+        ..cmd_job("false")
+    };
     RepoConfig {
-        provider: ProviderKind::Forgejo,
-        slug: "example/demo".into(),
         local_nightly: true,
         nightly_cmd: Some("true".into()),
-        job: jobs,
-        ..RepoConfig::default()
+        ..example_repo("demo", with_builtins_off("nightly", nightly))
     }
 }
 
@@ -1338,39 +1250,13 @@ fn prepare_nonblocking_service(
     wt: Arc<dyn crate::drive::WorktreeManager>,
 ) -> Result<(Arc<DroverService>, Arc<FakeLaneRunner>, crate::scratch::ScratchDir)> {
     let tmp = crate::scratch::ScratchDir::new("prepare-nonblocking")?;
-    let mut alpha_jobs = BTreeMap::new();
-    for name in ["rethink", "hotspots", "setup"] {
-        alpha_jobs.insert(name.to_string(), job_off());
-    }
-    alpha_jobs.insert(
-        "advisory".to_string(),
-        ScheduledJobConfig {
-            kind: "agent".into(),
-            prompt: Some("Audit advisories".into()),
-            ..ScheduledJobConfig::default()
-        },
-    );
-    let mut repos = BTreeMap::new();
-    repos.insert(
-        "alpha".to_string(),
-        RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: "example/alpha".into(),
-            max_job_lanes: 1,
-            job: alpha_jobs,
-            ..RepoConfig::default()
-        },
-    );
-    repos.insert(
-        "beta".to_string(),
-        RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: "example/beta".into(),
-            ..RepoConfig::default()
-        },
-    );
+    let alpha = RepoConfig {
+        max_job_lanes: 1,
+        ..example_repo("alpha", with_builtins_off("advisory", agent_job("Audit advisories")))
+    };
+    let beta = example_repo("beta", BTreeMap::new());
     let cfg = Config {
-        repo: repos,
+        repo: BTreeMap::from([("alpha".to_string(), alpha), ("beta".to_string(), beta)]),
         work_dir: tmp.to_path_buf(),
         derived_data_max_age_hours: 0,
         ..Config::default()
@@ -1403,20 +1289,7 @@ fn agent_worktree_prepare_does_not_block_unrelated_drive_and_revalidates_before_
         .map_err(|e| anyhow::anyhow!("unrelated drive_now/housekeep stalled on agent prepare_job: {e}"))?;
     t_drive.join().map_err(|_| anyhow::anyhow!("t_drive panicked"))??;
 
-    lanes.with_state(|s| {
-        s.lanes.insert(
-            "drv-alpha-job-external".into(),
-            LaneInfo {
-                name: "drv-alpha-job-external".into(),
-                repo: Some("alpha".into()),
-                issue: Some(0),
-                role: Some("external".into()),
-                state: "working".into(),
-                cwd: "/tmp/job-external".into(),
-                ..LaneInfo::default()
-            },
-        );
-    })?;
+    add_job_lane(&lanes, job_lane("alpha", "external"))?;
     release_tx.send(())?;
 
     let rep = t_spawn.join().map_err(|_| anyhow::anyhow!("t_spawn panicked"))??;
@@ -1505,20 +1378,12 @@ fn single_job_permit_notifies_harvest_even_when_new_agent_spawns() -> Result<()>
 }
 
 fn demo_config_with_jobs(entries: &[(&str, ScheduledJobConfig)]) -> Config {
+    let jobs = entries
+        .iter()
+        .map(|(name, job)| ((*name).to_string(), job.clone()))
+        .collect();
     let mut cfg = Config::default();
-    let mut jobs = BTreeMap::new();
-    for (name, jcfg) in entries {
-        jobs.insert((*name).to_string(), jcfg.clone());
-    }
-    cfg.repo.insert(
-        "demo".to_string(),
-        RepoConfig {
-            provider: ProviderKind::Forgejo,
-            slug: "example/demo".into(),
-            job: jobs,
-            ..RepoConfig::default()
-        },
-    );
+    cfg.repo.insert("demo".to_string(), example_repo("demo", jobs));
     cfg
 }
 
@@ -1527,6 +1392,47 @@ pub(super) fn job_off() -> ScheduledJobConfig {
         enabled: false,
         ..ScheduledJobConfig::default()
     }
+}
+
+fn with_builtins_off(name: &str, job: ScheduledJobConfig) -> BTreeMap<String, ScheduledJobConfig> {
+    ["rethink", "hotspots", "setup"]
+        .map(|builtin| (builtin.to_string(), job_off()))
+        .into_iter()
+        .chain([(name.to_string(), job)])
+        .collect()
+}
+
+fn agent_job(prompt: &str) -> ScheduledJobConfig {
+    ScheduledJobConfig {
+        kind: "agent".into(),
+        prompt: Some(prompt.into()),
+        ..ScheduledJobConfig::default()
+    }
+}
+
+fn example_repo(name: &str, job: BTreeMap<String, ScheduledJobConfig>) -> RepoConfig {
+    RepoConfig {
+        provider: ProviderKind::Forgejo,
+        slug: format!("example/{name}"),
+        job,
+        ..RepoConfig::default()
+    }
+}
+
+fn job_lane(repo: &str, job: &str) -> LaneInfo {
+    LaneInfo {
+        name: format!("drv-{repo}-job-{job}"),
+        repo: Some(repo.into()),
+        issue: Some(0),
+        role: Some(job.into()),
+        state: "working".into(),
+        cwd: format!("/tmp/job-{job}"),
+        ..LaneInfo::default()
+    }
+}
+
+fn add_job_lane(lanes: &FakeLaneRunner, lane: LaneInfo) -> Result<()> {
+    lanes.with_state(|s| drop(s.lanes.insert(lane.name.clone(), lane)))
 }
 
 fn cmd_job(cmd: &str) -> ScheduledJobConfig {
@@ -1627,14 +1533,7 @@ fn housekeep_job_service(
     let mut cfg = demo_config_with_jobs(&[
         ("lint", cmd_job("true")),
         ("idle", cmd_job("true")),
-        (
-            "advisory",
-            ScheduledJobConfig {
-                kind: "agent".into(),
-                prompt: Some("review".into()),
-                ..ScheduledJobConfig::default()
-            },
-        ),
+        ("advisory", agent_job("review")),
     ]);
     cfg.work_dir = tmp.to_path_buf();
     let saw_clean_after_eviction = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2036,27 +1935,10 @@ fn cross_repo_colliding_lane_config(work_dir: std::path::PathBuf) -> Config {
         work_dir,
         ..Config::default()
     };
-    let mut repo_a = RepoConfig {
-        provider: ProviderKind::Forgejo,
-        slug: "example/a".into(),
-        ..RepoConfig::default()
-    };
-    repo_a.job.insert("b-job-c".into(), cmd_job("true"));
-    let mut repo_ajb = RepoConfig {
-        provider: ProviderKind::Forgejo,
-        slug: "example/a-job-b".into(),
-        ..RepoConfig::default()
-    };
-    repo_ajb.job.insert(
-        "c".into(),
-        ScheduledJobConfig {
-            kind: "agent".into(),
-            prompt: Some("review".into()),
-            ..ScheduledJobConfig::default()
-        },
-    );
-    cfg.repo.insert("a".into(), repo_a);
-    cfg.repo.insert("a-job-b".into(), repo_ajb);
+    for (repo, name, job) in [("a", "b-job-c", cmd_job("true")), ("a-job-b", "c", agent_job("review"))] {
+        let jobs = BTreeMap::from([(name.to_string(), job)]);
+        cfg.repo.insert(repo.into(), example_repo(repo, jobs));
+    }
     cfg
 }
 
@@ -2071,20 +1953,12 @@ fn lane_matches_job_distinguishes_cross_repo_colliding_lane_names() -> Result<()
     });
     let (svc, lanes) = test_service_with_cfg(cfg, wt)?;
 
-    lanes.with_state(|s| {
-        s.lanes.insert(
-            "drv-a-job-b-job-c".into(),
-            LaneInfo {
-                name: "drv-a-job-b-job-c".into(),
-                state: "running".into(),
-                cwd: tmp.join("a-job-b").join("job-c").display().to_string(),
-                repo: Some("a-job-b".into()),
-                issue: Some(0),
-                role: Some("c".into()),
-                ..LaneInfo::default()
-            },
-        );
-    })?;
+    let lane = LaneInfo {
+        state: "running".into(),
+        cwd: tmp.join("a-job-b").join("job-c").display().to_string(),
+        ..job_lane("a-job-b", "c")
+    };
+    add_job_lane(&lanes, lane)?;
 
     let statuses = svc.list_jobs_status(None)?;
     let job_ajb = find_job(&statuses, "a-job-b", "c")?;

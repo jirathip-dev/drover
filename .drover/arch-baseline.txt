@@ -18,7 +18,7 @@ crates/core/src/tests/drive_concurrency/runners.rs 1030
 crates/core/src/tests/external_prs.rs 1824
 crates/core/src/tests/heavy_slots.rs 1232
 crates/core/src/tests/housekeep.rs 1693
-crates/core/src/tests/jobs_api.rs 2113
+crates/core/src/tests/jobs_api.rs 1987
 crates/core/src/tests/liveness.rs 608
 crates/core/src/tests/pr_body_sync.rs 749
 crates/core/src/tests/ratchet.rs 1850
