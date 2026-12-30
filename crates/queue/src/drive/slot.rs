@@ -1,9 +1,10 @@
 use super::checks::{HeadWatch, Reservation, Watch, LOOK_EVERY};
+use super::LaneCtx;
 use crate::config::runners::{RunnerName, MAX_RUNNING};
 use crate::config::RepoConfig;
 use crate::lockfile::{self, LockGuard};
 use crate::model::RunningCheck;
-use crate::process::running;
+use crate::process::{go_on, running, Stopped};
 use anyhow::{anyhow, ensure, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -169,7 +170,7 @@ impl Slot {
 
     pub fn claim(self: &Arc<Self>, claim: Reservation, slots: usize) -> Result<Claimed> {
         let mut local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        ensure!(!self.stopping(), "check worker shutting down");
+        ensure!(!self.stopping(), Stopped);
         for place in (0..slots).map(|n| (claim.runner, n)) {
             if local.contains_key(&place) {
                 continue;
@@ -209,6 +210,16 @@ impl Slot {
             .unwrap_or_else(PoisonError::into_inner)
             .get(repo)
             .copied()
+    }
+}
+
+impl LaneCtx<'_> {
+    pub(super) fn stopping(&self) -> bool {
+        self.slots.as_ref().is_some_and(|slots| slots.stopping())
+    }
+
+    pub(super) fn go_on(&self) -> Result<()> {
+        go_on(Some(&|| self.stopping()))
     }
 }
 

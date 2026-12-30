@@ -5,6 +5,8 @@ mod kick;
 mod local_access;
 pub mod mcp;
 mod pets;
+mod shutdown;
+mod stream;
 mod timers;
 pub mod ui;
 
@@ -34,6 +36,7 @@ fn app_state(service: Arc<DroverService>, ui_dir: Option<std::path::PathBuf>) ->
         ui_dir,
         kicks: Arc::new(kick::Kicks::default()),
         job_watch_poll: api::DEFAULT_JOB_WATCH_POLL,
+        shutdown: shutdown::Shutdown::default(),
     }
 }
 
@@ -58,9 +61,8 @@ pub async fn serve_with_hooks(
     ui_dir: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let state = app_state(Arc::clone(&service), ui_dir);
-    let hooks_state = state.clone();
-    let (events_tx, kicks) = (state.events_tx.clone(), Arc::clone(&state.kicks));
-    let router = router_with_state(state);
+    let kicks = Arc::clone(&state.kicks);
+    let router = router_with_state(state.clone());
     let cfg = service.config_snapshot()?;
 
     if drive_interval_secs > 0 {
@@ -71,21 +73,22 @@ pub async fn serve_with_hooks(
     tokio::spawn(kick::drive_loop(
         Arc::clone(&service),
         kicks,
-        events_tx.clone(),
+        state.events_tx.clone(),
         (drive_interval_secs > 0).then(|| Duration::from_secs(drive_interval_secs)),
         Duration::from_millis(cfg.kick_debounce_ms),
+        state.shutdown.clone(),
     ));
 
     if drive_interval_secs > 0 {
-        timers::spawn_all(&service, &events_tx, &cfg);
+        timers::spawn_all(&state, &cfg);
     }
     if let Some(hb) = hooks_bind {
-        spawn_hooks_listener(hb, hooks_state).await?;
+        spawn_hooks_listener(hb, state.clone()).await?;
     }
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
-    let own = Arc::clone(&service);
+    let own = service;
     match tokio::task::spawn_blocking(move || own.announce_server(addr)).await? {
         Ok(true) => {}
         Ok(false) => {
@@ -94,46 +97,24 @@ pub async fn serve_with_hooks(
         Err(err) => eprintln!("other drover processes cannot find this server: {err:#}"),
     }
     eprintln!("drover listening on http://{addr}");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(service))
-        .await?;
-    Ok(())
+    shutdown::serve_until(shutdown::signal(), listener, router, &state, shutdown::CONNECTIONS_WAIT).await
 }
 
 async fn spawn_hooks_listener(hooks_bind: &str, hooks_state: AppState) -> Result<()> {
     let hooks_addr: SocketAddr = hooks_bind.parse()?;
     let hooks_listener = tokio::net::TcpListener::bind(hooks_addr).await?;
     eprintln!("drover hooks-only listener on http://{hooks_addr}");
+    let begun = hooks_state.shutdown.begun();
     let hooks_app = hooks_router_with_state(hooks_state);
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(hooks_listener, hooks_app).await {
+        if let Err(err) = axum::serve(hooks_listener, hooks_app)
+            .with_graceful_shutdown(begun)
+            .await
+        {
             eprintln!("drover hooks listener exited: {err}");
         }
     });
     Ok(())
-}
-
-async fn shutdown_signal(service: Arc<DroverService>) {
-    wait_for_shutdown().await;
-    drop(
-        tokio::task::spawn_blocking(move || {
-            service.drain_check_worker();
-            service.drain_apns();
-            service.drain_webhooks();
-        })
-        .await,
-    );
-}
-
-async fn wait_for_shutdown() {
-    #[cfg(unix)]
-    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        tokio::select! {
-            _ = term.recv() => return,
-            _ = tokio::signal::ctrl_c() => return,
-        }
-    }
-    drop(tokio::signal::ctrl_c().await);
 }
 
 #[cfg(test)]
@@ -2139,6 +2120,7 @@ mod tests {
             state.events_tx.clone(),
             None,
             Duration::from_millis(5),
+            state.shutdown.clone(),
         ));
         let app = router_with_state(state);
 

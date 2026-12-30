@@ -47,10 +47,10 @@ fn sync_with(
         !cfg.mirror.is_empty() && cfg.provider == ProviderKind::Anvil
     })?;
     let mut results = Vec::new();
-    for name in targets {
+    for name in targets.into_iter().take_while(|_| !svc.stopping()) {
         results.extend(sync_repo(svc, remote, &name, cfg_all.repo(&name)?, actor)?);
     }
-    for name in cfg_all.target_repos(repo)? {
+    for name in cfg_all.target_repos(repo)?.into_iter().take_while(|_| !svc.stopping()) {
         settle_asks(svc, &name, cfg_all.repo(&name)?)?;
     }
     Ok(results)

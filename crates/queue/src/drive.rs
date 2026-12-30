@@ -245,10 +245,6 @@ impl LaneCtx<'_> {
         }
     }
 
-    fn stopping(&self) -> bool {
-        self.slots.as_ref().is_some_and(|slots| slots.stopping())
-    }
-
     fn conventions_with(&self, host_tools: &str, cwd: &Path) -> String {
         format!(
             "{}{host_tools}{}",
@@ -353,30 +349,8 @@ impl LaneCtx<'_> {
         prepare_commit: impl FnOnce(&mut QueueEntry),
         make_event: impl FnOnce(&str) -> Option<(String, serde_json::Value)>,
     ) -> Result<Option<String>> {
-        if self.waits_for_room(entry, &req)? {
+        let Some(claimed) = self.claim_start(entry, &req, done_issues)? else {
             return Ok(None);
-        }
-        let Some(claim) = self.store.with(|s| {
-            s.queue_claim_spawn(
-                self.repo_name,
-                entry.issue,
-                req.expected_stage,
-                req.target_stage,
-                &req.expected_pr,
-                done_issues,
-            )
-        })?
-        else {
-            return Ok(None);
-        };
-        let stages = (req.target_stage, req.expected_stage);
-        let claimed = unused::Claimed {
-            issue: entry.issue,
-            stages,
-            claim,
-            role: req.role,
-            counted: req.expected_stage.is_in_flight() || entry.pr_number.is_some(),
-            actor: req.actor,
         };
         let started = self.spawn(
             entry,
@@ -2565,6 +2539,7 @@ pub fn drive_repo_with_context(
             });
             return Ok(None);
         }
+        ctx.go_on()?;
         let Some(issue) = remaining.pop_front() else { break };
         if turn.checking.iter().any(|c| c.holds(repo_name, issue)) {
             continue;

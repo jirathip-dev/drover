@@ -1,3 +1,4 @@
+use crate::shutdown::Shutdown;
 use drover_core::DroverService;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,19 +48,25 @@ pub(crate) async fn drive_loop(
     events_tx: broadcast::Sender<()>,
     fallback: Option<Duration>,
     debounce: Duration,
+    shutdown: Shutdown,
 ) {
     let mut interval = tokio::time::interval(fallback.unwrap_or(Duration::from_hours(1)));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let (target, actor) = tokio::select! {
-            _ = interval.tick(), if fallback.is_some() => {
-                drop(kicks.take());
-                (Some(Target::All), "daemon")
+        let next = async {
+            tokio::select! {
+                _ = interval.tick(), if fallback.is_some() => {
+                    drop(kicks.take());
+                    (Some(Target::All), "daemon")
+                }
+                () = kicks.notified() => {
+                    tokio::time::sleep(debounce).await;
+                    (kicks.take(), "kick")
+                }
             }
-            () = kicks.notified() => {
-                tokio::time::sleep(debounce).await;
-                (kicks.take(), "kick")
-            }
+        };
+        let Some((target, actor)) = shutdown.unless_begun(next).await else {
+            return;
         };
         let Some(target) = target else { continue };
         let svc = Arc::clone(&service);

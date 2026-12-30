@@ -2021,6 +2021,9 @@ impl DroverService {
         daemon: Option<&Arc<Self>>,
     ) -> Result<Vec<DriveReport>> {
         let drive_guard = self.drive_guard(daemon.map(|_| &self.maintenance))?;
+        if self.stopping() {
+            return Ok(Vec::new());
+        }
         self.refresh_config(actor)?;
         let (cfg_all, schedule) = self.scheduling_snapshot()?;
         if let Some(name) = repo {
@@ -2034,7 +2037,7 @@ impl DroverService {
         let mut reports = Vec::with_capacity(turns.len());
         let mut checks = VecDeque::new();
         let mut disk_wait = self.drive_disk_gate(&cfg_all, actor, drive_guard.is_some());
-        while !turns.is_empty() || !checks.is_empty() {
+        while !(self.stopping() || turns.is_empty() && checks.is_empty()) {
             if turns.is_empty() {
                 turns = std::mem::take(&mut checks);
                 schedule.order_checks(&mut turns);
@@ -2071,20 +2074,9 @@ impl DroverService {
                 Err(err) => self.record_drive_error(name, cfg, actor, &err),
             }
         }
-        self.finish_drive_selected(drive_guard.is_some(), disk_wait().as_deref());
-        if let Err(err) = self.note_progress(&cfg_all, listed_lanes.as_deref()) {
-            let detail = serde_json::json!({ "error": format!("{err:#}") });
-            drop(self.append_event("drover", None, "lane-progress-failed", actor, &detail));
-        }
-        self.announce_needs_you();
+        let locked = drive_guard.is_some();
+        self.finish_drive_selected(&cfg_all, listed_lanes.as_deref(), actor, locked, &mut disk_wait);
         Ok(reports)
-    }
-
-    fn finish_drive_selected(&self, has_guard: bool, low_disk: Option<&str>) {
-        if has_guard {
-            self.apns_warn_reserve(low_disk);
-        }
-        self.apns_refresh();
     }
 
     fn refresh_config(&self, actor: &str) -> Result<()> {
@@ -2125,12 +2117,6 @@ impl DroverService {
         }
         drop(crate::heavy::commands::remember_report(&cfg, Some(&report)));
         Ok(())
-    }
-
-    fn record_drive_error(&self, name: &str, cfg: &RepoConfig, actor: &str, error: &anyhow::Error) {
-        let detail = serde_json::json!({ "error": cfg.scrub(&format!("{error:#}")) });
-        drop(self.append_event(name, None, "drive-error", actor, &detail));
-        self.apns_warn(Warning::DriveError, name, true);
     }
 
     fn drive_disk_gate<'a>(
@@ -3150,6 +3136,9 @@ impl DroverService {
         shed_live_lanes: Option<&[String]>,
         max_job_lanes: usize,
     ) -> std::result::Result<(), String> {
+        if self.stopping() {
+            return Err("Drover is shutting down".into());
+        }
         let lane_name = crate::jobs::job_lane_name(repo, job);
         let Some(shed_live) = shed_live_lanes else {
             return match crate::ops::job_lane_wait(None, &lane_name, max_job_lanes) {

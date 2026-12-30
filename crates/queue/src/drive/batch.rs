@@ -19,7 +19,7 @@ use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
 use crate::model::{AloneCode, BatchMark, BatchPeer, BatchPlace, ChecksAlone, Failed, HostPr, IssueStage, QueueEntry};
-use crate::process::{is_timeout, Clock, TimedOut};
+use crate::process::{is_timeout, unless_stopped, Clock, TimedOut};
 use crate::ratchet::check::{run_with_access, Lab, Pr};
 use crate::repo_ctx::RepoConventions;
 use anyhow::{anyhow, ensure, Result};
@@ -588,7 +588,7 @@ impl BatchCtx<'_> {
         let claim = |s: &Arc<Slot>| s.claim(Reservation::batch(&check, self.cfg()), check.runner.settings.slots());
         let _held = match turn.slots.as_ref().map(claim).transpose() {
             Ok(held) => held,
-            Err(err) => return self.host_trouble(batch, &err).map(|()| false),
+            Err(err) => return self.host_trouble(batch, &unless_stopped(err)?).map(|()| false),
         };
         let store = self.lane.store;
         store.with(|s| self.event(s, None, "batch-checks-started", &check.event()))?;

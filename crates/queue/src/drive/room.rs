@@ -12,7 +12,8 @@ use crate::shed::provider_of;
 use crate::spike::SPIKE_ROLE;
 use anyhow::Result;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::BuildHasher;
 
 pub(super) type FullProviders = BTreeMap<String, String>;
 
@@ -119,6 +120,37 @@ impl LaneCtx<'_> {
                 .with(|s| s.queue_save_drive_wait(entry, req.expected_stage, &req.expected_pr, false, false))?;
         }
         Ok(true)
+    }
+
+    pub(super) fn claim_start<'r, S: BuildHasher>(
+        &self,
+        entry: &mut QueueEntry,
+        req: &SpawnRequest<'r>,
+        done_issues: &HashSet<u64, S>,
+    ) -> Result<Option<Claimed<'r>>> {
+        self.go_on()?;
+        if self.waits_for_room(entry, req)? {
+            return Ok(None);
+        }
+        let stages = (req.target_stage, req.expected_stage);
+        let claim = self.store.with(|s| {
+            s.queue_claim_spawn(
+                self.repo_name,
+                entry.issue,
+                req.expected_stage,
+                req.target_stage,
+                &req.expected_pr,
+                done_issues,
+            )
+        })?;
+        Ok(claim.map(|claim| Claimed {
+            issue: entry.issue,
+            stages,
+            claim,
+            role: req.role,
+            counted: req.expected_stage.is_in_flight() || entry.pr_number.is_some(),
+            actor: req.actor,
+        }))
     }
 
     fn hold_fallback(

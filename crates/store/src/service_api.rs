@@ -59,6 +59,7 @@ pub trait ServiceApi {
     fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord>;
     fn announce_ask(&self, ask: &AskRecord);
     fn kick(&self, repo: Option<&str>, reason: &str);
+    fn stopping(&self) -> bool;
     fn prepare_job_worktree(&self, repo: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf>;
 
     fn with_store_ro<R>(&self, f: impl FnOnce(&Store) -> R) -> Result<R> {

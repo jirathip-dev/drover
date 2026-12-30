@@ -44,7 +44,8 @@ is not, the push failed. If the mirror cannot be read, the push may have landed,
 that leaves three or more pushes in a row without a success, and fewer than three of them are real failures, the mirror
 is listed under `unreadable`.
 
-To follow changes, read the event stream `GET /api/v1/stream` and ask again after each `update` event. Asks answered
+To follow changes, read the event stream `GET /api/v1/stream` and ask again after each `update` event. The stream ends when
+the server shuts down: connect again until the next server answers. Asks answered
 over HTTP send one at once. Lanes, mirrors and changes made with the CLI show up with the next drive or mirror pass.
 To be called instead, add a [webhook](configuration.md#watch-what-needs-you) for `needs_you.opened` and `needs_you.cleared`.
 

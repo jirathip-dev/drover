@@ -99,6 +99,9 @@ impl ServiceApi for TestService {
     }
     fn announce_ask(&self, _: &AskRecord) {}
     fn kick(&self, _: Option<&str>, _: &str) {}
+    fn stopping(&self) -> bool {
+        false
+    }
     fn prepare_job_worktree(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
         bail!("not an outbound call")
     }

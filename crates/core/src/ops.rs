@@ -10,7 +10,7 @@ use crate::jobs::{is_builtin_job, is_ratchet_job_skipped_event, job_lane_name, N
 use crate::liveness::{fingerprint, finish_job_lane, format_job_tail, job_lane_stalled};
 use crate::mirror_watch::nightly::{self, RemoteNightly};
 use crate::model::{EventRecord, LaneInfo};
-use crate::ratchet::recipe::Better;
+use crate::ratchet::{job::all_ratchet_jobs, recipe::Better};
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
 pub use crate::shed::HeldWorktree;
@@ -1505,7 +1505,7 @@ pub(crate) fn list_due_ratchet_jobs(
         if rcfg.paused && !force {
             continue;
         }
-        for (jname, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
+        for (jname, jcfg) in all_ratchet_jobs(rcfg) {
             if jcfg.enabled && svc.with_store_ro(|s| ratchet_job_is_due(s, &name, &jname, jcfg.interval(), force))? {
                 due.push((name.clone(), jname));
             }
@@ -1534,9 +1534,9 @@ pub(crate) fn run_due_ratchet_jobs(
         .ratchets
         .targets(&cfg_all, repo, |rcfg| !rcfg.paused || force)?;
     let mut reports = Vec::new();
-    for name in targets {
+    for name in targets.into_iter().take_while(|_| !svc.stopping()) {
         let rcfg = cfg_all.repo(&name)?;
-        for (jname, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
+        for (jname, jcfg) in all_ratchet_jobs(rcfg).into_iter().take_while(|_| !svc.stopping()) {
             if jcfg.enabled && svc.with_store_ro(|s| ratchet_job_is_due(s, &name, &jname, jcfg.interval(), force))? {
                 let Some(_running) = svc.try_reserve_running_job(&name, &jname) else {
                     reports.push(deferred_already_running(&name, &jname));
@@ -1564,7 +1564,7 @@ pub(crate) fn run_due_non_ratchet_jobs(
     drop(svc.harvest_job_lanes_now(actor));
 
     let mut reports = Vec::new();
-    for name in targets {
+    for name in targets.into_iter().take_while(|_| !svc.stopping()) {
         let rcfg = cfg_all.repo(&name)?;
         let noop_harvest = |_: &[String]| {};
         let ctx = JobRunCtx {
@@ -1807,8 +1807,8 @@ struct JobRunCtx<'a> {
 
 impl JobRunCtx<'_> {
     fn is_due(&self, job: &str, interval: u64, force: bool) -> Result<bool> {
-        self.svc
-            .with_store_ro(|s| job_is_due(s, self.name, job, interval, force))
+        let due = |s: &Store| job_is_due(s, self.name, job, interval, force);
+        Ok(!self.svc.stopping() && self.svc.with_store_ro(due)?)
     }
 
     fn run_reserved(

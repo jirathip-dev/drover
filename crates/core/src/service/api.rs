@@ -110,6 +110,10 @@ impl ServiceApi for DroverService {
         Self::kick(self, repo, reason);
     }
 
+    fn stopping(&self) -> bool {
+        Self::stopping(self)
+    }
+
     fn prepare_job_worktree(&self, repo: &str, cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
         Self::prepare_job_worktree(self, repo, cfg, job)
     }

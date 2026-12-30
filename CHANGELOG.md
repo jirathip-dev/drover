@@ -189,6 +189,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `drover serve` stops driving as soon as it is told to end. No new drive, timer job, check or lane starts, and a running
+  drive stops before its next repo, issue or lane, without a `drive-error`. `GET /api/v1/stream` ends at once and other
+  open connections get three seconds, so an open dashboard no longer keeps the old server alive. See
+  [when the server ends](docs/operations.md#when-the-server-ends) (#513).
 - A changed PR text now ends its running check after about a minute, like a new commit does. Before, the check ran to its end and
   its result was thrown away. The `checks-stale` event says why in `reason`, the issue no longer shows `checks running`
   after it, and Drover does not repeat a failed check whose result can no longer count (#512).

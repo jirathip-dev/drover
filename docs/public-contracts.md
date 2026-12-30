@@ -1188,6 +1188,19 @@ Strictly match an OPEN same-repo PR to an issue:
 - Scratch paths stay short on macOS: test servers append their own paths, and Darwin limits a Unix socket
   path to 103 bytes.
 
+## [`crates/core/src/service/ci.rs`](../crates/core/src/service/ci.rs)
+
+### `begin_shutdown`
+
+- It only sets a flag and returns at once. It cannot be undone in the same process.
+- A drive asked for afterwards returns no reports, and one that is running returns the reports of the repos it finished.
+  Neither is an error.
+- A refused check or lane gives the error `Stopped`. A drive that ends with it records no `drive-error` and raises no
+  warning. Any other error is still recorded, also during a shutdown.
+- An agent job refused at its last look for a free slot is `deferred`, or `error` when it was started by hand.
+- `drain_check_worker` begins the shutdown too, and then waits until each running check has ended or was left for the next
+  Drover.
+
 ## [`crates/core/src/service.rs`](../crates/core/src/service.rs)
 
 **`DroverService::read_store`**

@@ -7,6 +7,9 @@ use crate::drive::checks::{
 };
 use crate::drive::slot::{Claimed, Place};
 use crate::lockfile::{self, LockGuard, Mode};
+use crate::model::LaneInfo;
+use crate::process::Stopped;
+use crate::records::apns::Warning;
 use anyhow::{ensure, Result};
 use serde_json::json;
 use std::cell::RefCell;
@@ -41,11 +44,51 @@ impl DroverService {
             .transpose()
     }
 
+    /// Start no more drives, scheduled jobs, checks or lanes. A drive that is running stops before its next repo, issue or lane, without a `drive-error`.
+    pub fn begin_shutdown(&self) {
+        self.ci.shutting_down.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.ci.stopping()
+    }
+
     /// Stop taking daemon CI work, end remote checks, leave a kept local check running for the next Drover, and drain the local worker before tearing down the runtime.
     pub fn drain_check_worker(&self) {
-        let local = self.ci.running.lock().unwrap_or_else(PoisonError::into_inner);
-        self.ci.shutting_down.store(true, Ordering::Release);
-        self.wait_idle(local);
+        self.begin_shutdown();
+        self.wait_idle(self.ci.running.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    pub(super) fn record_drive_error(&self, name: &str, cfg: &RepoConfig, actor: &str, error: &anyhow::Error) {
+        if error.is::<Stopped>() {
+            return;
+        }
+        let detail = json!({ "error": cfg.scrub(&format!("{error:#}")) });
+        drop(self.append_event(name, None, "drive-error", actor, &detail));
+        self.apns_warn(Warning::DriveError, name, true);
+    }
+
+    pub(super) fn finish_drive_selected(
+        &self,
+        cfg: &Config,
+        lanes: Option<&[LaneInfo]>,
+        actor: &str,
+        locked: bool,
+        disk_wait: &mut dyn FnMut() -> Option<String>,
+    ) {
+        if self.stopping() {
+            return;
+        }
+        let low_disk = disk_wait();
+        if locked {
+            self.apns_warn_reserve(low_disk.as_deref());
+        }
+        self.apns_refresh();
+        if let Err(err) = self.note_progress(cfg, lanes) {
+            let detail = json!({ "error": format!("{err:#}") });
+            drop(self.append_event("drover", None, "lane-progress-failed", actor, &detail));
+        }
+        self.announce_needs_you();
     }
 
     fn wait_idle(&self, local: std::sync::MutexGuard<'_, BTreeMap<Place, Reservation>>) {

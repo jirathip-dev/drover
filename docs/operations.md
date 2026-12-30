@@ -145,6 +145,20 @@ usual. A ratchet measure of your own that fails in its shell command is a failed
 The check runs again after 1 minute, then after 2, 4 and 8. After five host errors in a row at one commit Drover asks you:
 free up the host, then answer `Run the check again`. A batch has [its own count](configuration.md#batches-of-reviewed-pull-requests).
 
+## When the server ends
+
+On `SIGTERM` or Ctrl-C, `drover serve` does this:
+
+- It takes no new connections, and `GET /api/v1/stream` ends, so that clients connect again to the next server.
+- No new drive, timer job, check or lane starts. A drive that is running stops before its next repo, issue or lane, and a
+  job or mirror pass before its next repo. What they left is picked up by the next server. This records no `drive-error`
+  and sends no push.
+- Other open connections get three seconds to finish.
+- The check of a single pull request on this machine goes on without Drover, and the next server
+  [takes it back](#a-restart-during-a-check). Other checks end and start over.
+- A step that has already begun, such as a merge or the start of a lane, is not cut off. The API does not answer during
+  that time.
+
 ## `drover amend <repo> <issue> "<line>" [--replace]`
 
 Only for a queued or in-flight issue. The line is added (or with `--replace`, set) as

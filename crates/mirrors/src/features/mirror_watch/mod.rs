@@ -868,7 +868,7 @@ pub fn watch_mirrors(
         !rcfg.mirror.is_empty() && (!rcfg.paused || repo.is_some())
     })?;
     let mut reports = Vec::new();
-    for name in targets {
+    for name in targets.into_iter().take_while(|_| !svc.stopping()) {
         let rcfg = cfg_all.repo(&name)?;
         let events = svc.with_store_ro(|s| s.events_of_kinds(&name, &STATE_KINDS))??;
         let mut pass = Pass {
