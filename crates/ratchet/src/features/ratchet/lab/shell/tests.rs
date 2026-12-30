@@ -118,6 +118,11 @@ fn bug_150_a_measure_runs_in_the_login_shell_path_and_environment_of_the_check()
     let cfg = repo(&[("HOME", &home), ("PATH", &path), ("BASE_SIZE", "4")]);
     let runner = ShellRunner::default().for_repo(&cfg);
     assert_eq!(runner.run(&dir, "sized", 30)?, "45\n");
+    let saved = "echo $CARGO_CACHE_RUSTC_INFO";
+    assert_eq!(runner.run(&dir, saved, 30)?, "0\n");
+    let own = repo(&[("HOME", &home), ("CARGO_CACHE_RUSTC_INFO", "1")]);
+    let runner = ShellRunner::default().for_repo(&own);
+    assert_eq!(runner.run(&dir, saved, 30)?, "1\n");
     Ok(())
 }
 

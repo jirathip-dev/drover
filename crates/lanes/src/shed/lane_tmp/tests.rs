@@ -99,10 +99,12 @@ fn an_explicit_repo_tmpdir_is_passed_through_and_never_removed() -> Result<()> {
     fs::create_dir(&own)?;
     let mut given = spec(LANE);
     given.env.insert("TMPDIR".into(), own.display().to_string());
+    given.env.insert("CARGO_CACHE_RUSTC_INFO".into(), "1".into());
     runner.spawn_lane(&given)?;
     let env = last_env(&server)?;
-    assert_eq!(env.get("TMPDIR"), given.env.get("TMPDIR"));
-    assert_eq!(env.get("PATH"), given.env.get("PATH"));
+    for key in ["TMPDIR", "PATH", "CARGO_CACHE_RUSTC_INFO"] {
+        assert_eq!(env.get(key), given.env.get(key));
+    }
     assert!(!env.contains_key(HOST_TMP_ENV));
     assert_eq!(lane_dirs(&server)?, 0);
     runner.close_lane(LANE)?;
@@ -279,7 +281,10 @@ fn a_cache_server_started_by_a_lane_keeps_the_host_tmpdir() -> Result<()> {
     let bin = host.join("cache-bin");
     fs::create_dir(&bin)?;
     let cache = bin.join("sccache");
-    fs::write(&cache, "#!/bin/sh\nprintf '%s\\n' \"$TMPDIR\"\n")?;
+    fs::write(
+        &cache,
+        "#!/bin/sh\nprintf '%s\\n' \"$TMPDIR${CARGO_CACHE_RUSTC_INFO+set}\"\n",
+    )?;
     fs::set_permissions(&cache, Permissions::from_mode(0o700))?;
     let mut given = spec(LANE);
     given

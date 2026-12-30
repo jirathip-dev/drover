@@ -15,7 +15,7 @@ mod pipe;
 pub mod running;
 mod words;
 
-pub use login::{login_shell, LOGIN};
+pub use login::{login_shell, LOGIN, SAVED_ANSWERS};
 use pipe::Pipe;
 use rustix::process::Pid;
 pub use words::{last_words, Ends};

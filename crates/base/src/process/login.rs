@@ -3,6 +3,9 @@ use std::process::Command;
 
 const CHECK_PATH_ENV: &str = "DROVER_CHECK_PATH";
 
+/// Whether Cargo keeps the compiler's answers in the build folder. It keeps a failed one too.
+pub const SAVED_ANSWERS: &str = "CARGO_CACHE_RUSTC_INFO";
+
 /// The last line of the `outer` script of `login_shell`. It starts the command.
 pub const LOGIN: &str = "exec sh -lc \"$1\"";
 
@@ -15,6 +18,7 @@ pub fn login_shell(outer: &str, cmd: &str, env: &BTreeMap<String, String>) -> Co
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
     let mut sh = Command::new("sh");
     sh.args(["-c", outer, "sh", &with_check_path(cmd)])
+        .env(SAVED_ANSWERS, "0")
         .envs(env)
         .envs(path.map(|p| (CHECK_PATH_ENV, p)));
     sh

@@ -1,6 +1,7 @@
 use crate::check_env::intercept_cache;
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::LaneInfo;
+use crate::process::SAVED_ANSWERS;
 use crate::scratch::{short_base, ScratchDir};
 use crate::shed::HeldWorktree;
 use anyhow::Result;
@@ -100,6 +101,7 @@ impl LaneTmp {
     }
 
     pub(crate) fn create(&self, lane: &str, cwd: &Path, env: &mut BTreeMap<String, String>) -> Result<Option<Fresh>> {
+        env.entry(SAVED_ANSWERS.into()).or_insert_with(|| "0".into());
         if env.contains_key("TMPDIR") {
             return Ok(None);
         }

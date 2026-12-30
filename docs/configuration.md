@@ -1529,6 +1529,12 @@ already runs it: by name on `PATH`, or as an absolute path in `RUSTC_WRAPPER` or
 It never changes which wrapper Cargo selects, so a nested project keeps its own. An absolute `sccache` path in a
 Cargo config file is not intercepted; write `rustc-wrapper = "sccache"` there instead.
 
+Checks, ratchet measures and lanes on this host run with `CARGO_CACHE_RUSTC_INFO=0`, unless `[repo.<name>.env]` sets another value. Cargo otherwise
+saves the compiler's first answer in the build folder, also when it is an error. A review in a sandbox that cannot
+reach `sccache` would then make the next check fail. Each Cargo call takes a little longer. `sccache` counts this
+variable as part of its key, so Drover removes it before it starts `sccache`. Where Drover does not intercept
+`sccache`, as in a ratchet measure, older cache entries may not be found.
+
 ### Temporary directories of agent lanes
 
 Every Shed lane Drover starts (`impl`, `fix`, reviews, scheduled jobs and the rest) gets its own `TMPDIR`, so files

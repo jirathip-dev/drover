@@ -168,6 +168,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A review that cannot reach `sccache` in its sandbox no longer makes the next check fail. Cargo saved the failed answer
+  of the compiler in the build folder and used it again, so a good PR went through a fix round with nothing to fix.
+  Checks, ratchet measures and lanes now run with `CARGO_CACHE_RUSTC_INFO=0`; a value in the repo's `env` wins. See
+  [the notes on `sccache`](docs/configuration.md#free-space-for-builds) (#568).
 - A restart or crash of Drover no longer throws away a running check. The check of a pull request on this host goes on
   alone and keeps its result on disk. The next Drover takes it back if the pull request is unchanged, and otherwise ends it
   with `TERM` before the new check starts. See

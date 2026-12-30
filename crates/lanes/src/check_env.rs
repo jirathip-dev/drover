@@ -1,3 +1,4 @@
+use crate::process::SAVED_ANSWERS;
 use crate::scratch::ScratchDir;
 use std::collections::BTreeMap;
 use std::io;
@@ -126,7 +127,10 @@ fn quote(text: &str) -> String {
 fn write_shim(at: &Path, exec: &str, tmp: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let tmp = quote(&tmp.display().to_string());
-    std::fs::write(at, format!("#!/bin/sh\nTMPDIR={tmp}\nexport TMPDIR\n{exec} \"$@\"\n"))?;
+    std::fs::write(
+        at,
+        format!("#!/bin/sh\nTMPDIR={tmp}\nexport TMPDIR\nunset {SAVED_ANSWERS}\n{exec} \"$@\"\n"),
+    )?;
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))
 }
 
@@ -144,6 +148,8 @@ impl CheckDirs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::{login_shell, LOGIN};
+    use crate::shed::lane_tmp::LaneTmp;
     use crate::test_support::script;
     use anyhow::Result;
     use std::fs;
@@ -187,6 +193,42 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let used = fs::read_to_string(root.join("used"))?;
         assert!(used.lines().all(|line| line == "nested") && !used.is_empty(), "{used}");
+        Ok(())
+    }
+
+    #[test]
+    fn bug_568_a_wrapper_that_failed_once_in_a_lane_does_not_fail_the_next_check() -> Result<()> {
+        let root = ScratchDir::new("saved-answers")?;
+        let (down, saved) = (root.join("down"), root.join("target/.rustc_info.json"));
+        for dir in [root.join("src"), root.join("target")] {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(root.join("src/lib.rs"), "")?;
+        let manifest = "[package]\nname = \"saved\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n";
+        fs::write(root.join("Cargo.toml"), manifest)?;
+        script(&root.join("wrapper"), "[ -e down ] && exit 2\nexec \"$@\"")?;
+        let cargo = "CARGO_TARGET_DIR=$PWD/target RUSTC_WRAPPER=$PWD/wrapper cargo build --offline --quiet";
+        let builds = |mut sh: Command| Ok::<_, io::Error>(sh.current_dir(&root).output()?.status.success());
+        let agent = |env: &Env| {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", cargo]).env_remove(SAVED_ANSWERS).envs(env);
+            sh
+        };
+        let own_tmp = Env::from([("TMPDIR".into(), root.display().to_string())]);
+        for given in [Env::new(), own_tmp] {
+            fs::write(&down, "")?;
+            let mut lane = given.clone();
+            let tmp = LaneTmp::in_base(&root.join("shed.sock"), root.to_path_buf(), root.to_path_buf());
+            let _held = tmp.create("lane", &root, &mut lane)?;
+            assert!(!builds(agent(&lane))? && !saved.exists(), "{lane:?}");
+            assert!(!builds(agent(&Env::new()))? && saved.exists());
+            fs::remove_file(&down)?;
+            assert!(!builds(agent(&Env::new()))?, "Cargo no longer keeps a failed answer");
+            let mut check = given;
+            let _dirs = prepare_with(&mut check, &root, &|_| None)?;
+            assert!(builds(login_shell(LOGIN, cargo, &check))?, "{check:?}");
+            fs::remove_file(&saved)?;
+        }
         Ok(())
     }
 

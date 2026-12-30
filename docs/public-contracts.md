@@ -452,6 +452,8 @@ Default: none, so the part applies its rules to no measured rows.
 - `last_words` is the end of a failed command's stderr and stdout for an error text. Its `mask` gets each stream whole,
   so a cut never leaves half of a value that the mask would have found.
 - `login_shell` is the shell of a repo's check and of a ratchet measure. Its `outer` script must end with `LOGIN`.
+  It sets `CARGO_CACHE_RUSTC_INFO=0` unless `env` has it, so an error that Cargo saved in `target/.rustc_info.json`
+  decides no check and no measure. A lane gets the same value, so it saves none.
 - `call_until` runs `work` on a thread of its own and stops waiting for it at a stop or at the time limit. A thread cannot
   be ended from outside: work given up on goes on until it ends by itself, and its result is dropped. Such work must
   only read and hold no lock.
@@ -1435,6 +1437,8 @@ resolved, and is empty when the merge was clean.
   before it too, and a relative entry is first looked up from where the check starts. Every other entry keeps
   its place, so earlier entries still win and later tools stay reachable. Without any candidate there is no
   shim, so a probe for an optional cache still sees it missing.
+- The launcher unsets `CARGO_CACHE_RUSTC_INFO`, because `sccache` hashes it and would find nothing stored by a build
+  without it.
 - The shim removes every `PATH` entry whose `sccache` is the shim itself, comparing files rather than
   spellings, and lets the shell search the rest. A directory alias, a canonicalized path (macOS `/tmp` is
   `/private/tmp`), a direct symlink or an empty entry can't make the shim run itself forever. Its own
