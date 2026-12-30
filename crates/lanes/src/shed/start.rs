@@ -3,9 +3,14 @@ use super::left::{Below, Left};
 use super::{lane_params, may_have_started, ShedRunner, SpawnSpec, CLOUD_WAIT, MANAGED_LANE_ENV};
 use crate::model::LaneInfo;
 use anyhow::{anyhow, Context, Result};
+use serde_json::json;
 use shed_client::proto::{CloudRun, CloudWorkspace, RunParams};
 use shed_client::Calls;
 use std::collections::BTreeMap;
+
+/// The variable that names a lane's folder for extra checkouts and build output.
+pub const SCRATCH_ENV: &str = "DROVER_SCRATCH";
+const EXTRA_ROOTS: &str = "additionalRoots";
 
 impl ShedRunner {
     pub(super) fn start_here(&self, spec: &SpawnSpec, closed: &mut Vec<Left>) -> Result<LaneInfo> {
@@ -17,12 +22,16 @@ impl ShedRunner {
             .tmp
             .create(&spec.name, &spec.cwd, &mut env)
             .with_context(|| format!("creating a private TMPDIR for shed lane `{}`", spec.name))?;
-        let params = RunParams {
+        let mut params = RunParams {
             replace: true,
             env,
             mcp_servers: spec.mcp_servers.clone(),
             ..lane_params(spec)
         };
+        if let Some(dir) = spec.env.get(SCRATCH_ENV) {
+            let meta = params.meta.get_or_insert_default();
+            meta.insert(EXTRA_ROOTS.into(), json!([dir]));
+        }
         let started = self.run_lane(&client, &params, &spec.name, &previous, closed);
         if started.as_ref().err().is_none_or(may_have_started) {
             if let Some(tmp) = tmp {
@@ -82,3 +91,6 @@ impl ShedRunner {
         Ok(Self::map_terminal(term))
     }
 }
+
+#[cfg(test)]
+mod tests;

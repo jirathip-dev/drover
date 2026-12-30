@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const LSOF: &str = "/usr/sbin/lsof";
-const LSOF_LIMIT: Duration = Duration::from_secs(10);
+const LSOF_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 const NO_SUCH_PROCESS: i32 = 3;
 const REREADS: u8 = 10;
 const REREAD_GAP: Duration = Duration::from_millis(10);

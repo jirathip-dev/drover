@@ -220,3 +220,19 @@ fn issue_488_a_start_says_until_when_the_folder_of_the_run_before_stays() -> Res
     assert!(events.iter().all(|e| e.data["temp_folder_until"].is_i64()));
     Ok(())
 }
+
+#[test]
+fn a_started_lane_gets_the_scratch_folder_of_its_issue() -> Result<()> {
+    let tmp = crate::scratch::ScratchDir::new("start-scratch")?;
+    std::fs::create_dir_all(tmp.join("demo/repo.git"))?;
+    let rig = Rig::new("one", vec![acct("one", "signed_in")])?;
+    let mut spec = lane_spec(LANE, "impl", "claude");
+    spec.cwd = tmp.join("demo/issue-1");
+    rig.start().spawn(spec)?;
+    let scratch = tmp.join("demo/scratch-issue-1");
+    assert!(scratch.is_dir());
+    let spawned = rig.shed.inner.with_state(|s| s.spawned.clone())?;
+    let given = spawned.first().and_then(|spec| spec.env.get("DROVER_SCRATCH"));
+    assert_eq!(given, Some(&scratch.display().to_string()));
+    Ok(())
+}

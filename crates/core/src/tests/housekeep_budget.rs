@@ -351,7 +351,7 @@ fn a_merged_folder_is_cleared_off_the_drive_lock_unless_a_lane_or_check_uses_it(
         [(idle.clone(), true)],
         "a drive can run before the files are deleted"
     );
-    assert_eq!(done.iter().map(|c| c.issue).collect::<Vec<_>>(), [1]);
+    assert_eq!(done.iter().map(|c| c.issue).collect::<Vec<_>>(), [Some(1)]);
     assert!(!idle.join("target/debug/deps").exists());
     for wt in [lane, checked] {
         assert!(wt.join("target/debug/deps/libapp.rlib").is_file(), "{}", wt.display());
@@ -487,5 +487,40 @@ fn low_space_clears_the_output_of_an_issue_checked_on_another_machine_not_of_one
     assert_eq!(removed, ["demo/issue-1/target/debug"]);
     let built = checkouts.iter().map(|wt| wt.join("target/debug/deps").exists());
     assert_eq!(built.collect::<Vec<_>>(), [false, true]);
+    Ok(())
+}
+
+#[test]
+fn a_scratch_folder_counts_towards_the_budget_and_is_named_when_space_stays_low() -> Result<()> {
+    let tmp = ScratchDir::new("budget-scratch")?;
+    let (mut cfg, store, checkouts) = fixture(&tmp, 1)?;
+    let wt = checkouts.first().ok_or_else(|| anyhow!("one checkout"))?;
+    let scratch = wt.with_file_name("scratch-issue-1");
+    let build = |dir: &Path| -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(".cargo-lock"), "")?;
+        std::fs::write(dir.join("lib"), vec![0_u8; 2 << 20])?;
+        set_tree_mtime(&scratch, fake_now())
+    };
+    build(&scratch.join("loom"))?;
+    let budget = dir_size_bytes(&cfg.work_dir) - MIB;
+    let run = |cfg: &Config, store| {
+        budget_service(cfg.clone(), store).housekeep_with_budget_for_test("test", budget, &mut |_| {}, &mut |_| {})
+    };
+    let report = run(&cfg, store)?;
+    assert_eq!(report.removed_build_output, ["demo/scratch-issue-1/loom"], "{report:?}");
+    assert_eq!((report.stop, wt.exists()), (Some(StopReason::BudgetMet), true));
+
+    build(&scratch.join("plush"))?;
+    let open = std::fs::File::open(scratch.join("plush/lib"))?;
+    cfg.min_free_disk_gb = Some(u64::MAX);
+    let store = Store::open_memory()?;
+    store.queue_add("demo", 1, None, None, "test")?;
+    let svc = budget_service(cfg, store);
+    let report = svc.housekeep("test")?;
+    drop(open);
+    assert!(report.disk_wait.is_some());
+    let named = serde_json::json!([{"dir": "demo/scratch-issue-1/plush", "bytes": 2 << 20}]);
+    assert_eq!(last_event(&svc)?["largest_scratch"], named);
     Ok(())
 }

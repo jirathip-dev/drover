@@ -64,14 +64,18 @@ impl Fixture {
             evict,
             |done| {
                 self.store
-                    .append_event(&done.repo, Some(done.issue), "disk-reclaimed", "test", &done.event())
+                    .append_event(&done.repo, done.issue, "disk-reclaimed", "test", &done.event())
                     .map(drop)
             },
         )
     }
 
     fn issues(&self, lanes: Option<&[PathBuf]>) -> Result<Vec<u64>> {
-        Ok(self.pass(lanes, &mut |_| {})?.iter().map(|done| done.issue).collect())
+        Ok(self
+            .pass(lanes, &mut |_| {})?
+            .iter()
+            .filter_map(|done| done.issue)
+            .collect())
     }
 
     fn evict(&self, path: &Path, kind: Eviction) -> Result<Verdict> {
@@ -419,7 +423,7 @@ fn clearing_stops_as_soon_as_it_is_no_longer_wanted() -> Result<()> {
     let mut answers = [true, false].into_iter();
     let wanted = |_| answers.next().unwrap_or(false);
     let done = reclaim(&f.cfg, db, || Some(vec![]), wanted, evict, |_| Ok(()))?;
-    assert_eq!(done.iter().map(|c| c.issue).collect::<Vec<_>>(), [1]);
+    assert_eq!(done.iter().map(|c| c.issue).collect::<Vec<_>>(), [Some(1)]);
     assert!(!first.join("target/debug/deps").exists() && is_built(&second.join(DEBUG)));
     Ok(())
 }

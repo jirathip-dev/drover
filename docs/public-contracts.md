@@ -221,6 +221,30 @@ brand-new ask was inserted.
 - `removed` names `target/debug` only when nothing but Cargo's locks is left. Otherwise it names the moved entries, and
   `kept` those that hold a profile or could not be moved.
 
+## [`crates/checks/src/disk/scratch.rs`](../crates/checks/src/disk/scratch.rs)
+
+- `give` sets `DROVER_SCRATCH` and adds the text about it to the prompt in one step, so a lane is never told about a folder
+  it does not have. It acts only on an `issue-N` or `job-*` checkout next to a `repo.git`. A cloud lane starts from its own
+  prompt and gets neither.
+- The folder is a sibling of the worktree, so the protection of a worktree covers it by name, and a move into the trash
+  stays on one volume.
+- A lane may run in a sandbox that allows writes to its worktree and temporary folders only. `lanes` passes the folder in
+  `DROVER_SCRATCH` as `additionalRoots` in the session's `_meta`, which the Codex adapter adds to the writable roots. The
+  name of the variable lives there for that reason.
+- The search for work reads every folder of the part that goes, build output too, and follows no link. What cannot be read
+  counts as work. `is_fixture` lets the repositories go that tests leave in Cargo's `target/tmp`, because these have no
+  published history and would keep the folder forever. A repository with any remote outside that `tmp` is not one of them.
+- Git says where a history lives, not the kind of `.git`. If it is inside the part that goes, all its branches, tags and
+  its stash are checked. A linked worktree keeps its history in its own repository, but its submodules keep theirs in its
+  administrative folder, which goes at the prune, so these are checked too. So are the submodules without a checkout.
+- A linked worktree must be registered at its path and not locked, as `registration` asks of an ordinary worktree. After the
+  removal the repository it came from is pruned, which need not be `repo.git`.
+- `evict` runs under the drive lock and looks at everything again, takes Cargo's locks of the part that goes, checks the
+  five minutes once more under them, and moves that part whole.
+- `Eviction::Scratch(None)` is the whole folder and `Eviction::Scratch(Some(dir))` one build output in it. The second counts
+  as `Room::Spare`, so a pass that makes room asks again under the lock whether it is still needed.
+- An empty folder goes without an event, since every issue leaves one.
+
 ## [`crates/checks/src/disk/locks.rs`](../crates/checks/src/disk/locks.rs)
 
 - `checkout_locks` takes every Cargo lock below every `target` directory, at any depth. One that is held, unreadable or not

@@ -1,6 +1,7 @@
 use super::report::{HousekeepReport, StopReason};
 use super::{
-    disposable, elsewhere, issue_number, merged, only_ignored, real_dir, registration, relative, Held, Inventory,
+    disposable, elsewhere, issue_number, merged, only_ignored, real_dir, registration, relative, scratch, Held,
+    Inventory,
 };
 use crate::git;
 use crate::shed::HeldWorktree;
@@ -23,6 +24,7 @@ pub enum Eviction {
     Output(PathBuf),
     Merged(Vec<PathBuf>),
     Elsewhere,
+    Scratch(Option<PathBuf>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +160,7 @@ impl Candidate {
         let why = match &self.kind {
             Eviction::Elsewhere => return elsewhere::refusal(self, inventory, now),
             Eviction::Merged(_) => return merged::refusal(self, inventory, now),
+            Eviction::Scratch(_) => return scratch::refusal(self, inventory, now),
             Eviction::Output(profile) => cargo_dirs(profile)
                 .any(|dir| crate::disk::usage::has_recent_mtime(&dir, now, super::IDLE.as_secs()) != Some(false))
                 .then(|| "recent build output".into())
@@ -170,6 +173,9 @@ impl Candidate {
     pub(super) fn bytes(&self) -> u64 {
         if self.kind == Eviction::Elsewhere {
             return crate::disk::usage::dir_size_bytes(&self.path.join(elsewhere::DEBUG));
+        }
+        if let Eviction::Scratch(Some(output)) = &self.kind {
+            return crate::disk::usage::dir_size_bytes(output);
         }
         if let Eviction::Output(profile) = &self.kind {
             return cargo_dirs(profile)
@@ -189,6 +195,7 @@ impl Candidate {
             Eviction::Output(profile) => self.discard_output(profile, merged, trash),
             Eviction::Merged(profiles) => merged::discard(self, profiles, trash),
             Eviction::Elsewhere => elsewhere::discard(self, trash),
+            Eviction::Scratch(_) => Verdict::held(UNVERIFIED),
             Eviction::Budget | Eviction::Job | Eviction::Orphan(_) | Eviction::Subagent => {
                 self.discard_checkout(merged, trash)
             }
@@ -294,10 +301,10 @@ impl Sweep<'_, '_> {
 
     fn record(&mut self, candidate: &Candidate, verdict: &Verdict) {
         match (verdict, &candidate.kind) {
-            (Verdict::Removed, Eviction::Output(profile)) => {
+            (Verdict::Removed, Eviction::Output(profile) | Eviction::Scratch(Some(profile))) => {
                 self.rep.removed_build_output.push(relative(self.root, profile));
             }
-            (_, Eviction::Output(_)) => {}
+            (_, Eviction::Output(_) | Eviction::Scratch(Some(_))) => {}
             (Verdict::Removed, Eviction::Budget | Eviction::Job) => {
                 self.rep.removed_worktrees.push(candidate.path.display().to_string());
             }
@@ -321,7 +328,9 @@ impl Sweep<'_, '_> {
                         planned = planned.saturating_add(candidate.bytes());
                         batch.push(candidate);
                     }
-                    Some(Verdict::Held(why)) if !matches!(candidate.kind, Eviction::Output(_)) => {
+                    Some(Verdict::Held(why))
+                        if !matches!(candidate.kind, Eviction::Output(_) | Eviction::Scratch(Some(_))) =>
+                    {
                         self.hold(&candidate.path, why);
                     }
                     Some(_) => {}

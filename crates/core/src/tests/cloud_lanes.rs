@@ -175,7 +175,12 @@ fn a_lane_that_may_not_leave_or_did_not_start_runs_here_as_before() -> Result<()
         .with_state(|s| s.cloud_error = Some("no VM for SecretClient".into()))?;
     failed.tick()?;
     let here = failed.last()?;
-    assert_eq!((&here.prompt, &here.env), (&local.prompt, &local.env));
+    let given = |mut env: BTreeMap<String, String>| {
+        let own = env.remove("DROVER_SCRATCH");
+        (own.is_some_and(|dir| dir.ends_with("demo/scratch-issue-1")), env)
+    };
+    assert_eq!(here.prompt, local.prompt);
+    assert_eq!(given(here.env), (true, given(local.env).1));
     let told = failed.events("cloud-fallback")?;
     let reason = told.first().and_then(|e| e.data.get("reason")).map(ToString::to_string);
     let reason = reason.context("no reason")?;
@@ -195,6 +200,7 @@ fn a_cloud_lane_without_a_result_is_retried_here() -> Result<()> {
     rig.queue("AC: notes")?;
     rig.tick()?;
     assert!(entry(&rig.svc, 1)?.workflow.cloud_lane);
+    assert!(!format!("{:?}", rig.in_cloud()?).contains("DROVER_SCRATCH"));
     finish(&rig.lanes, LANE, "npx: command not found")?;
     rig.tick()?;
     rig.svc.with_store(|s| {

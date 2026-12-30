@@ -265,7 +265,10 @@ fn low_space_clears_the_largest_first_looks_again_and_stops_when_there_is_enough
     let wanted = |room| room == Room::Spare && left.replace(left.get() - 1) > 0;
     let done = reclaim(&f.cfg, db, || Some(far.clone()), wanted, evict, |_| Ok(()))?;
     assert_eq!(seen, [Some(4), Some(2)]);
-    let told: Vec<_> = done.iter().map(|c| (c.issue, c.removed.clone())).collect();
+    let told: Vec<_> = done
+        .iter()
+        .filter_map(|c| Some((c.issue?, c.removed.clone())))
+        .collect();
     assert_eq!(told, [(2, vec!["demo/issue-2/target/debug".to_string()])]);
     assert!(done.iter().all(|c| c.bytes >= 10 * LIB));
     for kept in [1, 3, 4] {

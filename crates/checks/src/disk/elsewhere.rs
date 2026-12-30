@@ -97,7 +97,7 @@ fn sorted(debug: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
     Ok(found)
 }
 
-fn is_repository(dir: &Path) -> bool {
+pub(super) fn is_repository(dir: &Path) -> bool {
     let has = |name: &&str| dir.join(name).symlink_metadata().is_ok();
     has(&"objects") && ["HEAD", "refs", "config"].iter().any(has)
 }

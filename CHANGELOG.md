@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Every lane on this host gets one folder for extra checkouts and build output outside its worktree, named by
+  `DROVER_SCRATCH`, and its prompt says to use it and to reuse one target folder. The folder counts towards
+  `worktree_budget_gb`. Drover clears idle build output in it when space runs low, and removes it after the issue has
+  merged or closed. A checkout with uncommitted or unpublished work stays and is reported, also one inside build output.
+  A Codex lane can write to the folder from its sandbox. When space stays low, the
+  `housekeep` event names the largest entries in `largest_scratch`. See
+  [scratch folders](docs/configuration.md#scratch-folders-of-lanes) (#428).
 - `premerge_cmd` under `[repo.<name>]` is a quick check of the tree a merge would create, run right before Drover merges a
   PR or a batch. If it fails, the PR is not merged and gets a fix round with the output. If the integration branch moves
   meanwhile, it runs again. `premerge_timeout_secs` is its time limit. Off by default; an older Drover ignores both keys.

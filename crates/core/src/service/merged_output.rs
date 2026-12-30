@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 impl DroverService {
-    /// Clear the build output of merged issues whose folders nothing uses, and the debug output of checkouts whose check runs on another machine while disk space is low, with one `disk-reclaimed` event per folder. Files are deleted after the drive lock is released.
+    /// Clear the build output of merged issues and the scratch folders of ended ones that nothing uses, and while disk space is low the debug output of checkouts whose check runs on another machine and the build output in idle scratch folders, with one `disk-reclaimed` event per folder. Files are deleted after the drive lock is released.
     pub fn reclaim_merged_output(&self, actor: &str) -> Result<Vec<Cleared>> {
         self.reclaim_merged_with(actor, &mut |_| {})
     }
@@ -67,7 +67,7 @@ impl DroverService {
     ) -> Result<Vec<Cleared>> {
         let still = |candidate: &Candidate| {
             wanted(match candidate.kind {
-                Eviction::Elsewhere => Room::Spare,
+                Eviction::Elsewhere | Eviction::Scratch(Some(_)) => Room::Spare,
                 _ => Room::Merged,
             })
         };
@@ -80,7 +80,7 @@ impl DroverService {
         };
         let lanes = || self.protected_paths(cfg);
         merged::reclaim(cfg, self.store_access(), lanes, wanted, evict, |done| {
-            self.append_event(&done.repo, Some(done.issue), "disk-reclaimed", actor, &done.event())
+            self.append_event(&done.repo, done.issue, "disk-reclaimed", actor, &done.event())
         })
     }
 

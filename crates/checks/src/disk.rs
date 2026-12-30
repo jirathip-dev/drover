@@ -20,6 +20,7 @@ pub mod old_copies;
 mod outputs;
 pub mod recheck;
 pub mod report;
+pub mod scratch;
 mod targets;
 pub mod usage;
 pub use locks::checkout_locks;

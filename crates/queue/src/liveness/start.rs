@@ -2,6 +2,7 @@ use super::{next_account, rotation_order, LaneAccounts};
 use crate::account_limit::is_account_limit;
 use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
+use crate::disk::scratch;
 use crate::host::format_utc_timestamp;
 use crate::model::{binding_window, AccountInfo, LaneInfo};
 use crate::shed::{provider_of, spawn_recorded, LaneRunner, SpawnSpec, StillOpen};
@@ -138,6 +139,7 @@ impl LaneStart<'_> {
 
     /// Starts the lane, and on the next account if Shed says that the picked one is at its limit after all.
     pub fn spawn(&self, mut spec: SpawnSpec) -> Result<Spawned> {
+        repo_wide(scratch::give(&mut spec))?;
         let mut refused = Vec::new();
         loop {
             match self.pick(&spec.agent, &spec.name, &refused)? {

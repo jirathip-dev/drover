@@ -1,6 +1,6 @@
 use super::evict::{Candidate, Eviction, Trash, Verdict};
 use super::usage::has_recent_mtime;
-use super::{elsewhere, real_dir, Inventory, Live};
+use super::{elsewhere, real_dir, scratch, Inventory, Live};
 use crate::config::Config;
 use crate::db::StoreAccess;
 use crate::process::path_eq_or_inside;
@@ -39,6 +39,9 @@ pub fn evict<L: Into<Live>>(
         let unfit = elsewhere::unfit(candidate, &inventory);
         return Ok(unfit.unwrap_or_else(|| elsewhere::discard(candidate, trash)));
     }
+    if matches!(kind, Eviction::Scratch(_)) {
+        return Ok(scratch::evict(candidate, &inventory, trash));
+    }
     if inventory.in_use(path, name) {
         return Ok(Verdict::InUse);
     }
@@ -53,7 +56,7 @@ pub fn evict<L: Into<Live>>(
         Eviction::Budget | Eviction::Job | Eviction::Orphan(_) => inventory.hold(base, path),
         Eviction::Merged(_) => inventory.merged_hold(base, path),
         Eviction::Output(_) => inventory.output_hold(base, path),
-        Eviction::Elsewhere => return unknown(),
+        Eviction::Elsewhere | Eviction::Scratch(_) => return unknown(),
     };
     let merged = inventory.is_merged(path);
     let hold = hold.or_else(|| merged.then(|| super::merged::busy(path))?.map(Into::into));

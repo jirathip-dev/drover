@@ -248,6 +248,10 @@ fn housekeep_work_dir(
             }
         }
     }
+    let scratch = crate::disk::scratch::scan(&inventory, &mut sweep);
+    found.orphans.extend(scratch.finished);
+    found.outputs.extend(scratch.outputs);
+    found.idle.extend(scratch.idle);
     sweep.run(&found.orphans);
     for base in &found.bases {
         if base.join("worktrees").exists() || base.join(".claude").join("worktrees").exists() {
@@ -319,7 +323,7 @@ pub(crate) fn housekeep_probed(
     let pressure = crate::disk::maintain_with(cfg, access, actor, lanes, &mut *probe);
     let mut report = housekeep_at_with_access(cfg, access, live_cwds, None, &mut evict, actor, now)?;
     report.removed_caches = pressure.removed;
-    report.disk_wait = crate::disk::settle(cfg, pressure.wait, probe);
+    report.settle(cfg, pressure.wait, probe);
     record_housekeep(access, actor, &report, false, live_cwds.is_some())?;
     Ok(report)
 }
@@ -446,6 +450,7 @@ pub(crate) fn record_housekeep(
                 "held_why": held_reasons(rep),
                 "in_use": rep.in_use,
                 "disk_wait": rep.disk_wait,
+                "largest_scratch": rep.largest_scratch,
                 "budget_bytes": rep.budget_bytes,
                 "bytes_before": rep.bytes_before,
                 "bytes_after": rep.bytes_after,

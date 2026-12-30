@@ -2498,7 +2498,7 @@ impl DroverService {
             return Err(e);
         }
         rep.removed_caches = pressure.removed;
-        rep.disk_wait = crate::disk::settle(&cfg_all, pressure.wait, || {
+        rep.settle(&cfg_all, pressure.wait, || {
             crate::disk::usage::disk_usage(&cfg_all.work_dir)
         });
         rep.harvested_job_lanes = harvested;
