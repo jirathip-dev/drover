@@ -20,6 +20,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub mod lane_command;
 mod outcome;
 mod outgoing;
 mod repeat;
@@ -260,19 +261,20 @@ fn sharded_rows(doc: &Value) -> Result<Vec<((String, String), &Value)>> {
     Ok(all)
 }
 
+fn fact<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+    let facts = status.split(" why=").next()?;
+    let mut words = facts.split_whitespace();
+    words.find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
+}
+
 fn ran_on(status: &str) -> Result<(String, i64)> {
-    let (facts, why) = status.split_once(" why=").unwrap_or((status, ""));
-    let fact = |name: &str| {
-        facts
-            .split_whitespace()
-            .find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
-    };
-    let outcome = fact("outcome").context(NO_OUTCOME)?;
-    let said = if why.trim().is_empty() { outcome } else { why.trim() };
+    let why = status.split_once(" why=").map_or("", |(_, why)| why.trim());
+    let outcome = fact(status, "outcome").context(NO_OUTCOME)?;
+    let said = if why.is_empty() { outcome } else { why };
     ensure!(outcome == "ran", "{said}");
-    let machine = fact("machine").context("the runner named no machine")?;
+    let machine = fact(status, "machine").context("the runner named no machine")?;
     ensure!(machine != "local", "the runner used this host");
-    Ok((machine.into(), fact("exit").context("no exit code")?.parse()?))
+    Ok((machine.into(), fact(status, "exit").context("no exit code")?.parse()?))
 }
 
 pub fn remove(path: &Path) -> Result<()> {

@@ -16,6 +16,15 @@ pub struct RunsOn {
     pub name: String,
 }
 
+impl Default for RunsOn {
+    fn default() -> Self {
+        Self {
+            place: Place::Host,
+            name: "Host".into(),
+        }
+    }
+}
+
 /// A check that runs now, and since when (unix seconds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRun {

@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `heavy_remote` under `[repo.<name>]` lets lanes send long commands, such as `nextest`, to a build machine of the
+  `runners` tool through the existing wrappers. Such a command takes no build slot of this host. If no machine takes it, it
+  waits for a slot and runs here, and `drover heavy status` says why. Only a copy of the files is sent, after a scan for
+  private names and secrets, and not the history. Off by default. See
+  [long commands on a build machine](docs/configuration.md#long-commands-on-a-build-machine) (#301).
 - `[[repo.<name>.auto_answer]]` lets Drover give a routine answer itself, up to a limit per PR: retry a stuck merge, or
   give one more fix round after a round that made progress. Nothing else can be answered by a rule. Each answer records an
   `ask-auto-answered` event with its evidence. Off by default. See

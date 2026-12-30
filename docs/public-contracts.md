@@ -832,6 +832,17 @@ Default: none, so the part applies its rules to no measured rows.
   A passing result in `shells.json` counts for ten minutes. A failing one counts for one minute, and only when a
   service opens. `enforce` and the check on a drive pass ignore a stored failure, because their answer lasts until a
   restart.
+- `Command::runs_on` — The machine a heavy command runs on or waits for. Only commands on this host count toward `active`
+  and the cap. `Command::fell_back` says why a command that `heavy_remote` lists runs here.
+- `heavy::commands::run_shim` calls `send` for a listed command, without a slot. `Ok` is the exit code of the wrapper. An
+  error means that nothing of the command has run, so the wrapper then takes a slot and runs it here.
+- `lane_command::send` starts `runners` with `--or-local`. The wrapper that `runners` then finds on this host exits with 75
+  at once and runs nothing, so the first wrapper runs the command under its own slot.
+- `Frozen` is the copy that is sent. Everything in it comes from commits that `Frozen::scan` reads, so the scan and the
+  transfer see the same bytes. `Frozen::bring_back` applies the changed files as one patch, and an error means that the
+  checkout was not touched.
+- `lane_command::send` falls back only when the status file says that nothing ran. Any other outcome, also a missing one, is
+  exit code 76.
 - `StatusReport::mismatch` compares the config file with the running service. It is empty when no service answers.
 - A check deferred for command capacity keeps its retry and still counts any fast-path bypass.
 

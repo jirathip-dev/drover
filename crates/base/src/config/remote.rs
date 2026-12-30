@@ -23,6 +23,9 @@ pub struct RemoteHostConfig {
     /// Per-request HTTP timeout in seconds when talking to this repo's host (default: 15).
     #[serde(default = "default_host_timeout_secs")]
     pub host_timeout_secs: u64,
+    /// Long commands of this repo's lanes that `runners` may run on another machine, such as `nextest` or `cargo test` (default: none). Needs `heavy_commands` and `[check_runner.runners]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heavy_remote: Vec<String>,
 }
 
 impl Default for RemoteHostConfig {
@@ -35,6 +38,7 @@ impl Default for RemoteHostConfig {
             drover_push: None,
             poll_ttl_secs: default_poll_ttl_secs(),
             host_timeout_secs: default_host_timeout_secs(),
+            heavy_remote: Vec::new(),
         }
     }
 }

@@ -1,5 +1,6 @@
-use crate::config::Config;
+use crate::config::{runners::RunnerName, Config};
 use crate::lockfile::{lock_within, LockGuard};
+use crate::model::{Place, RunsOn};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
@@ -12,7 +13,7 @@ mod shells;
 #[cfg(test)]
 mod tests;
 
-pub use launch::{run, run_shim, wraps_tools};
+pub use launch::{run, run_shim, wraps_tools, Call};
 
 pub const WAIT: &str = "waiting for heavy command capacity";
 const PRIORITY_BURST: u8 = 2;
@@ -23,6 +24,7 @@ pub struct Pool {
     limit: usize,
     config: Option<PathBuf>,
     repo: String,
+    host: RunsOn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +37,12 @@ pub struct Command {
     pub queued_at: i64,
     pub started_at: Option<i64>,
     pub wait_secs: i64,
+    /// The machine the command runs on or waits for.
+    #[serde(default)]
+    pub runs_on: RunsOn,
+    /// Why a command that may run on another machine runs on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fell_back: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -54,11 +62,16 @@ impl Command {
     fn priority(&self) -> bool {
         matches!(self.role.as_str(), "check" | "fix")
     }
+
+    /// Whether the command holds one of this host's slots. One on another machine never does.
+    pub fn holds_slot(&self) -> bool {
+        self.started_at.is_some() && self.runs_on.place == Place::Host
+    }
 }
 
 impl Queue {
     fn next(&self, limit: usize) -> Option<usize> {
-        if self.entries.iter().filter(|e| e.command.started_at.is_some()).count() >= limit {
+        if self.entries.iter().filter(|e| e.command.holds_slot()).count() >= limit {
             return None;
         }
         let mut pending = self.entries.iter().filter(|e| e.command.started_at.is_none());
@@ -207,6 +220,8 @@ impl Pool {
             queued_at: crate::schedule::now_ts(),
             started_at: None,
             wait_secs: 0,
+            runs_on: self.host.clone(),
+            fell_back: None,
         }
     }
 
@@ -290,6 +305,7 @@ pub use shells::{bypasses, remember_report, reported};
 pub fn configure(cfg: &mut Config, path: Option<&Path>) {
     let limit = cfg.heavy_cap();
     let command_mode = cfg.command_mode();
+    let host = cfg.machine(RunnerName::Local);
     for (name, repo) in &mut cfg.repo {
         repo.command_pool = (command_mode && repo.heavy).then(|| Pool {
             root: cfg.state_db.with_extension("heavy"),
@@ -297,6 +313,7 @@ pub fn configure(cfg: &mut Config, path: Option<&Path>) {
                 .map(Path::to_path_buf)
                 .or_else(|| repo.command_pool.as_ref()?.config.clone()),
             repo: name.clone(),
+            host: host.clone(),
             limit,
         });
     }

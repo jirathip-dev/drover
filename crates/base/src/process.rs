@@ -22,6 +22,7 @@ pub use words::{last_words, Ends};
 
 const POLL: Duration = Duration::from_millis(50);
 const WHOLE_SECOND: Duration = Duration::from_secs(1);
+const LAST_WORDS: Duration = Duration::from_secs(5);
 
 pub(crate) const WAITING_ENV: &str = "DROVER_CHECK_WAITING";
 
@@ -286,6 +287,29 @@ pub fn run_holding(
         leave: None,
     };
     spawn_and_wait(cmd, &until, held.map_or(Stderr::Capture, Stderr::Hold))
+}
+
+/// Runs `cmd` for as long as it takes and passes its output on line by line, with `shown.0` replaced by `shown.1`. When `stop` ends it, it gets time to clean up.
+pub fn run_passing_on(cmd: &mut Command, shown: (&str, &str), stop: &dyn Fn() -> bool) -> Result<ExitStatus> {
+    let until = Until {
+        limit: Duration::MAX.into(),
+        group: true,
+        grace: true,
+        stop: Some(stop),
+        leave: None,
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.process_group(0).spawn()?;
+    let passed = [
+        pipe::pass_on(child.stdout.take(), std::io::stdout(), shown),
+        pipe::pass_on(child.stderr.take(), std::io::stderr(), shown),
+    ];
+    let (_open, no_stdout) = mpsc::channel();
+    let status = wait(&mut child, &no_stdout, Instant::now(), &until, None)?.0;
+    for all in passed {
+        drop(all.recv_timeout(LAST_WORDS));
+    }
+    Ok(status)
 }
 
 /// Like `run_until`, with the output in two files. When `leave` is true it returns the error `Left`, and `cmd` goes on.

@@ -864,6 +864,54 @@ seconds spent waiting. The same data is in `heavy.commands` on the status endpoi
 outside the wrapper list run `drover heavy run --repo example --wait-secs 300 -- ./build.sh`.
 Subcommands can use their own parallelism. Set suitable thread counts inside each build.
 
+#### Long commands on a build machine
+
+A repo can let its lanes send long builds and tests to a machine of the `runners` tool. Agents and worktrees stay on
+this host. Off by default, and turning it on is the owner's decision:
+
+```toml
+[check_runner.runners]              # the same permission as for PR checks
+enabled = true
+repos = ["example"]
+
+[repo.example]
+heavy = true
+heavy_remote = ["nextest", "gatekeeper"]   # default: none
+```
+
+An entry is `gatekeeper`, `nextest`, `clippy`, or `cargo` with a subcommand, such as `cargo test`. More words narrow it.
+`nextest` also covers `cargo nextest`. Anything else is refused: macOS tools need a Mac, and JavaScript tools need
+installed packages, which are not sent. List only commands that take minutes. A small job on a machine that already runs
+takes about 50 seconds in total.
+
+The wrapper hands the arguments to `runners run --tag linux --or-local`. It works on a copy of the lane's checkout, kept in
+the checkout's Git folder as `drover-sent`, so edits and fetches during the run change nothing that is sent. A path to the
+checkout in an argument or in the output is translated. A Gatekeeper check uses the version the repo pins. Changed source
+files come back; files that Git ignores, such as `target/`, stay there. Variables set for the command and its standard input
+are not sent. The spend cap and machine limit of `runners` stay in force.
+
+- **Slots.** A command on another machine holds no slot. If no machine takes it, it waits for a slot on this host and then
+  runs as usual, so an outage starts no extra builds. `drover heavy status` shows the machine in `runs_on` and the reason
+  in `fell_back`.
+- **Lost connection.** The wrapper says that it is an infrastructure error and exits with 76. The command does not start
+  again by itself. Stopping the lane's command also stops it on the machine.
+- **Changed files.** They go into the checkout together, or not at all. If the lane has edited the same lines meanwhile, the
+  wrapper exits with 76 and names a patch file that holds them.
+- **What is sent.** The files of `HEAD`, of the integration branch and of the commit where the two split, and changed and new
+  files that Git does not ignore. Drover first scans all of these, their names, links and the command for private names and
+  secrets. A hit, or an `.env` file, keeps the command here. The history is not sent: the machine sees a few commits by
+  `drover` instead, and of the branches only `origin/<integration>`. A command that reads old commits, tags or other branches
+  gives another result there, so do not list it.
+- **Where it may start.** Only in a checkout that Drover made for this repo. In any other folder, and in a Git hook, the
+  command stays here. So does a second command of the same checkout while the first one is away.
+- **Gatekeeper.** A check that includes `core/hygiene` or a gate for macOS stays here, and so does one with `--pr-body` or
+  a `--base` other than the integration branch, and every check of a repo that pins no release (`pin = "checkout"`). In a
+  repo that uses `core/hygiene`, name the long gates: `gatekeeper check --gate rust/clippy`. `./.gatekeeper/run` is a path,
+  so it does not pass through the wrapper.
+- **Nested tools.** A tool that a command on this host starts stays on this host.
+
+Try one long command in one repo first, and compare the time and the load of this host with local runs.
+
 Use a single local absolute state database path for all processes. Before either switching modes
 or changing that path, drain existing checks, jobs and agents. Restart Drover and start new sessions.
 Hold a build, inspect status and check that another repo waits at the cap. Measure free disk, memory pressure

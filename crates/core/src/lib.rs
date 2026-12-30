@@ -18,7 +18,7 @@ pub use drover_queue::{amend, bundle, drive, flow, liveness, spike, trust, waiti
 use drover_queue::{ask_images, rethink};
 use drover_ratchet::{hotspots, setup_runner};
 pub use drover_ratchet::{lessons, repo_ctx, setup_scan};
-use drover_runners::check_runner;
+pub use drover_runners::{check_runner, remote::lane_command};
 pub use drover_store::db;
 use drover_store::{records, service_api};
 pub use features::{clean, doctor, migrate, needs_you, pets, push, self_update, signal, triage, webhook};

@@ -1,5 +1,6 @@
 use super::{configure, Command, Config, Entry, Pool, Queue, WAIT};
 use crate::config::RepoConfig;
+use crate::model::RunsOn;
 use crate::scratch::ScratchDir;
 use anyhow::{Context, Result};
 use std::{fs, path::PathBuf, time::Duration};
@@ -57,6 +58,8 @@ fn queued(slot: usize, role: &str) -> Entry {
         queued_at: 10,
         started_at: None,
         wait_secs: 0,
+        runs_on: RunsOn::default(),
+        fell_back: None,
     };
     Entry {
         slot,

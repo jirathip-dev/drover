@@ -103,7 +103,7 @@ impl HeavySlots {
             self.holders = self
                 .commands
                 .iter()
-                .filter(|c| c.started_at.is_some())
+                .filter(|c| c.holds_slot())
                 .map(|c| HeavyHolder {
                     repo: c.repo.clone(),
                     issue: c.issue,

@@ -3,6 +3,7 @@ mod auto_answer;
 pub mod backup;
 mod bundle;
 pub mod cloud;
+mod heavy;
 pub mod labels;
 pub mod lane_names;
 mod names;
@@ -727,7 +728,7 @@ pub struct RepoConfig {
     /// Extra draft PR authors eligible for automatic adoption on first `impl` spawn (in addition to the repo slug owner and configured `agent`). Unset uses the default known-agent list; `[]` disables extra draft authors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_adopt_draft_authors: Option<Vec<String>>,
-    /// Remote host CI, quarantine, push, and polling settings (flattened into `[repo.<name>]`).
+    /// Remote host CI, quarantine, push, polling and build machine settings (flattened into `[repo.<name>]`).
     #[serde(flatten, default)]
     pub remote: RemoteHostConfig,
     /// Issue bundling settings (flattened into `[repo.<name>]`).
@@ -979,12 +980,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.heavy_commands && !self.state_db.is_absolute() {
-            return Err(anyhow!("heavy_commands requires an absolute state_db"));
-        }
-        if let Some(shell) = self.heavy_shells.iter().find(|s| !s.is_absolute()) {
-            return Err(anyhow!("heavy_shells needs absolute paths, not `{}`", shell.display()));
-        }
+        heavy::validate(self)?;
         if self.mirror_watch_timeout_secs == 0 {
             return Err(anyhow!("mirror_watch_timeout_secs must be greater than 0"));
         }

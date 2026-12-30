@@ -1,5 +1,5 @@
 use super::{shells, Permit, Pool, WAIT};
-use crate::config::{Config, RepoConfig};
+use crate::config::{runners::RunnerName, Config, RepoConfig};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::env;
@@ -35,6 +35,8 @@ const ROLE: &str = "DROVER_HEAVY_ROLE";
 const ISSUE: &str = "DROVER_HEAVY_ISSUE";
 pub(super) const LEASE: &str = "DROVER_HEAVY_LEASE";
 pub(super) const BIN: &str = "DROVER_HEAVY_BIN";
+const HAND_BACK: &str = "DROVER_HEAVY_HAND_BACK";
+const HANDED_BACK: i32 = 75;
 
 pub(super) type Env = BTreeMap<String, String>;
 
@@ -106,11 +108,38 @@ impl Permit {
         env.insert(LEASE.into(), self.nonce.clone());
     }
 
-    fn inherit(&self, cmd: &mut Command) -> Result<()> {
+    fn share(&self) -> Result<()> {
         let file = &self.lease;
         let flags = rustix::io::fcntl_getfd(file)?;
-        rustix::io::fcntl_setfd(file, flags - rustix::io::FdFlags::CLOEXEC)?;
-        cmd.env(LEASE, &self.nonce);
+        Ok(rustix::io::fcntl_setfd(file, flags - rustix::io::FdFlags::CLOEXEC)?)
+    }
+}
+
+/// A command of a lane that its repo lets run on another machine. It starts in the current folder.
+pub struct Call<'a> {
+    pub cfg: &'a Config,
+    pub repo: &'a str,
+    pub tool: &'a str,
+    pub args: &'a [OsString],
+    bin: PathBuf,
+}
+
+impl Call<'_> {
+    fn path(&self, first: Option<&PathBuf>) -> Result<OsString> {
+        let path = env::var_os("PATH").context("missing PATH")?;
+        let others = env::split_paths(&path).filter(|dir| *dir != self.bin);
+        Ok(env::join_paths(first.cloned().into_iter().chain(others))?)
+    }
+
+    /// Lets `cmd` find the real tools, so that a quick question about the command takes no slot.
+    pub fn unwrapped(&self, cmd: &mut Command) -> Result<()> {
+        cmd.env("PATH", self.path(None)?);
+        Ok(())
+    }
+
+    /// Lets `cmd` give the command back when it would run the tool on this host: the wrapper it finds there ends at once, without a slot and without the tool.
+    pub fn hand_back(&self, cmd: &mut Command) -> Result<()> {
+        cmd.env("PATH", self.path(Some(&self.bin))?).env(HAND_BACK, self.tool);
         Ok(())
     }
 }
@@ -161,16 +190,25 @@ fn cheap(tool: &str, args: &[OsString]) -> bool {
     false
 }
 
-fn launch(pool: &Pool, mut cmd: Command, tag: &str, role: &str, issue: Option<u64>, timeout: Duration) -> Result<()> {
+fn launch(
+    pool: &Pool,
+    mut cmd: Command,
+    mut entry: super::Command,
+    timeout: Duration,
+    leave: impl FnOnce(&super::Command) -> Result<Option<String>>,
+) -> Result<()> {
     if pool.nested()? {
         return Err(cmd.exec().into());
     }
-    let permit = pool.acquire(pool.command(role, issue, tag), timeout)?.context(WAIT)?;
-    permit.inherit(&mut cmd)?;
+    entry.fell_back = leave(&entry)?;
+    let permit = pool.acquire(entry, timeout)?.context(WAIT)?;
+    permit.share()?;
+    cmd.env(LEASE, &permit.nonce);
     Err(cmd.exec().into())
 }
 
-pub fn run_shim() -> Result<()> {
+/// Runs the tool this process is named after, once it holds a slot. A command that `heavy_remote` lists goes to `send` first, without a slot: its exit code ends this process, and its error is the reason to run here.
+pub fn run_shim(send: fn(&Call<'_>) -> Result<i32>) -> Result<()> {
     let mut args = env::args_os();
     let Some(name) = args.next() else { return Ok(()) };
     let Some(tool) = Path::new(&name)
@@ -180,13 +218,17 @@ pub fn run_shim() -> Result<()> {
     else {
         return Ok(());
     };
+    if env::var_os(HAND_BACK).is_some_and(|sent| sent == tool) {
+        std::process::exit(HANDED_BACK);
+    }
     let cfg = Config::load(Path::new(&env::var_os(CONFIG).context("missing heavy wrapper config")?))?;
-    let pool = cfg
-        .repo(&env::var(REPO)?)?
+    let repo = cfg.repo(&env::var(REPO)?)?;
+    let pool = repo
         .command_pool
         .as_ref()
         .context("heavy wrappers disabled, restart the lane")?;
-    let tool_path = executable(tool, &pool.root.join("bin"))?;
+    let bin = pool.root.join("bin");
+    let tool_path = executable(tool, &bin)?;
     let args = args.collect::<Vec<_>>();
     let mut cmd = Command::new(&tool_path);
     cmd.args(&args);
@@ -201,7 +243,30 @@ pub fn run_shim() -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse())
         .transpose()?;
-    launch(pool, cmd, tool, &env::var(ROLE)?, issue, Duration::from_mins(30))
+    let entry = pool.command(&env::var(ROLE)?, issue, tool);
+    launch(pool, cmd, entry, Duration::from_mins(30), |entry| {
+        if !repo.may_leave(tool, &args) {
+            return Ok(None);
+        }
+        pool.current_limit()?;
+        let shown = pool.register(super::Command {
+            started_at: Some(entry.queued_at),
+            runs_on: cfg.machine(RunnerName::Runners),
+            ..entry.clone()
+        })?;
+        shown.share()?;
+        let call = Call {
+            cfg: &cfg,
+            repo: &pool.repo,
+            tool,
+            args: &args,
+            bin,
+        };
+        match send(&call) {
+            Ok(code) => std::process::exit(code),
+            Err(why) => Ok(Some(repo.scrub(&format!("{why:#}")))),
+        }
+    })
 }
 
 pub fn run(cfg: &Config, repo: &str, args: &[OsString], timeout: Duration) -> Result<()> {
@@ -213,5 +278,5 @@ pub fn run(cfg: &Config, repo: &str, args: &[OsString], timeout: Duration) -> Re
     let (name, args) = args.split_first().context("command required after --")?;
     let mut cmd = Command::new(name);
     cmd.args(args);
-    launch(pool, cmd, "manual", "manual", None, timeout)
+    launch(pool, cmd, pool.command("manual", None, "manual"), timeout, |_| Ok(None))
 }

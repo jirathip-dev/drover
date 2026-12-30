@@ -8,6 +8,10 @@ use drover_leakscan::{scan_commits, scan_labeled_texts, ScanReport};
 use std::path::Path;
 use std::process::Command;
 
+mod outgoing;
+
+pub use outgoing::Frozen;
+
 #[derive(Debug)]
 pub enum PushOutcome {
     NothingToPush,
