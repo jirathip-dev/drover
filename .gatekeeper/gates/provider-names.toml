@@ -1,0 +1,5 @@
+about = "no code under crates/ names a cloud provider, test files aside (#335)"
+fix = "move what is special to the provider into its adapter, a program outside this repo (docs/architecture/check-runners.md), and take the name to show from `label` in the settings; when a new provider gets an adapter, add its name to `run`"
+budget_secs = 5
+run = "ci/provider-names.sh crates boat"
+paths = ["crates/**", "ci/provider-names.sh"]

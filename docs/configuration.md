@@ -270,7 +270,7 @@ max_running = 1                     # checks at once, 1 to 16; default 1
 timeout_secs = 7200                 # one run of a check; a repeat gets its own; default: no limit
 label = "Host"                      # the machine's name in apps and status; default "Host", others: the runner's name
 
-[check_runner.runners]              # the `runners` tool: Boat VMs or SSH machines
+[check_runner.runners]              # the `runners` tool: cloud VMs or SSH machines
 enabled = true                      # default false
 repos = ["my-repo"]                 # repos whose code may go there; every other repo skips it
 max_running = 3                     # default 1

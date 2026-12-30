@@ -47,7 +47,8 @@ ordered list in the Drover config. Agent lanes do not move. How to use it: [Conf
    again before each following runner, so a body published or edited during the run is the one that gets checked.
 7. **A runner of the owner's own is a program, not code in Drover.** `[check_runner.<name>]` names an adapter that follows
    the contract below. Slots, scan, report rules and fallback are the same as for `runners`, so a new provider needs no
-   change here, and no provider name belongs in this repo.
+   change here, and no provider name belongs in this repo. The gate `local/provider-names` refuses one in the code, test
+   files aside. A new adapter adds the name of its provider to the list in `.gatekeeper/gates/provider-names.toml`.
 8. **Where a check belongs is asked before it takes a slot.** The adapter answers in seconds from what this host knows.
    Only a clear "here" keeps the check, for that commit. It is a choice, not a failure of the runner: the check then waits
    for this host and goes to no other runner. It ends when `local` or that runner leaves the list, or the runner is turned
