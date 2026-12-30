@@ -68,7 +68,7 @@ one, the command that moves it. The limits and switches behind each step are in 
 | Code lane | A lane works in its own checkout, pushes a branch and opens a PR. | The lane; in repos with big builds, also a build slot | Read it with `drover lanes tail <name>` |
 | Behind or conflicting? | Drover compares the PR with `staging`. It asks this again after every new commit. | Nothing | A draft PR, or one from a fork, stops here and `waiting` says so |
 | Update | Drover merges `staging` into the PR itself, with no lane. A repo command can [rebuild conflicting generated files](configuration.md#conflicts-in-generated-files). The new commit needs a new check. | A clean, unused checkout | See [unfinished edits](operations.md#unfinished-edits-before-an-update) |
-| Official check | Drover runs the repo's check command on the exact PR commit. With Gatekeeper, the [PR body](configuration.md#the-pr-body-gate) must pass its own gate first. | Its turn. By default checks run one at a time on the Drover host, where big builds may also need a slot. A repo can use other check runners (see below) | `checks running` is normal. `waiting` names the runners a check waits for, or says why none can take it. For an error see [local checks](operations.md#local-checks-during-a-daemon-drive) or [check runners](configuration.md#check-runners) |
+| Official check | Drover runs the repo's check command on the exact PR commit. With Gatekeeper, the [PR body](configuration.md#the-pr-body-gate) must pass its own gate first. | Its turn. By default full checks run one at a time on the Drover host, [those of lanes included](configuration.md#one-full-check-at-a-time), and big builds may also need a slot. A repo can use other check runners (see below) | `checks running` is normal. `waiting` names the runners a check waits for, or says why none can take it. For an error see [local checks](operations.md#local-checks-during-a-daemon-drive) or [check runners](configuration.md#check-runners) |
 | Independent review | A separate lane reads the PR and answers pass or fail. | The lane, or an earlier PR that changes the same files (see below) | Read the review lane |
 | Second review | Optional (`verify`). Another lane tests the PR against the issue's acceptance criteria. | The lane | Read the verify lane |
 | Merge | Drover merges the reviewed commit and no other. The stage stays `review` or `verify` until it lands. | A landing hold, if one is set, or the pause after a failed merge. After three failed tries it asks you | `drover land status`, then `drover land resume`. For a failed merge see [reviewed merges](operations.md#anvil-reviewed-merges) |
@@ -172,11 +172,13 @@ flowchart TD
 ```
 
 - **The lane's own check** lets the lane find and fix failures while it still has the work in hand. Drover does not
-  count it. A repo can make it a short one for fix lanes.
-  See [light checks](configuration.md#light-checks-in-fix-lanes).
+  count it. An impl lane runs the tests that the issue and the repo's instructions ask for. A fix lane runs the full
+  check, or a short one if the repo wants that. See [light checks](configuration.md#light-checks-in-fix-lanes).
 - **The official check** is the run Drover starts itself, on its own host or on another check runner. The result is
   recorded as `drover/checks` on that one commit, so a new commit needs a new run. For a batch, that commit is the
   combined one.
+- **One at a time.** A full check on the Drover host waits until no other one runs there, whether a lane or Drover
+  started it. See [one full check at a time](configuration.md#one-full-check-at-a-time).
 - **Nightly jobs** run slower checks on code that is already merged. A trusted red run files a bug.
   See [jobs](jobs.md).
 - **The mirror's own CI** runs on the merged commit, on the mirror's host. It can hold back a promotion or a release,

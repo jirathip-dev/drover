@@ -1,7 +1,8 @@
 use super::{expand_tilde, Config};
 use crate::model::{Place, RunsOn};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const MAX_RUNNING: usize = 16;
@@ -149,6 +150,26 @@ pub(super) fn valid_label(at: &str, label: &str) -> Result<()> {
 
 fn blank(path: &Path) -> bool {
     path.to_string_lossy().trim().is_empty()
+}
+
+#[derive(Deserialize)]
+struct Slots {
+    #[serde(default)]
+    check_runner: BTreeMap<RunnerName, RunnerConfig>,
+}
+
+pub(crate) fn slots_here(path: &Path) -> Result<usize> {
+    let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
+    let found: Slots = super::parse_without_values(&raw).context("parsing the check runner settings")?;
+    let slots = found
+        .check_runner
+        .get(&RunnerName::Local)
+        .map_or(1, RunnerConfig::slots);
+    ensure!(
+        (1..=MAX_RUNNING).contains(&slots),
+        "max_running must be 1 to {MAX_RUNNING}"
+    );
+    Ok(slots)
 }
 
 pub fn validate(cfg: &Config) -> Result<()> {

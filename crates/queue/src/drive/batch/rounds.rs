@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 #[cfg(test)]
-mod tests;
+pub(in crate::drive) mod tests;
 
 impl Guards<'_> {
     pub(super) fn rounds(&mut self, env: &BTreeMap<String, String>) -> Result<Option<Verdict>> {

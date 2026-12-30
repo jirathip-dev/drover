@@ -174,7 +174,9 @@ impl DroverService {
 
     fn complete_batch_check(&self, check: &BatchCheck, cfg: &RepoConfig, actor: &str) -> Result<bool> {
         let store = self.store_access();
-        let verdict = match check.run(cfg, store, self.worktrees.as_ref(), actor, self.ci.command_wait) {
+        let stop = || self.ci.stopping();
+        let wait = self.ci.command_wait;
+        let verdict = match check.run(cfg, store, self.worktrees.as_ref(), actor, wait, &stop) {
             Ok(Some(verdict)) => verdict,
             Ok(None) => {
                 check.defer_capacity(store)?;
@@ -205,8 +207,8 @@ impl DroverService {
         let wait = self.ci.command_wait;
         let result = match check.run(cfg, store, self.worktrees.as_ref(), actor, wait, &watch)? {
             Ran::Done(result) => *result,
-            Ran::NoCapacity => {
-                check.defer_capacity(store)?;
+            Ran::NoCapacity(why) => {
+                check.defer_capacity(store, why)?;
                 return Ok(false);
             }
             Ran::Held(Held::Outdated(now)) => return self.record_stale(&check, &now, actor),

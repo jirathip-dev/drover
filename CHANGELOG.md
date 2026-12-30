@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Full checks on this host now run one at a time, across all repos and with the official checks included. A lane is told to
+  start its full check with the new `drover full-check`, which waits for its turn. `[check_runner.local] max_running` sets
+  how many may run at once. `light_fix_checks` stays off by default. See
+  [one full check at a time](docs/configuration.md#one-full-check-at-a-time) (#527).
 - `whole_suite_gates` under `[repo.<name>]` lists the gates that run the whole test suite. When one fails and
   `light_fix_checks` is on, the fix lane is told to run only the tests that failed, by name, and not the gate. A check on
   another machine sends these names back. With `light_fix_checks` and no Gatekeeper report, the lane is told not to rerun

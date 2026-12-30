@@ -3013,7 +3013,7 @@ pub fn drive_repo_with_context(
                 );
                 let pr_howto = impl_pr_howto(cfg, &cwd, &branch, &title, entry.issue);
                 let pr_body_note = pr_body_howto();
-                let finish_turn = finish_turn(cfg);
+                let finish_turn = format!("{}{}", finish_turn(cfg), full_turn::note(cfg, "impl", entry.issue));
                 let ask = |conventions: &str, how: &str| {
                     format!(
                         "Implement {repo_name}#{} ({title}) on branch `{branch}` targeting `{}`.\n\nIssue description:\n{body}\n{conventions}{notes}\n{how}{part_howto}{}",
@@ -3324,8 +3324,8 @@ pub fn drive_repo_with_context(
                         checks::Ran::Done(result) => check
                             .publish(*result, cfg, store, host, &expected_pr, actor, opened_asks, &mut report)
                             .inspect_err(failed)?,
-                        checks::Ran::NoCapacity => {
-                            entry.waiting = Some(check.capacity_wait());
+                        checks::Ran::NoCapacity(why) => {
+                            entry.waiting = Some(check.capacity_wait(why));
                             entry.updated_at = Store::now_ts();
                             store.with(|s| s.queue_save_drive_expected(entry, &expected_pr))?;
                         }
@@ -3809,6 +3809,7 @@ pub mod claim;
 mod closing;
 mod empty_pr;
 mod fix_check;
+mod full_turn;
 pub(crate) mod holds;
 mod landing;
 pub(crate) mod lane_error;

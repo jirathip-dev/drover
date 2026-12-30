@@ -10,7 +10,7 @@ use anyhow::Result;
 use std::collections::{HashSet, VecDeque};
 
 const IN_LINE: &str = "ready, merges after PR #";
-const MOVING: [&str; 14] = [
+const MOVING: [&str; 15] = [
     IN_LINE,
     "lane working (",
     checks::RUNNING,
@@ -22,6 +22,7 @@ const MOVING: [&str; 14] = [
     LEFTOVER_WAIT,
     HEAVY_WAIT,
     commands::WAIT,
+    commands::TURN_WAIT,
     SERIAL_WAIT,
     LAND_HOLD_WAIT,
     body_gate::PUSH_WAIT,

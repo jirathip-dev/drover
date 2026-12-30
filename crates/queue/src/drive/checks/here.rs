@@ -2,8 +2,9 @@ use super::repeat::{Ended, First, Rounds};
 use super::{with_ratchet, Check, HeadWatch, Ran, Watch};
 use crate::config::RepoConfig;
 use crate::db::StoreAccess;
+use crate::drive::full_turn::{self, Turn};
 use crate::drive::WorktreeManager;
-use crate::heavy::commands::Permit;
+use crate::heavy::commands::{Permit, TURN_WAIT, WAIT};
 use crate::model::RemotePass;
 use crate::process::{go_on, Clock, Left, Limit, Stop};
 use crate::worktree::{Bounds, Keep};
@@ -16,14 +17,61 @@ type Env = BTreeMap<String, String>;
 
 const PERMIT_PAUSE: Duration = Duration::from_secs(1);
 
+struct Admitted {
+    taken: Option<(bool, String)>,
+    env: Env,
+    permit: Option<Permit>,
+    turn: Turn,
+}
+
 impl Check {
-    fn admitted(&self, cfg: &RepoConfig, wait: Duration, watch: &Watch<'_>) -> Result<Option<(Env, Option<Permit>)>> {
+    fn admitted(
+        &self,
+        cfg: &RepoConfig,
+        wait: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<std::result::Result<Admitted, &'static str>> {
+        let stop = watch.outdated.map(HeadWatch::stop);
+        let early = self.turn_of_a_running_one(cfg)?;
+        let taken = self.kept.finish(self.runner.limit(), stop.as_deref(), watch.stop)?;
+        let turn = match early.filter(Turn::is_within) {
+            Some(turn) => Some(turn),
+            None => self.turn(cfg, wait, watch)?,
+        };
+        let Some(turn) = turn else { return Ok(Err(TURN_WAIT)) };
         let mut env = cfg.lane_env()?;
+        turn.mark(&mut env);
         let permit = self.permit(cfg, wait, watch)?;
         if let Some(permit) = &permit {
             permit.mark(&mut env);
+        } else if cfg.command_pool.is_some() {
+            return Ok(Err(WAIT));
         }
-        Ok((cfg.command_pool.is_none() || permit.is_some()).then_some((env, permit)))
+        Ok(Ok(Admitted {
+            taken,
+            env,
+            permit,
+            turn,
+        }))
+    }
+
+    fn turn(&self, cfg: &RepoConfig, wait: Duration, watch: &Watch<'_>) -> Result<Option<Turn>> {
+        let outdated = watch.outdated.map(HeadWatch::stop);
+        let taken = self.kept.is_taken();
+        let wait = if taken { Duration::MAX } else { wait };
+        full_turn::take(cfg, self.entry.issue, wait, &|| {
+            go_on(outdated.as_deref())?;
+            if taken && (watch.stop)() {
+                self.kept.leave();
+                return Err(Left.into());
+            }
+            go_on(Some(watch.stop))
+        })
+    }
+
+    fn turn_of_a_running_one(&self, cfg: &RepoConfig) -> Result<Option<Turn>> {
+        let record = self.kept.record()?;
+        record.map_or(Ok(None), |record| full_turn::take_back(cfg, self.entry.issue, &record))
     }
 
     fn permit(&self, cfg: &RepoConfig, wait: Duration, watch: &Watch<'_>) -> Result<Option<Permit>> {
@@ -57,10 +105,11 @@ impl Check {
         let stop = watch.outdated.map(HeadWatch::stop);
         let limit = self.runner.limit();
         let clock = limit.map(Clock::start);
-        let taken = self.kept.finish(limit, stop.as_deref(), watch.stop)?;
-        let Some((env, permit)) = self.admitted(cfg, wait, watch)? else {
-            return Ok(Ran::NoCapacity);
+        let admitted = match self.admitted(cfg, wait, watch)? {
+            Ok(admitted) => admitted,
+            Err(why) => return Ok(Ran::NoCapacity(why)),
         };
+        let (taken, env, permit, _turn) = (admitted.taken, admitted.env, admitted.permit, admitted.turn);
         let lease = permit.as_ref().map(Permit::lease);
         let clock = clock.filter(|_| taken.is_some()).or_else(|| limit.map(Clock::start));
         let remote = self.finishing(cfg).filter(|_| taken.is_none());

@@ -876,6 +876,26 @@ Default: none, so the part applies its rules to no measured rows.
 - `StatusReport::mismatch` compares the config file with the running service. It is empty when no service answers.
 - A check deferred for command capacity keeps its retry and still counts any fast-path bypass.
 
+### Turns of full checks
+
+- `Turns` is a pool of its own beside the heavy commands, in the `.full-checks` directory next to the state database.
+  `Config::load` sets it for every repo. A config that was not read from a file has none, and then nothing waits.
+- `Turns::wait` keeps one place in line for as long as it waits. `None` means that the time was over first.
+- `Turns::run` and an official check hold the turn in their own process. No child inherits it, unlike a command lease, so a
+  daemon that a check leaves behind can not keep every later check waiting.
+- `Permit::mark_turn` makes `RECORD` write the first process of the check, and when it began, to `holder-<nonce>` beside the
+  queue. The turn is taken while its lock is held or that process runs. So it outlives a Drover or a `drover full-check`
+  that was killed. If `ps` fails, the process counts as running.
+- `Turns::take_back` gives a kept check its turn back after a restart. A check that runs without one gets one at once,
+  with `within` false if that is beyond the limit. Drop that one when the check has ended, and wait in line for the rest.
+- `Turns` reads `max_running` from the config file at each look, so a change needs no restart, in a waiting lane too. While
+  the file can not be read or the number is not valid, the last good one counts.
+- `Turns::run` starts the command in its own process group. The turn ends only when that group is gone, after a stop too.
+  The command has the stdin, stdout and stderr of this process. That group is not in the foreground of a terminal, so a
+  terminal as stdin is replaced by an empty one.
+- An official check takes its turn before its heavy slot and never waits for a turn while it holds a slot.
+- `Ran::NoCapacity` carries the reason that the entry shows while it waits.
+
 ### Command leases
 
 Each check, retry, scheduled job and ratchet measure inherits a duplicate

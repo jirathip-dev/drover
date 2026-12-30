@@ -957,8 +957,9 @@ impl Config {
         let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
         let parsed: Self = parse_without_values(&raw).with_context(|| format!("parsing config {}", path.display()))?;
         let mut cfg = parsed.checked()?;
+        let path = std::path::absolute(path)?;
+        crate::heavy::commands::share_turns(&mut cfg, &path);
         if cfg.heavy_commands {
-            let path = std::path::absolute(path)?;
             crate::heavy::commands::configure(&mut cfg, Some(&path));
         }
         Ok(cfg)

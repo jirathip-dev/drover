@@ -103,6 +103,11 @@ impl Running {
         Ok((private(&run.join(OUT))?, private(&run.join(ERR))?))
     }
 
+    /// The record of a kept check, which names its first process.
+    pub fn recorded(&self) -> Result<Option<String>> {
+        self.0.as_deref().map_or(Ok(None), read_record)
+    }
+
     /// The end of what a kept check wrote, with its `status`.
     pub fn output(&self, status: ExitStatus) -> Result<Output> {
         let run = self.0.as_ref().context("nothing was kept")?;

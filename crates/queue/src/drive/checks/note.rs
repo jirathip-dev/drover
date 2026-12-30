@@ -27,6 +27,12 @@ impl Kept {
         self.since.is_some()
     }
 
+    pub(super) fn record(&self) -> Result<Option<String>> {
+        let run = self.run.borrow();
+        let run = run.as_ref().filter(|_| self.is_taken());
+        run.map_or(Ok(None), Running::recorded)
+    }
+
     pub(super) fn forget(&self) {
         drop(self.run.take());
     }

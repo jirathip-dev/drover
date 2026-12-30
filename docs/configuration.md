@@ -454,8 +454,8 @@ Antigravity agents do not work on a VM yet (a limit in Shed 0.5). Why it is buil
 
 ## Light checks in fix lanes
 
-By default a fix lane runs the repo's full check before it finishes, and the official check then runs it again. A
-repo can leave the full run to the official check:
+By default a fix lane runs the repo's full check before it finishes, and the official check then runs it again. Each of
+these runs [waits for its turn](#one-full-check-at-a-time). A repo can leave the full run to the official check:
 
 ```toml
 [repo.my-repo]
@@ -483,17 +483,71 @@ then told to rerun a failing command from the findings, but never the full check
 
 **Two failed fix rounds in a row.** When the official check has failed on two fix rounds of the same PR with no pass
 in between, each later fix lane also runs the full check once, until the official check passes. That run includes the
-gates in `whole_suite_gates`.
+gates in `whole_suite_gates`, and it waits for its turn.
 
 **What does not change.** `drover/checks` on the exact commit still decides the merge, and a lane's own check never
 counts for it. A repo whose `check_cmd` does not start with `./.gatekeeper/run check` or `gatekeeper check` keeps the
 full check. A `DROVER_PRIVATE_NAMES=…` prefix that repeats the repo's `private_names` is fine.
+
+**Why it is off by default,** also for a repo with Gatekeeper:
+
+- The turns already keep full checks from running at the same time, with the setting on or off.
+- With one local slot, the official check reuses the gate results of the lane. The setting then saves little, and a
+  failure that the lane would have found costs a fix round.
+- It needs `whole_suite_gates` to be right for the repo. Without that list, a lane runs a failed test gate whole, and
+  such a single gate takes no turn.
 
 **Before you turn it on.** The official check reuses gate results from lanes, so without them it has more to run. Give
 the repo a [remote check runner](#check-runners) or more than one local slot first. Start with one repo and restart the
 daemon after the edit. For a few days compare its failure rate, fix rounds per PR and host load with the days before.
 `checks-fail` and `batch-checks-fail` events list the gates that failed in `failed_gates`, which is empty when no gate
 was named. Turn the setting off again if fix rounds rise.
+
+## One full check at a time
+
+Full checks of several lanes at once overload the host, and tests that depend on time then fail. So a full check on this
+host waits for its turn, across all repos. This needs no setting.
+
+| Who | What it runs | Takes a turn |
+|---|---|---|
+| Impl lane | What the issue and the repo's own instructions ask for. Drover's prompt says "run tests", not which. If it runs the full check or the whole test suite, it is told to do so in its turn | For those two, yes |
+| Fix lane | The full check, or the [light check](#light-checks-in-fix-lanes) and after two failed rounds the full check once | For the full check, yes |
+| Official check and batch check on this host | The repo's check command, with its repeats and ratchet part | Yes |
+| Official check on another machine | The same, there | No |
+| Lane on a [cloud VM](#cloud-lanes) | The same as an impl lane, there | No |
+| Single gates, tests of a change, scheduled [jobs](jobs.md) | | No |
+
+A lane takes its turn with a command that its prompt spells out:
+
+```sh
+drover full-check --repo my-repo --issue 12 --role fix -- ./.gatekeeper/run check
+```
+
+It waits, runs the command in a process group of its own, and ends with the same exit code. What the command leaves
+running in that group is ended with it, and then the turn ends. When `drover full-check` gets a stop signal, it asks the
+whole group to stop and ends what is left after 30 seconds. If `drover full-check` itself is killed, the command goes on
+and keeps the turn until it ends. A lane that does not use `drover full-check` is not held back, so the turns depend on lanes following
+their prompt.
+
+- **How many at once.** As many as this host may run official checks: `max_running` under
+  [`[check_runner.local]`](#check-runners), 1 by default. A change counts at once, also for checks that wait already.
+  With a lower number, running checks go on and the next one starts when there is room.
+- **Order.** First come, first served. Official checks and fix lanes go before impl lanes, but after two of them in a
+  row the longest waiting impl lane is next.
+- **Seeing it.** A check that waits for its turn keeps its place and shows as `checks running`. `drover waiting` names the
+  lane or check it waits for, with its process group. A manual `drover drive` does not wait: the check says `waiting until another full check on this host ends` and is tried again at
+  the next drive.
+- **Ending one that hangs.** A turn has no time limit. If `drover waiting` says `process group 4321`, run
+  `kill -TERM -4321`, with the minus sign before the number. If it is still there after a minute, run
+  `kill -KILL -4321`. That ends this check only, and it counts as failed. A check that Drover started never shows the
+  process of Drover itself: `between two steps of Drover` means that nothing of it runs at the moment, so look again.
+- **With [command limits](#command-limits-for-heavy-repos).** A full check takes its turn first and then its build slots.
+- **Restarts.** A check that goes on while Drover restarts keeps its turn, and the new Drover takes both back. If such a
+  check has no turn, for example because an older Drover started it, it counts at once, even beside a lane that has the
+  only turn. Nothing else starts until there is room again.
+
+The turns are kept in the `.full-checks` directory next to the state database. `state_db` must be an absolute path, as it
+is by default. With a relative one there are no turns.
 
 ## The PR body gate
 

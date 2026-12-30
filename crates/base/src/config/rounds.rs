@@ -1,4 +1,5 @@
 use super::AutoAnswer;
+use crate::heavy::commands::Turns;
 use serde::{Deserialize, Serialize};
 
 /// How the review and fix rounds of a PR go.
@@ -16,6 +17,9 @@ pub struct RoundsConfig {
     /// Routine asks Drover may answer itself (`[[repo.<name>.auto_answer]]`), each up to its limit. Empty asks the owner everything.
     #[serde(default, rename = "auto_answer", skip_serializing_if = "Vec::is_empty")]
     pub auto_answers: Vec<AutoAnswer>,
+    /// Where full checks on this host wait for their turn. Set when the config is read from its file, never written to it.
+    #[serde(skip)]
+    pub turns: Option<Turns>,
 }
 
 impl Default for RoundsConfig {
@@ -25,6 +29,7 @@ impl Default for RoundsConfig {
             light_fix_checks: false,
             whole_suite_gates: Vec::new(),
             auto_answers: Vec::new(),
+            turns: None,
         }
     }
 }

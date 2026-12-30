@@ -289,6 +289,19 @@ pub fn run_holding(
     spawn_and_wait(cmd, &until, held.map_or(Stderr::Capture, Stderr::Hold))
 }
 
+pub(crate) fn run_attached(cmd: &mut Command, stop: &dyn Fn() -> bool) -> Result<ExitStatus> {
+    let until = Until {
+        limit: Duration::MAX.into(),
+        group: true,
+        grace: true,
+        stop: Some(stop),
+        leave: None,
+    };
+    let mut child = cmd.process_group(0).spawn()?;
+    let (_open, no_stdout) = mpsc::channel();
+    Ok(wait(&mut child, &no_stdout, Instant::now(), &until, None)?.0)
+}
+
 /// Runs `cmd` for as long as it takes and passes its output on line by line, with `shown.0` replaced by `shown.1`. When `stop` ends it, it gets time to clean up.
 pub fn run_passing_on(cmd: &mut Command, shown: (&str, &str), stop: &dyn Fn() -> bool) -> Result<ExitStatus> {
     let until = Until {

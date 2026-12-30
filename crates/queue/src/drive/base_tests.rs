@@ -33,7 +33,7 @@ pub(in crate::drive) fn without_base() -> Result<(Rig, PathBuf)> {
     Ok((rig, origin))
 }
 
-fn check(rig: &Rig, name: RunnerName) -> Result<Check> {
+pub(in crate::drive) fn check(rig: &Rig, name: RunnerName) -> Result<Check> {
     let mut entry = sample_entry(1, IssueStage::Checking);
     (entry.pr_number, entry.waiting) = (Some(10), Some(RUNNING.into()));
     entry.head_sha = Some(rig.head.clone());

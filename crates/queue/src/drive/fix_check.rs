@@ -1,5 +1,5 @@
 use super::remote::{self, MOST_TESTS};
-use super::{body_gate, checks, finish_turn, pr_body};
+use super::{body_gate, checks, finish_turn, full_turn, pr_body};
 use crate::config::RepoConfig;
 use crate::model::{Failed, FailedCheck, QueueEntry};
 use crate::repo_ctx::RepoConventions;
@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const FULL_CHECK_AFTER: u32 = 2;
+const ROLE: &str = "fix";
 
 pub(super) struct Report {
     cwd: PathBuf,
@@ -59,7 +60,7 @@ pub(super) fn handoff(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, branch: &st
     let body = crate::needs::LANE_BODY;
     let light = light_steps(cfg, entry, pr, cwd);
     let gated = body_gate::lane_note(cfg, cwd);
-    let steps = light.unwrap_or_else(|| full_steps(&cfg.integration));
+    let steps = light.unwrap_or_else(|| full_steps(cfg, entry.issue));
     let commit_step = if cfg.drover_pushes() {
         format!(
             "Commit on `{branch}` (do NOT run `git push`: Drover will leak-scan and push `{branch}` after you finish)."
@@ -81,10 +82,16 @@ pub(super) fn gate_run(tool: &str, only: &str, integration: &str) -> String {
     format!("`GATEKEEPER_HEAD=$(git rev-parse HEAD) {tool}{only} --base origin/{integration} --pr-body {body}`")
 }
 
-fn full_steps(integration: &str) -> String {
-    let run = gate_run(&crate::needs::gatekeeper_check_cmd(), "", integration);
+fn full_run(cfg: &RepoConfig, issue: u64, tool: &str) -> String {
+    let turn = full_turn::prefix(cfg, ROLE, issue);
+    gate_run(&format!("{turn}{tool}"), "", &cfg.integration)
+}
+
+fn full_steps(cfg: &RepoConfig, issue: u64) -> String {
+    let run = full_run(cfg, issue, &crate::needs::gatekeeper_check_cmd());
+    let turns = full_turn::note(cfg, ROLE, issue);
     format!(
-        "Run the repo's check command. For Gatekeeper use {run}. Fix failures locally, including \
+        "Run the repo's check command. For Gatekeeper use {run}.{turns} Fix failures locally, including \
          core/duplication, rust/complexity, core/test-health and core/pr-body. After any new commit, refresh \
          the SHA and rerun checks until green."
     )
@@ -105,9 +112,10 @@ fn light_steps(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, cwd: &Path) -> Opt
         format!(
             "4. The official check failed on the last {rounds} fix rounds, so once steps 1 to 3 pass, run the full \
              check once: {}. If it fails, fix what it names, commit, and repeat steps 1 to 3 plus one `--gate` run \
-             for each gate it named{}. Do not run the full check a second time.",
-            run(""),
-            except_suites(cfg)
+             for each gate it named{}. Do not run the full check a second time.{}",
+            full_run(cfg, entry.issue, &tool),
+            except_suites(cfg),
+            full_turn::note(cfg, ROLE, entry.issue)
         )
     } else {
         "Beyond these steps, run neither the full check nor the whole test suite: the official check is the only full \

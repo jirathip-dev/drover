@@ -1,9 +1,11 @@
+use crate::config::RepoConfig;
 use crate::drive::holds::is_hold;
 use crate::drive::{lane_error, LAND_HOLD_WAIT};
 use crate::flow::{is_repeated_failure, unresolved_blockers};
 use crate::model::{
     AskRecord, BundleLink, InFlight, IssueStage, LandHold, LaneInfo, QueueEntry, CAP_WAIT, FLEET_SCOPE,
 };
+use crate::records::batch::RUNNING;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -111,6 +113,18 @@ pub fn explain(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<WaitRow> {
         age_secs: facts.now.saturating_sub(entry.updated_at).max(0),
         bundle: entry.bundle.clone(),
     })
+}
+
+/// Like `explain`, and names the full check on this host that a running official check waits for.
+#[must_use]
+pub fn explain_here(entry: &QueueEntry, facts: &RepoFacts<'_>, cfg: &RepoConfig) -> Option<WaitRow> {
+    let mut row = explain(entry, facts)?;
+    let running = entry.waiting.as_deref().is_some_and(|w| w.contains(RUNNING));
+    let turns = cfg.rounds.turns.as_ref().filter(|_| running);
+    if let Some(why) = turns.and_then(|turns| turns.holds_up(entry.issue)) {
+        row.why = why;
+    }
+    Some(row)
 }
 
 type Verdict = (WaitKind, String, Option<String>);

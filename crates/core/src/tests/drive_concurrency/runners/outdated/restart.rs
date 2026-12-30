@@ -21,6 +21,8 @@ exit "$(cat CTL/exit)"
 fn rig(tag: &str, exit: u8) -> Result<Rig> {
     let r = Rig::new(tag, "pass", |cfg| {
         let ctl = cfg.work_dir.with_file_name("ctl");
+        cfg.state_db = cfg.work_dir.with_file_name("state.db");
+        crate::heavy::commands::share_turns(cfg, &ctl);
         if let Some(demo) = cfg.repo.get_mut("demo") {
             demo.check_cmd = Some(ctl.join("slow").display().to_string());
             demo.check_runners = Vec::new();
@@ -55,6 +57,12 @@ fn drover_ends_during_the_check(r: &Rig, issue: u64) -> Result<()> {
     Ok(())
 }
 
+fn lane_gets_a_turn(r: &Rig) -> Result<bool> {
+    let cfg = r.svc.read_cfg()?;
+    let turns = cfg.repo("demo")?.rounds.turns.as_ref().context("no turns")?;
+    Ok(turns.wait("fix", Some(99), Duration::ZERO, &|| Ok(()))?.is_some())
+}
+
 fn started(r: &Rig) -> Result<usize> {
     let all = r.svc.recent_events(Some("demo"), 200)?;
     Ok(all.iter().filter(|e| e.kind == "checks-started").count())
@@ -66,17 +74,56 @@ fn issue_430_a_restart_takes_back_the_running_check_of_the_same_head() -> Result
         let r = rig("restart-same", exit)?;
         let (issue, head) = r.pr("evidence")?;
         drover_ends_during_the_check(&r, issue)?;
+        assert!(!lane_gets_a_turn(&r)?, "a lane got the turn during the restart");
         let next = r.restarted()?;
         next.drive_daemon(None, "tick")?;
         next.drive_daemon(None, "tick")?;
         assert_eq!((r.log()?, r.state(&head)?), (vec!["run".to_string()], None));
+        assert!(!lane_gets_a_turn(&r)?, "a lane got the turn after the restart");
         r.let_go("go")?;
         next.wait_check_worker();
+        assert!(lane_gets_a_turn(&r)?, "its turn ended with it");
         assert_eq!(r.log()?, ["run", "done"]);
         assert_eq!(r.state(&head)?, Some(state));
         assert_eq!((started(&r)?, std::fs::read_dir(place(&r, issue))?.count()), (1, 0));
         assert_eq!(r.event("checks-taken-back")?.data["head_sha"], head);
     }
+    Ok(())
+}
+
+fn holders(r: &Rig) -> Result<Vec<PathBuf>> {
+    let turns = std::fs::read_dir(r.dir.join("state.full-checks"))?;
+    let all: std::io::Result<Vec<_>> = turns.map(|file| Ok(file?.path())).collect();
+    let is_holder = |path: &PathBuf| path.to_string_lossy().contains("/holder-");
+    Ok(all?.into_iter().filter(is_holder).collect())
+}
+
+#[test]
+fn issue_527_a_check_taken_back_beside_the_check_of_a_lane_counts_at_once() -> Result<()> {
+    let r = rig("restart-beside", 0)?;
+    let (issue, head) = r.pr("evidence")?;
+    drover_ends_during_the_check(&r, issue)?;
+    for holder in holders(&r)? {
+        std::fs::remove_file(holder)?;
+    }
+    let cfg = r.svc.read_cfg()?;
+    let turns = cfg.repo("demo")?.rounds.turns.as_ref().context("no turns")?;
+    let look = || Ok(());
+    let turn = |lane| turns.wait("fix", Some(lane), Duration::ZERO, &look);
+    let first = turn(98)?.context("no turn for the lane")?;
+    let next = r.restarted()?;
+    next.drive_daemon(None, "tick")?;
+    let long = Duration::from_secs(20);
+    wait_within(long, || holders(&r).map(|all| (!all.is_empty()).then_some(())))?.context("no turn")?;
+    drop(first);
+    assert!(turn(99)?.is_none(), "a lane started beside the check");
+    r.let_go("go")?;
+    next.wait_check_worker();
+    assert_eq!(
+        (r.log()?, r.state(&head)?),
+        (vec!["run".into(), "done".into()], Some(CheckState::Pass))
+    );
+    assert!(turn(99)?.is_some(), "its turn ended with it");
     Ok(())
 }
 

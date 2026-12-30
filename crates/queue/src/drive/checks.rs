@@ -215,7 +215,7 @@ impl ErrorMarker {
 }
 
 pub struct ResultAtHead {
-    ok: bool,
+    pub(super) ok: bool,
     tail: String,
     failed: Failed,
     ratchet: Option<Outcome>,
@@ -224,7 +224,7 @@ pub struct ResultAtHead {
 
 pub enum Ran {
     Done(Box<ResultAtHead>),
-    NoCapacity,
+    NoCapacity(&'static str),
     Held(Held),
 }
 
@@ -303,8 +303,8 @@ impl Check {
         }
     }
 
-    pub(super) fn capacity_wait(&self) -> String {
-        self.retry_wait(crate::heavy::commands::WAIT.into())
+    pub(super) fn capacity_wait(&self, why: &str) -> String {
+        self.retry_wait(why.into())
     }
 
     fn retry_wait(&self, wait: String) -> String {
@@ -315,7 +315,7 @@ impl Check {
         }
     }
 
-    pub fn defer_capacity(&self, store: StoreAccess<'_>) -> Result<()> {
+    pub fn defer_capacity(&self, store: StoreAccess<'_>, why: &str) -> Result<()> {
         let expected = ExpectedPrState::from_entry(&self.entry);
         store.with(|s| {
             s.queue_replace_check_wait(
@@ -323,7 +323,7 @@ impl Check {
                 self.entry.issue,
                 &expected,
                 RUNNING,
-                &self.capacity_wait(),
+                &self.capacity_wait(why),
             )
         })?;
         Ok(())

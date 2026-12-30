@@ -24,8 +24,15 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// Starts the shell script of a check that leads its own process group, before a login profile or anything else of the check runs. It opens a pipe that stays open while anything it starts still runs, and writes down that group and when it began. Without that record it ends before the check starts.
-pub const RECORD: &str = r#"if [ -n "${DROVER_CHECK_RECORD:-}" ]; then
+pub(crate) const TURN_ENV: &str = "DROVER_FULL_CHECK_TURN";
+
+/// Starts the shell script of a check that leads its own process group, before a login profile or anything else of the check runs. It opens a pipe that stays open while anything it starts still runs, and writes down that group and when it began. Without that record it ends before the check starts. In a turn for a full check it writes the same down there first.
+pub const RECORD: &str = r#"if [ -n "${DROVER_FULL_CHECK_TURN:-}" ]; then
+  LC_ALL=C TZ=UTC command -p ps -o pid=,lstart= -p "$$" >"$DROVER_FULL_CHECK_TURN.new" || exit 75
+  command -p mv "$DROVER_FULL_CHECK_TURN.new" "$DROVER_FULL_CHECK_TURN" || exit 75
+  unset DROVER_FULL_CHECK_TURN
+fi
+if [ -n "${DROVER_CHECK_RECORD:-}" ]; then
   command -p mkfifo "$DROVER_CHECK_RECORD/alive" || exit 75
   exec 7<>"$DROVER_CHECK_RECORD/alive" || exit 75
   LC_ALL=C TZ=UTC command -p ps -o pid=,lstart= -p "$$" >"$DROVER_CHECK_RECORD/new" || exit 75
@@ -114,6 +121,13 @@ impl Process {
         let me = me.context("`ps` did not list this process")?;
         Ok(ME.get_or_init(|| me))
     }
+}
+
+pub(crate) fn leader(record: &str) -> Result<Option<i32>> {
+    let Some(leader) = Process::recorded(record) else {
+        return Ok(None);
+    };
+    Ok((leader.now()? == Now::Runs).then_some(leader.pid))
 }
 
 fn answered(processes: &str, me: i32) -> Result<Vec<Process>> {

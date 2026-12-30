@@ -1,6 +1,7 @@
 mod attach;
 mod backup;
 mod bundle;
+mod full_check;
 mod heavy;
 mod held;
 mod invariants;

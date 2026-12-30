@@ -252,7 +252,7 @@ impl Rig {
                 self.remote_pass.replace(entry.workflow.remote_pass);
                 return Ok(Err(why.to_string()));
             }
-            Ran::NoCapacity => bail!("no capacity"),
+            Ran::NoCapacity(why) => bail!("no capacity: {why}"),
         };
         let (mut opened, mut report) = (Vec::new(), DriveReport::default());
         check.publish(

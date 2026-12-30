@@ -78,6 +78,8 @@ enum Cmd {
         #[command(subcommand)]
         sub: HeavyCmd,
     },
+    #[command(about = "Run a repo's full check once no other full check runs on this host")]
+    FullCheck(heavy::FullCheck),
     #[command(about = "Inspect tested staging snapshots or explicitly request validation or prepare owner review")]
     Promote(promote::Args),
     #[command(about = "Initialize config file if it does not exist")]
@@ -1876,6 +1878,7 @@ fn main() -> Result<()> {
             return drover_core::heavy::commands::run(&cfg, &repo, &command, std::time::Duration::from_secs(wait_secs));
         }
         Cmd::Promote(args) => return promote::run(&cfg, &args),
+        Cmd::FullCheck(args) => std::process::exit(heavy::full_check(&cfg, &args)?),
         Cmd::SelfUpdate {
             dry_run,
             channel,
@@ -2455,6 +2458,7 @@ fn main() -> Result<()> {
             sub: HeavyCmd::Run { .. },
         }
         | Cmd::Promote(_)
+        | Cmd::FullCheck(_)
         | Cmd::Attach { .. }
         | Cmd::Lessons { .. }
         | Cmd::Bench { .. }

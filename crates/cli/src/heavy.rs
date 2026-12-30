@@ -1,9 +1,11 @@
 use crate::backup::{stop_on_signal, ENDED_BY_TERM};
 use crate::print_json;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
+use drover_core::config::Config;
 use drover_core::heavy::commands::Call;
 use drover_core::heavy::{report::StatusReport, HeavySlots};
 use drover_core::lane_command;
+use std::ffi::OsString;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +23,27 @@ pub(crate) fn send(call: &Call<'_>) -> Result<i32> {
         return Ok(ENDED_BY_TERM);
     }
     code
+}
+
+#[derive(clap::Args)]
+pub(crate) struct FullCheck {
+    #[arg(long)]
+    repo: String,
+    #[arg(long)]
+    issue: Option<u64>,
+    #[arg(long, default_value = "manual")]
+    role: String,
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
+}
+
+pub(crate) fn full_check(cfg: &Config, args: &FullCheck) -> Result<i32> {
+    let turns = cfg.repo(&args.repo)?.rounds.turns.as_ref();
+    let turns = turns.context("full checks take turns only with a config file and an absolute state_db")?;
+    let stop = stop_on_signal(|| ())?;
+    let stopped = || stop.load(Ordering::SeqCst);
+    let say = |text: &str| eprintln!("drover: {text}");
+    turns.run(&args.role, args.issue, &args.command, &stopped, &say)
 }
 
 pub(crate) fn warn_bypass(bypass: &[String]) {

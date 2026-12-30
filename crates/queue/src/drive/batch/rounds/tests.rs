@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde_json::json;
 use std::time::Duration;
 
-fn batch(rig: &Rig) -> BatchCheck {
+pub(in crate::drive) fn batch(rig: &Rig) -> BatchCheck {
     BatchCheck {
         repo: "demo".into(),
         id: "b1".into(),
@@ -32,7 +32,7 @@ fn issue_440_a_batch_repeats_only_its_failed_gates_and_names_them() -> Result<()
         let rig = Rig::new(&[("rust/test", plan)])?;
         let check = batch(&rig);
         let store = StoreAccess::Direct(&rig.store);
-        match check.run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO)? {
+        match check.run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO, &|| false)? {
             Some(Verdict::Green(_)) => assert!(green),
             Some(Verdict::Red(_, failed)) => assert_eq!((green, failed.gates), (false, vec!["rust/test".to_string()])),
             _ => anyhow::bail!("no verdict"),
@@ -58,7 +58,7 @@ fn issue_440_a_host_fault_while_a_batch_plans_its_repeat_starts_no_repeat() -> R
         let rig = Rig::new(&[("rust/test", "red pass")])?;
         rig.break_the_plan(how)?;
         let store = StoreAccess::Direct(&rig.store);
-        let verdict = batch(&rig).run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO)?;
+        let verdict = batch(&rig).run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO, &|| false)?;
         let host = matches!(verdict, Some(Verdict::HostError(_)));
         assert_eq!(
             (host, matches!(verdict, Some(Verdict::Green(_)))),
@@ -77,7 +77,7 @@ fn issue_439_a_batch_check_brings_a_missing_base_back_or_blames_no_member() -> R
     let (rig, origin) = without_base()?;
     let run = || {
         let store = StoreAccess::Direct(&rig.store);
-        batch(&rig).run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO)
+        batch(&rig).run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO, &|| false)
     };
     assert!(matches!(run()?, Some(Verdict::Green(_))));
     std::fs::remove_dir_all(origin)?;
@@ -108,7 +108,7 @@ fn issue_439_a_missing_base_leaves_no_guarded_member_out() -> Result<()> {
     });
     let run = |check: &BatchCheck| {
         let store = StoreAccess::Direct(&rig.store);
-        check.run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO)
+        check.run(&rig.cfg, store, &rig.trees, "test", Duration::ZERO, &|| false)
     };
     assert!(matches!(run(&check)?, Some(Verdict::Green(_))));
     let lose = || drover_checks::test_support::git(&rig.cwd, &["update-ref", "-d", "refs/remotes/origin/staging"]);

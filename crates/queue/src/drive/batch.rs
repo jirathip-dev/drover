@@ -1,7 +1,7 @@
 mod form;
 mod land;
 mod merging;
-mod rounds;
+pub(super) mod rounds;
 
 use crate::records::batch::{numbers, short, Batch, Member, Phase, Step, BRANCH_PREFIX, MEMBER_WAIT, RUNNING};
 pub(crate) use crate::worktree::batch_tree::{BatchTree, CheckRun, DIR};
@@ -10,6 +10,7 @@ pub(crate) use merging::MERGING;
 use merging::{clock, Seen};
 
 use super::checks::{gate_invocation, record_failure, Reservation, Work};
+use super::full_turn::{admit_batch, CAPACITY_WAIT};
 use super::slot::Slot;
 use super::{pr_body, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost, WorktreeManager};
 use crate::check_runner::{Runner, WORKER_WAIT};
@@ -197,8 +198,12 @@ impl BatchCheck {
         worktrees: &dyn WorktreeManager,
         actor: &str,
         wait: std::time::Duration,
+        stop: &dyn Fn() -> bool,
     ) -> Result<Option<Verdict>> {
-        match (self.run_within(cfg, store, worktrees, actor, wait), self.runner.limit()) {
+        match (
+            self.run_within(cfg, store, worktrees, actor, wait, stop),
+            self.runner.limit(),
+        ) {
             (Err(err), Some(limit)) if is_timeout(&err) => Ok(Some(Verdict::HostError(TimedOut(limit).to_string()))),
             (ran, _) => ran,
         }
@@ -211,20 +216,14 @@ impl BatchCheck {
         worktrees: &dyn WorktreeManager,
         actor: &str,
         wait: std::time::Duration,
+        stop: &dyn Fn() -> bool,
     ) -> Result<Option<Verdict>> {
         let tree = worktrees
             .batch_tree()
             .ok_or_else(|| anyhow!("no scratch worktree support"))?;
         let mut env = cfg.lane_env()?;
-        let permit = match &cfg.command_pool {
-            Some(pool) => match pool.check(self.lead, wait)? {
-                Some(permit) => {
-                    permit.mark(&mut env);
-                    Some(permit)
-                }
-                None => return Ok(None),
-            },
-            None => None,
+        let Some((_turn, permit)) = admit_batch(cfg, self.lead, wait, stop, &mut env)? else {
+            return Ok(None);
         };
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
         let mut guards = Guards {
@@ -250,7 +249,7 @@ impl BatchCheck {
     pub fn defer_capacity(&self, store: StoreAccess<'_>) -> Result<()> {
         store.with(|s| {
             s.in_immediate_tx(|s| match s.batch_get(&self.repo, &self.id)? {
-                Some(batch) if batch.active() => show(s, &batch, crate::heavy::commands::WAIT),
+                Some(batch) if batch.active() => show(s, &batch, CAPACITY_WAIT),
                 _ => Ok(()),
             })
         })
@@ -592,7 +591,8 @@ impl BatchCtx<'_> {
         };
         let store = self.lane.store;
         store.with(|s| self.event(s, None, "batch-checks-started", &check.event()))?;
-        match check.run(self.cfg(), store, self.worktrees, self.actor, std::time::Duration::ZERO) {
+        let wait = std::time::Duration::ZERO;
+        match check.run(self.cfg(), store, self.worktrees, self.actor, wait, &|| false) {
             Ok(Some(verdict)) => {
                 let kind = verdict.word();
                 let left_out = matches!(verdict, Verdict::LeftOut(_));

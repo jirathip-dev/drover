@@ -1210,7 +1210,7 @@ impl DroverService {
                 bundled_done,
                 now,
             };
-            rows.extend(entries.iter().filter_map(|e| waiting::explain(e, &facts)));
+            rows.extend(entries.iter().filter_map(|e| waiting::explain_here(e, &facts, rcfg)));
         }
         Ok(rows)
     }
