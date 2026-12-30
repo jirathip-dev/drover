@@ -392,8 +392,13 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `HeadWatch` reads the PR on a thread of its own, so a slow host never delays the end of a check or its time limit. The
   thread ends when the `HeadWatch` is dropped.
-- A failed lookup, an answer with another PR number and an empty head are not a change. Only another head, or a state
-  other than open, is.
+- Each look reads the PR with `RepoHost::get_pr_fresh`, so a cached answer can neither hide a change nor make one up.
+- A failed lookup, an answer with another PR number and an empty head are not a change. Only another head, another text
+  or a state other than open is.
+- Before a failed check is repeated, the PR, the queue and the checkout are each looked at on their own. One that cannot
+  be read is no change and does not hide a change in the others. With no change seen, the check is repeated.
+- `Outdated::now` is `None` when the host could not be read at that look. The `checks-stale` event then has `null` as
+  `new_head_sha` and `pr_state`.
 - A check that already has its result still has to pass `Check::settle`. `Settled::Fits` holds the drive lock until the
   result is stored. `Settled::Stale` has the PR as it is now.
 - `Check::settle` first looks at the commit, branch and uncommitted changes of the checkout, without the drive lock. A

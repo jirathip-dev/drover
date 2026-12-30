@@ -91,7 +91,9 @@ fn issue_512_a_change_of_the_settings_during_a_pause_still_throws_the_result_awa
         .for_each(|r| (r.paused, r.max_rounds) = (true, r.max_rounds + 1));
     h.svc.replace_config(cfg)?;
     h.finish_worker(&done)?;
-    assert_eq!((h.told("checks-pass")?.len(), h.told("checks-stale")?.len()), (0, 1));
+    let stale = h.told("checks-stale")?;
+    assert_eq!((h.told("checks-pass")?.len(), stale.len()), (0, 1));
+    assert_eq!(stale[0]["reason"], "settings changed");
     Ok(())
 }
 

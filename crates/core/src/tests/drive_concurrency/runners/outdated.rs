@@ -108,7 +108,7 @@ fn a_new_commit_ends_the_check_and_is_checked_next_without_a_repair_round() -> R
         let (run, _gate) = running(&format!("outdated-{gate}"), runner, gate, measure)?;
         let new = run.push()?;
         run.r.svc.wait_check_worker();
-        let stale = json!({"pr": run.pr()?, "head_sha": run.head, "new_head_sha": new, "pr_state": "open"});
+        let stale = json!({"pr": run.pr()?, "head_sha": run.head, "new_head_sha": new, "pr_state": "open", "reason": "new head"});
         assert_eq!(run.r.event("checks-stale")?.data, stale, "{gate}");
         let entry = run.r.entry(run.issue)?;
         assert_eq!((entry.round, entry.failed_heads.len()), (0, 0), "{gate}");
@@ -128,10 +128,49 @@ fn a_closed_pr_ends_its_check_and_nothing_new_starts() -> Result<()> {
     let close = |pr: &mut crate::model::HostPr| pr.state = "closed".into();
     run.r.host.with_state(|s| s.prs.values_mut().for_each(close))?;
     run.r.svc.wait_check_worker();
-    assert_eq!(run.r.event("checks-stale")?.data["pr_state"], "closed");
+    let stale = run.r.event("checks-stale")?.data;
+    assert_eq!(
+        (&stale["pr_state"], &stale["reason"]),
+        (&json!("closed"), &json!("PR closed"))
+    );
+    assert_eq!(run.r.waiting(run.issue)?, "the check no longer counts: PR closed");
     run.r.tick()?;
     run.r.tick()?;
     assert_eq!((run.started()?, run.r.state(&run.head)?), (1, None));
+    Ok(())
+}
+
+#[test]
+fn issue_512_a_new_text_ends_the_check_and_during_a_pause_the_next_one_waits_for_its_end() -> Result<()> {
+    for paused in [false, true] {
+        let tag = format!("outdated-text-{paused}");
+        let (run, _gate) = running(&tag, RunnerName::Local, "here", Measure::Nothing)?;
+        let pause = |on: bool| -> Result<()> {
+            let mut cfg = (*run.r.svc.read_cfg()?).clone();
+            cfg.repo.values_mut().for_each(|repo| repo.paused = on);
+            run.r.svc.replace_config(cfg)
+        };
+        pause(paused)?;
+        let reword = |pr: &mut crate::model::HostPr| pr.body.push_str(" more");
+        run.r.host.with_state(|s| s.prs.values_mut().for_each(reword))?;
+        run.r.svc.wait_check_worker();
+        assert_eq!(run.r.event("checks-stale")?.data["reason"], "text changed");
+        let next = if paused {
+            ", waiting for the end of the pause"
+        } else {
+            ""
+        };
+        let wait = format!("the check no longer counts: text changed{next}");
+        assert_eq!(run.r.waiting(run.issue)?, wait);
+        std::fs::remove_file(run.r.ctl.join("here"))?;
+        if paused {
+            run.r.tick()?;
+            assert_eq!((run.started()?, run.r.waiting(run.issue)?), (1, wait));
+            pause(false)?;
+        }
+        run.r.tick()?;
+        assert_eq!((run.started()?, run.r.state(&run.head)?), (2, Some(CheckState::Pass)));
+    }
     Ok(())
 }
 
@@ -190,7 +229,7 @@ fn a_new_commit_during_the_last_look_at_the_checkout_gets_no_verdict_for_the_old
         }
         run.r.svc.wait_check_worker();
         assert_eq!(run.filter("filtered"), !seen_while_blocked, "{tag}");
-        let stale = json!({"pr": run.pr()?, "head_sha": run.head, "new_head_sha": new, "pr_state": "open"});
+        let stale = json!({"pr": run.pr()?, "head_sha": run.head, "new_head_sha": new, "pr_state": "open", "reason": "new head"});
         assert_eq!(run.r.event("checks-stale")?.data, stale, "{tag}");
         assert_eq!(run.r.state(&run.head)?, None, "{tag}");
         assert!(cleared()? > before, "{tag}: the next drive may read the old commit");

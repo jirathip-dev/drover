@@ -406,7 +406,7 @@ fn daemon_check_is_not_dispatched_for_a_retargeted_pr() -> Result<()> {
         .svc
         .recent_events(Some("demo"), 10)?
         .iter()
-        .any(|e| e.kind == "checks-stale"));
+        .any(|e| e.kind == "checks-stale" && e.data["reason"] == "PR changed"));
     for _ in 0..3 {
         h.daemon_tick()?;
     }
@@ -650,7 +650,7 @@ fn daemon_check_does_not_advance_past_a_new_owner_ask() -> Result<()> {
         .svc
         .recent_events(Some("demo"), 10)?
         .iter()
-        .any(|e| e.kind == "checks-stale"));
+        .any(|e| e.kind == "checks-stale" && e.data["reason"] == "queue entry changed"));
     Ok(())
 }
 

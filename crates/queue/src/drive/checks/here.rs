@@ -148,7 +148,7 @@ impl Check {
             ready: &|limit| worktrees.confirm_base(cfg, &self.cwd, &bounds(limit)),
             run: &run,
             note: &|again| {
-                go_on(stop.as_deref())?;
+                self.may_repeat(watch, stop.as_deref(), cfg, store, worktrees)?;
                 self.kept.forget();
                 self.note_repeat(again, cfg, store, actor)
             },

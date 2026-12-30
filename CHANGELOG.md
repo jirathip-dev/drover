@@ -185,6 +185,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A changed PR text now ends its running check after about a minute, like a new commit does. Before, the check ran to its end and
+  its result was thrown away. The `checks-stale` event says why in `reason`, the issue no longer shows `checks running`
+  after it, and Drover does not repeat a failed check whose result can no longer count (#512).
 - A review that cannot reach `sccache` in its sandbox no longer makes the next check fail. Cargo saved the failed answer
   of the compiler in the build folder and used it again, so a good PR went through a fix round with nothing to fix.
   Checks, ratchet measures and lanes now run with `CARGO_CACHE_RUSTC_INFO=0`; a value in the repo's `env` wins. See

@@ -2,10 +2,11 @@ use super::{acquire_drive_lock, DriveReport, DroverService, RepoConfig};
 use crate::config::Config;
 use crate::db::ExpectedPrState;
 use crate::drive::batch::{BatchCheck, Verdict};
-use crate::drive::checks::{Check, HeadWatch, Held, Ran, Reservation, Settled, Work, STALE, STARTED, TAKEN_BACK};
+use crate::drive::checks::{
+    Check, HeadWatch, Held, Outdated, Ran, Reservation, Settled, Work, STALE, STARTED, TAKEN_BACK,
+};
 use crate::drive::slot::{Claimed, Place};
 use crate::lockfile::{self, LockGuard, Mode};
-use crate::model::HostPr;
 use anyhow::{ensure, Result};
 use serde_json::json;
 use std::cell::RefCell;
@@ -246,12 +247,14 @@ impl DroverService {
         published.map(|()| true)
     }
 
-    fn record_stale(&self, check: &Check, now: &HostPr, actor: &str) -> Result<bool> {
+    fn record_stale(&self, check: &Check, now: &Outdated, actor: &str) -> Result<bool> {
         let entry = &check.entry;
         if let Ok(host) = self.host(&entry.repo) {
             host.invalidate_cache();
         }
         self.append_event(&entry.repo, Some(entry.issue), STALE, actor, &check.stale(now))?;
+        let paused = self.read_cfg()?.repo(&entry.repo).is_ok_and(|cfg| cfg.paused);
+        check.say_stale(now, paused, self.store_access())?;
         Ok(true)
     }
 }

@@ -66,12 +66,18 @@ the drive lock. Before removing a checkout it checks live lanes and the current 
 A busy drive defers the removal. The worker's checkout and measurement base stay protected, and
 `clean --yes` asks you to retry after the run. An unlocked file left by a stopped daemon is harmless. Do not remove the lock file.
 
-While a check runs, the daemon looks at the PR on its host about once a minute. If the PR has another head, or was closed
-or merged, the check ends early: its command gets `TERM` and up to 10 seconds to clean up, then `KILL`. A
-`checks-stale` event names both commits as `head_sha` and `new_head_sha`, with the PR's state in `pr_state`. It uses no
-fix round, the old commit is not tried again, and the new one is checked next. A push that only merges the base counts
-as a new commit too. When the host cannot be reached, or only the PR text changed, the check goes on. Batch checks and
-the checks of a manual `drover drive` are not stopped this way.
+While a check runs, the daemon looks at the PR on its host about once a minute. If the PR has another head or another
+text, or was closed or merged, the check ends early: its command gets `TERM` and up to 10 seconds to clean up, then
+`KILL`. A `checks-stale` event names both commits as `head_sha` and `new_head_sha`, with the PR's state in `pr_state`,
+and gives the `reason`. It uses no fix round. An old commit is not tried again, and the next check takes the PR as it
+is then. A push that only merges the base counts as a new commit too. When the host cannot be reached, the check goes
+on. Batch checks and the checks of a manual `drover drive` are not stopped this way.
+
+The `reason` is `new head`, `text changed`, `PR closed`, `PR changed` (draft, branch or base), `queue entry changed`,
+`settings changed` or `checkout changed`. The issue then shows `the check no longer counts` with that reason, and while the
+repo is paused that it waits for the end of the pause. Drover looks once more at the PR, the queue and the
+checkout before it repeats a failed check, and does not repeat one whose result can no longer count. When the host
+cannot be reached, a change in the queue or the checkout is enough; `new_head_sha` and `pr_state` are then `null`.
 
 Two things leave the result of a running check alone:
 

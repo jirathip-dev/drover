@@ -8,7 +8,7 @@ use crate::config::runners::RunnerName;
 use crate::config::RepoConfig;
 use crate::model::notes::record_findings;
 use crate::model::{AskRecord, Failed, HostPr, IssueStage, QueueEntry, RemotePass, RunnerSkip, SlotNeed};
-use crate::process::{go_on, is_timeout, unless_stopped, Clock, Left, Stopped, TimedOut};
+use crate::process::{is_timeout, unless_stopped, Clock, Left, Stopped, TimedOut};
 use crate::ratchet::check::{Outcome, Pr};
 use crate::worktree::BaseMissing;
 use anyhow::Result;
@@ -26,7 +26,7 @@ mod reservation;
 mod save;
 pub use inline::{STARTED, TAKEN_BACK};
 pub(crate) use outdated::LOOK_EVERY;
-pub use outdated::{HeadWatch, Settled, STALE};
+pub use outdated::{HeadWatch, Outdated, Settled, STALE};
 pub use reservation::Reservation;
 pub(in crate::drive) use save::{is_for_another_check, legacy_recheck};
 
@@ -232,7 +232,7 @@ pub enum Held {
     NotRun(String),
     Stopped,
     Left,
-    Outdated(Box<HostPr>),
+    Outdated(Box<Outdated>),
     Here(RemotePass),
 }
 
@@ -377,7 +377,7 @@ impl Check {
         let clock = Clock::start(limit);
         self.confirm_base(cfg, worktrees, Some(&clock), Some(&stop))?;
         let note = |again: &Repeat<'_>| {
-            go_on(Some(&stop))?;
+            self.may_repeat(watch, Some(&stop), cfg, store, worktrees)?;
             self.note_repeat(again, cfg, store, actor)
         };
         let remote = Remote {
@@ -439,7 +439,7 @@ impl Check {
                 "checks-stopped",
                 json!({"runner": runner}),
             ),
-            Held::Outdated(now) => ("the PR changed during its check".into(), STALE, self.stale(&now)),
+            Held::Outdated(why) => ("the PR changed during its check".into(), STALE, self.stale(&why)),
             Held::NotRun(why) => {
                 let now = Store::now_ts();
                 let skip = RunnerSkip::new(runner, &self.head, now.saturating_add(SKIP_SECS), why.clone());
