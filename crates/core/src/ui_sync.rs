@@ -94,27 +94,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn sh(dir: &Path, args: &[&str]) {
-        let ok = Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
-            .arg("-C")
-            .arg(dir)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.com",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            ok.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&ok.stderr)
-        );
+        crate::tests::test_git(dir, args).unwrap();
     }
 
     fn setup(name: &str) -> (crate::scratch::ScratchDir, PathBuf, PathBuf) {

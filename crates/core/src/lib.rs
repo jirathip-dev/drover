@@ -1650,33 +1650,7 @@ mod tests {
         }
     }
 
-    pub(crate) use drover_checks::test_support::copy_dir_all;
-
-    fn git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = std::process::Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", test_git_config())
-            .arg("-C")
-            .arg(dir)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "tag.gpgsign=false",
-            ])
-            .args(args)
-            .output()?;
-        anyhow::ensure!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
+    pub(crate) use drover_checks::test_support::{copy_dir_all, git};
 
     fn build_tagged_repo(tpl: &Path) -> Result<()> {
         let work = tpl.join("work");

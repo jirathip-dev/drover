@@ -1,4 +1,4 @@
-use super::set_pr_head;
+use super::{set_pr_head, test_git as run_git};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{findings_section, WorktreeManager};
@@ -12,7 +12,6 @@ use crate::shed::{FakeLaneRunner, LaneRunner};
 use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -638,32 +637,6 @@ fn a_tracked_pr_from_a_protected_branch_is_dropped() -> Result<()> {
         .iter()
         .all(|(_, _, branch)| branch != "main"));
     Ok(())
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", super::test_git_config())
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=Drover Test",
-            "-c",
-            "user.email=test@drover.local",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn build_staging_origin(tpl: &Path) -> Result<()> {

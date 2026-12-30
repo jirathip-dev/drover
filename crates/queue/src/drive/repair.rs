@@ -6,10 +6,11 @@ use crate::flow::FlowAction;
 use crate::git::git_with_auth;
 use crate::model::notes::record_findings;
 use crate::model::{HostPr, IssueStage, QueueEntry, UpdateConflict};
+use crate::worktree::manager::{repo_wide, Deferred, RepoWide};
 use crate::worktree::{broken_checkout, merge_parent, pending_operation, resolve};
 use anyhow::{anyhow, ensure, Result};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const RESUMABLE: [IssueStage; 2] = [IssueStage::Fix, IssueStage::Queued];
 
@@ -82,16 +83,19 @@ pub(super) fn route_interrupted(
     pr: Option<&HostPr>,
     lane_live: bool,
     decided: FlowAction,
-) -> FlowAction {
-    if let Err(err) = clear_stopped(ctx, worktrees, entry, pr, lane_live) {
-        return FlowAction::Wait {
-            reason: format!("cannot clear the update a stopped Drover left: {err}"),
-        };
+) -> Result<FlowAction> {
+    match clear_stopped(ctx, worktrees, entry, pr, lane_live) {
+        Err(err) if err.is::<RepoWide>() => return Err(err),
+        Err(err) => {
+            let reason = format!("cannot clear the update a stopped Drover left: {err}");
+            return Ok(FlowAction::Wait { reason });
+        }
+        Ok(()) => {}
     }
     let Some(pr) = pr.filter(|pr| {
         pr.state.eq_ignore_ascii_case("open") && !pr.draft && pr.same_repo && pr.base_branch == ctx.cfg.integration
     }) else {
-        return decided;
+        return Ok(decided);
     };
     let pending = || {
         worktrees
@@ -106,40 +110,81 @@ pub(super) fn route_interrupted(
         && !lane_live
         && pending()
     {
-        return FlowAction::Update {
+        return Ok(FlowAction::Update {
             pr_number: pr.number,
             head_sha: pr.head_sha.clone(),
-        };
+        });
     }
-    decided
+    Ok(decided)
 }
 
-pub(super) fn update_or_resume(
+pub(super) enum Tried {
+    Held,
+    Resumed,
+    Ran(Result<super::UpdateOutcome>),
+}
+
+pub(super) fn try_update(
+    ctx: &super::LaneCtx<'_>,
+    worktrees: &dyn super::WorktreeManager,
+    entry: &mut QueueEntry,
+    expected: &super::ExpectedPrState,
+    (branch, head): (&str, &str),
+    actor: &str,
+) -> Result<Tried> {
+    let update = match update_checkout(ctx, worktrees, entry, expected, branch, actor) {
+        Ok(None) => return Ok(Tried::Held),
+        Ok(Some(cwd)) => update_or_resume(ctx, worktrees, entry, expected, (branch, head), &cwd, actor),
+        Err(err) => Err(err),
+    };
+    Ok(match update {
+        Ok(None) => Tried::Resumed,
+        Ok(Some(outcome)) => Tried::Ran(Ok(outcome)),
+        Err(err) if err.is::<RepoWide>() => return Err(err),
+        Err(err) if err.is::<Deferred>() => {
+            ctx.wait_for_lane(entry, expected, &err.to_string(), actor)?;
+            Tried::Held
+        }
+        Err(err) => Tried::Ran(Err(err)),
+    })
+}
+
+fn update_checkout(
+    ctx: &super::LaneCtx<'_>,
+    worktrees: &dyn super::WorktreeManager,
+    entry: &mut QueueEntry,
+    expected: &super::ExpectedPrState,
+    branch: &str,
+    actor: &str,
+) -> Result<Option<PathBuf>> {
+    if let Some(existing) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue) {
+        dirty::settled(ctx, entry, branch, &existing, false)?;
+    }
+    ctx.prepare_or_hold(worktrees, entry, expected, branch, actor)
+}
+
+fn update_or_resume(
     ctx: &super::LaneCtx<'_>,
     worktrees: &dyn super::WorktreeManager,
     entry: &QueueEntry,
     expected: &super::ExpectedPrState,
-    branch: &str,
-    head: &str,
+    (branch, head): (&str, &str),
+    cwd: &Path,
     actor: &str,
 ) -> Result<Option<super::UpdateOutcome>> {
-    if let Some(existing) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue) {
-        dirty::settled(ctx, entry, branch, &existing, false)?;
-    }
-    let cwd = ctx.prepare(worktrees, entry.issue, branch, actor)?;
-    if RESUMABLE.contains(&entry.stage) && cwd.join(".git").exists() && merge_parent(ctx.cfg, &cwd)?.is_some() {
+    if RESUMABLE.contains(&entry.stage) && cwd.join(".git").exists() && merge_parent(ctx.cfg, cwd)?.is_some() {
         ensure!(expected.matches(entry), "PR changed during conflict repair");
-        idle(entry, ctx.lanes, &cwd, &RESUMABLE)?;
+        idle(entry, ctx.lanes, cwd, &RESUMABLE)?;
         same_head(entry, head)?;
-        resume(ctx.store, ctx.lanes, ctx.cfg, &cwd, entry, true, actor)?;
+        resume(ctx.store, ctx.lanes, ctx.cfg, cwd, entry, true, actor)?;
         return Ok(None);
     }
     if cwd.join(".git").exists() {
-        unowned(entry, ctx.lanes, &cwd)?;
+        unowned(entry, ctx.lanes, cwd)?;
     }
     let stop = || ctx.stopping();
     let update = resolve::Prepared {
-        cwd: &cwd,
+        cwd,
         branch,
         head,
         stop: &stop,
@@ -228,17 +273,16 @@ fn idle(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path, stages: &[IssueS
         stages.contains(&entry.stage) && entry.lane.is_none() && !entry.pr_draft,
         "not an idle fix"
     );
-    unowned(entry, lanes, cwd)
+    unowned(entry, lanes, cwd).map_err(|err| if err.is::<Deferred>() { anyhow!("{err}") } else { err })
 }
 
 fn unowned(entry: &QueueEntry, lanes: &dyn LaneRunner, cwd: &Path) -> Result<()> {
-    for lane in lanes.list_lanes(None)? {
+    for lane in repo_wide(lanes.list_lanes(None))? {
         let owned = lane.repo.as_deref() == Some(&entry.repo) && lane.issue == Some(entry.issue);
         let inside = !lane.cwd.is_empty() && crate::process::path_eq_or_inside(Path::new(&lane.cwd), cwd);
         ensure!(
             !(owned || inside) || matches!(lane.state.as_str(), "done" | "exited" | "gone"),
-            "checkout in use by {}",
-            lane.name
+            Deferred::in_use(&lane.name)
         );
     }
     Ok(())

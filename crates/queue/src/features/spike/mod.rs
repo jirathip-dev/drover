@@ -1,5 +1,5 @@
 use crate::ask_images::{self, Collected};
-use crate::db::Store;
+use crate::db::{ExpectedPrState, Store};
 use crate::drive::{close_issue_best_effort, owner_notes_section, DriveReport, LaneCtx, SpawnRequest, WorktreeManager};
 use crate::git_push::{scan_and_push_branch, PrStep, PushOutcome};
 use crate::host::RepoHost;
@@ -730,9 +730,10 @@ impl SpikeCtx<'_, '_> {
             return Ok(false);
         };
         let repo = self.lane.repo_name;
-        let cwd = self
-            .lane
-            .prepare(self.worktrees, entry.issue, &spike.branch, self.actor)?;
+        let (lane, expected) = (self.lane, ExpectedPrState::from_entry(entry));
+        let Some(cwd) = lane.prepare_or_hold(self.worktrees, entry, &expected, &spike.branch, self.actor)? else {
+            return Ok(false);
+        };
         let issue_obj = self.host.get_issue(entry.issue).ok();
         let title = issue_obj
             .as_ref()
@@ -740,15 +741,11 @@ impl SpikeCtx<'_, '_> {
             .or_else(|| entry.title.clone())
             .unwrap_or_else(|| format!("Issue #{}", entry.issue));
         let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
-        let sections = format!(
-            "{}{}",
-            self.lane.conventions(SPIKE_ROLE, &cwd),
-            owner_notes_section(entry)
-        );
+        let sections = lane.conventions(SPIKE_ROLE, &cwd) + &owner_notes_section(entry);
         let req = SpawnRequest {
             expected_stage,
             target_stage: IssueStage::Spike,
-            expected_pr: crate::db::ExpectedPrState::from_entry(entry),
+            expected_pr: expected,
             role: SPIKE_ROLE,
             prompt: prompt(entry, &title, &body, &spike, self.lane.cfg.drover_pushes(), &sections),
             cwd,

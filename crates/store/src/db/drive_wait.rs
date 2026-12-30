@@ -12,6 +12,7 @@ pub struct ExpectedPrState {
     pub pr_number: Option<u64>,
     pub pr_head_branch: Option<String>,
     pub head_sha: Option<String>,
+    stage: IssueStage,
     merge_turn: Option<MergeTurn>,
     fix: Option<FixRound>,
 }
@@ -22,6 +23,7 @@ impl ExpectedPrState {
             pr_number: entry.pr_number,
             pr_head_branch: entry.workflow.pr_head_branch.clone(),
             head_sha: entry.head_sha.clone(),
+            stage: entry.stage,
             merge_turn: entry.workflow.merge_turn,
             fix: entry.workflow.review_rounds.fix.clone(),
         }
@@ -74,6 +76,33 @@ impl Store {
                 return Ok(None);
             }
             save(s, entry).map(Some)
+        })
+    }
+
+    /// Save the lane errors and the waiting reason of `entry`, with one event if `event` is set. `false` if its stage, lane or PR changed.
+    pub fn queue_save_lane_error(
+        &self,
+        entry: &QueueEntry,
+        expected: &ExpectedPrState,
+        event: Option<&serde_json::Value>,
+        actor: &str,
+    ) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            let fresh = s.queue_get(&entry.repo, entry.issue)?;
+            let same = |f: &QueueEntry| f.stage == expected.stage && f.lane == entry.lane && expected.matches(f);
+            let Some(mut fresh) = fresh.filter(same) else {
+                return Ok(false);
+            };
+            fresh.workflow.lane_errors.clone_from(&entry.workflow.lane_errors);
+            if !fresh.is_claimed_at(Self::now_ts()) {
+                fresh.waiting.clone_from(&entry.waiting);
+            }
+            fresh.updated_at = entry.updated_at;
+            s.queue_upsert(&fresh)?;
+            if let Some(data) = event {
+                s.append_event(&entry.repo, Some(entry.issue), "drive-error", actor, data)?;
+            }
+            Ok(true)
         })
     }
 

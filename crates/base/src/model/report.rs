@@ -7,6 +7,9 @@ pub struct DriveReport {
     pub recovery_active: bool,
     pub effective_cap: usize,
     pub in_flight: usize,
+    /// An issue of the repo is paused because its checkout or lane could not be started.
+    #[serde(skip)]
+    pub lane_failed: bool,
     #[serde(skip)]
     pub merged: Vec<Merged>,
 }

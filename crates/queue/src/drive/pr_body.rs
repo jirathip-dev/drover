@@ -451,6 +451,10 @@ mod tests {
         sync_found(&cfg, host, cwd, pr_number, live, untried(cwd), false, warnings)
     }
 
+    fn unchanged(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str) -> bool {
+        matches!(sync(host, cwd, pr_number, live, &mut Vec::new()), Sync::Unchanged)
+    }
+
     fn lane_body(cwd: &Path, live: &str) -> Option<LaneBody> {
         untried(cwd).filter(|found| found.body != live.trim())
     }
@@ -549,10 +553,7 @@ mod tests {
         let dir = worktree("sync")?;
         let host = FakeHost::new();
         let pr = host.create_pr("t", "Fixes #1", "drover/issue-1", "staging")?;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &pr.body, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &pr.body));
 
         put(&dir, GATE_BODY, "Fixes #1\n## For humans\nnew")?;
         let pushed = sync(&host, &dir, pr.number, &pr.body, &mut Vec::new());
@@ -572,10 +573,7 @@ mod tests {
             "Fixes #1\n## For humans\nnewer"
         );
         assert!(
-            matches!(
-                sync(&host, &dir, pr.number, "Fixes #1", &mut Vec::new()),
-                Sync::Unchanged
-            ),
+            unchanged(&host, &dir, pr.number, "Fixes #1"),
             "a refused body is tried once, not every run"
         );
 
@@ -599,38 +597,23 @@ mod tests {
         let host = FakeHost::new();
         let pr = host.create_pr("t", "## For humans\nsame", "drover/issue-1", "staging")?;
         put(&dir, LANE_BODY, "## For humans\nsame\n")?;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &pr.body, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &pr.body));
         assert!(!dir.join(LANE_BODY).exists(), "an equal lane file is spent");
 
         host.edit_pr(pr.number, None, Some("## For humans\nedited by hand"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert_eq!(host.get_pr(pr.number)?.body, "## For humans\nedited by hand");
 
         put(&dir, GATE_BODY, "## For humans\nedited by hand")?;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         host.edit_pr(pr.number, None, Some("## For humans\nedited again"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert_eq!(host.get_pr(pr.number)?.body, "## For humans\nedited again");
 
         put(&dir, LANE_BODY, " \n")?;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert!(!dir.join(LANE_BODY).exists(), "a blank lane file is removed");
         Ok(())
     }
@@ -664,10 +647,7 @@ mod tests {
 
         host.edit_pr(pr.number, None, Some("## For humans\nedited by hand"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert_eq!(host.get_pr(pr.number)?.body, "## For humans\nedited by hand");
 
         put(&dir, GATE_BODY, "## For humans\nnew from the lane")?;
@@ -681,10 +661,7 @@ mod tests {
         );
         host.edit_pr(pr.number, None, Some("## For humans\nedited again"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         Ok(())
     }
 
@@ -699,10 +676,7 @@ mod tests {
         );
         host.edit_pr(pr.number, None, Some("## For humans\nedited by hand"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
 
         put(&dir, GATE_BODY, "## For humans\nold")?;
         let later = std::fs::metadata(dir.join(GATE_SEEN))?.modified()? + std::time::Duration::from_secs(2);
@@ -718,10 +692,7 @@ mod tests {
 
         host.edit_pr(pr.number, None, Some("## For humans\nedited again"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert_eq!(host.get_pr(pr.number)?.body, "## For humans\nedited again");
         Ok(())
     }

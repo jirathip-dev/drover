@@ -722,29 +722,14 @@ fn snapshot_receipt_needs_the_local_command_and_matching_anvil_result() -> Resul
 #[cfg(unix)]
 mod snapshot {
     use super::*;
+    use drover_store::test_support::test_git;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     struct Sandbox(drover_base::scratch::ScratchDir);
     fn git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-            ])
-            .args(args)
-            .current_dir(dir)
-            .output()?;
-        ensure!(out.status.success(), "git fixture setup failed for {args:?}");
-        Ok(String::from_utf8(out.stdout)?.trim().into())
+        test_git(dir, &[&["-c", "core.hooksPath=/dev/null"], args].concat())
     }
 
     struct Fixture {

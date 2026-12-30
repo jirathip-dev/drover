@@ -2086,7 +2086,7 @@ impl DroverService {
                 Ok(None) if turn.ready_for_checks() => checks.push_back((name, turn)),
                 Ok(None) => turns.push_back((name, turn)),
                 Ok(Some(rep)) if !cfg.paused => {
-                    self.apns_warn(Warning::DriveError, name, false);
+                    self.apns_warn(Warning::DriveError, name, rep.lane_failed);
                     reports.push(self.finish_drive(&cfg_all, name, actor, listed_lanes.as_deref(), rep));
                 }
                 Ok(_) => {}

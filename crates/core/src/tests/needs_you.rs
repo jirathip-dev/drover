@@ -1,6 +1,6 @@
 mod backup;
 
-use super::{demo_service, sample_entry};
+use super::{demo_service, sample_entry, test_git};
 use crate::config::{MirrorConfig, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::doctor::Status;
@@ -404,27 +404,9 @@ fn doctor_fails_for_a_failing_mirror_until_a_push_succeeds() -> Result<()> {
 #[test]
 fn a_failed_mirror_push_records_its_cause() -> Result<()> {
     let tmp = crate::scratch::ScratchDir::new("mirror-cause")?;
-    let run = |args: &[&str]| -> Result<()> {
-        let out = std::process::Command::new("git")
-            .current_dir(&*tmp)
-            .args(args)
-            .output()?;
-        anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        Ok(())
-    };
-    run(&["init", "-q", "-b", "main"])?;
-    run(&[
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@example.com",
-        "commit",
-        "-q",
-        "--allow-empty",
-        "-m",
-        "one",
-    ])?;
-    run(&["clone", "-q", "--bare", ".", "bare.git"])?;
+    test_git(&tmp, &["init", "-q", "-b", "main"])?;
+    test_git(&tmp, &["commit", "-q", "--allow-empty", "-m", "one"])?;
+    test_git(&tmp, &["clone", "-q", "--bare", ".", "bare.git"])?;
     let (svc, _) = mirrored()?;
     edit(&svc, |r| {
         r.clone_url = Some(tmp.join("bare.git").to_string_lossy().into_owned());

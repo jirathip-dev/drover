@@ -176,4 +176,4 @@ pub(super) fn first(cfg: &RepoConfig, batching: bool, queues: [&mut VecDeque<u64
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -10,6 +10,7 @@ use crate::test_support::sample_entry;
 use crate::worktree::manager::{GitWorktreeManager, WorktreeManager};
 use crate::worktree::{Bounds, Checkout};
 use anyhow::{Context, Result};
+use drover_store::test_support::test_git;
 use serde_json::json;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -161,8 +162,7 @@ fn a_failing_host_another_pr_or_a_new_body_lets_the_check_finish() -> Result<()>
 }
 
 fn git(rig: &Rig, args: &[&str]) -> Result<String> {
-    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-    crate::git::out(&rig.dir, &[who.as_slice(), args].concat())
+    test_git(&rig.dir, args)
 }
 
 #[test]

@@ -545,13 +545,7 @@ fn gated_non_ratchet_service(
 ) -> Result<(Arc<DroverService>, Arc<FakeLaneRunner>)> {
     let mut jobs = BTreeMap::new();
     for name in ["rethink", "hotspots", "setup"] {
-        jobs.insert(
-            name.to_string(),
-            ScheduledJobConfig {
-                enabled: false,
-                ..ScheduledJobConfig::default()
-            },
-        );
+        jobs.insert(name.to_string(), job_off());
     }
     jobs.insert(
         "lint".to_string(),
@@ -789,13 +783,7 @@ fn harvest_race_service(
     let tmp = crate::scratch::ScratchDir::new(label)?;
     let mut jobs = BTreeMap::new();
     for name in ["rethink", "hotspots", "setup"] {
-        jobs.insert(
-            name.to_string(),
-            ScheduledJobConfig {
-                enabled: false,
-                ..ScheduledJobConfig::default()
-            },
-        );
+        jobs.insert(name.to_string(), job_off());
     }
     jobs.insert(
         "advisory".to_string(),
@@ -1199,13 +1187,7 @@ fn assert_config_validate_rejects_reserved_jobs() -> Result<()> {
 fn unvalidated_nightly_override_repo_config() -> RepoConfig {
     let mut jobs = BTreeMap::new();
     for name in ["rethink", "hotspots", "setup"] {
-        jobs.insert(
-            name.to_string(),
-            ScheduledJobConfig {
-                enabled: false,
-                ..ScheduledJobConfig::default()
-            },
-        );
+        jobs.insert(name.to_string(), job_off());
     }
     jobs.insert(
         "nightly".to_string(),
@@ -1358,13 +1340,7 @@ fn prepare_nonblocking_service(
     let tmp = crate::scratch::ScratchDir::new("prepare-nonblocking")?;
     let mut alpha_jobs = BTreeMap::new();
     for name in ["rethink", "hotspots", "setup"] {
-        alpha_jobs.insert(
-            name.to_string(),
-            ScheduledJobConfig {
-                enabled: false,
-                ..ScheduledJobConfig::default()
-            },
-        );
+        alpha_jobs.insert(name.to_string(), job_off());
     }
     alpha_jobs.insert(
         "advisory".to_string(),
@@ -1544,6 +1520,13 @@ fn demo_config_with_jobs(entries: &[(&str, ScheduledJobConfig)]) -> Config {
         },
     );
     cfg
+}
+
+pub(super) fn job_off() -> ScheduledJobConfig {
+    ScheduledJobConfig {
+        enabled: false,
+        ..ScheduledJobConfig::default()
+    }
 }
 
 fn cmd_job(cmd: &str) -> ScheduledJobConfig {
@@ -1836,13 +1819,7 @@ fn ratchet_job_skipped_events_do_not_corrupt_custom_job_history() -> Result<()> 
     cfg.work_dir = tmp.to_path_buf();
     for name in ["rethink", "hotspots", "setup"] {
         if let Some(rcfg) = cfg.repo.get_mut("demo") {
-            rcfg.job.insert(
-                name.to_string(),
-                ScheduledJobConfig {
-                    enabled: false,
-                    ..ScheduledJobConfig::default()
-                },
-            );
+            rcfg.job.insert(name.to_string(), job_off());
         }
     }
     let store = Store::open_memory()?;
@@ -1897,13 +1874,7 @@ fn ratchet_job_skipped_events_do_not_corrupt_custom_job_history() -> Result<()> 
 fn disable_builtin_jobs(cfg: &mut Config, repo: &str) {
     if let Some(rcfg) = cfg.repo.get_mut(repo) {
         for name in ["nightly", "rethink", "hotspots", "setup"] {
-            rcfg.job.insert(
-                name.to_string(),
-                ScheduledJobConfig {
-                    enabled: false,
-                    ..ScheduledJobConfig::default()
-                },
-            );
+            rcfg.job.insert(name.to_string(), job_off());
         }
     }
 }

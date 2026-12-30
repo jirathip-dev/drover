@@ -3,11 +3,12 @@ use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
-use crate::model::{IssueStage, QueueEntry, SharedSlice, StatusSnapshot, WorkflowState};
+use crate::model::{IssueStage, QueueEntry, SharedSlice, StatusSnapshot};
 use crate::rethink::FOLLOW_THROUGH_PENDING;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
+use drover_store::test_support::queue_entry;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,30 +34,9 @@ fn make_config(repo_names: &[&str]) -> Config {
 
 fn make_entry(repo: &str, issue: u64, stage: IssueStage) -> QueueEntry {
     QueueEntry {
-        repo: repo.to_string(),
-        issue,
-        position: i64::try_from(issue).unwrap_or(0),
-        stage,
-        round: 0,
-        blocked_by: vec![],
-        lane: None,
-        pr_number: None,
-        pr_url: None,
-        pr_draft: false,
-        issue_url: None,
         title: Some(format!("Issue {repo}#{issue}")),
-        head_sha: None,
-        failed_heads: vec![],
-        last_verdict: None,
-        waiting: None,
         updated_at: 1_700_000_000,
-        workflow: WorkflowState::default(),
-        claimed_by: None,
-        claimed_until: None,
-        batch: None,
-        checks_alone: None,
-        check: None,
-        bundle: None,
+        ..queue_entry(repo, issue, i64::try_from(issue).unwrap_or(0), stage)
     }
 }
 

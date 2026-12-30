@@ -4,6 +4,7 @@ use crate::db::{Store, StoreAccess};
 use crate::host::format_utc_timestamp;
 use crate::model::{binding_window, AccountInfo, LaneInfo};
 use crate::shed::{provider_of, LaneRunner, SpawnSpec, StillOpen};
+use crate::worktree::manager::repo_wide;
 use anyhow::Result;
 use serde_json::json;
 
@@ -78,7 +79,7 @@ impl LaneStart<'_> {
 
     fn pick(&self, agent: &str, lane: &str, refused: &[Option<String>]) -> Result<Room> {
         let provider = provider_of(agent);
-        let current = self.accounts.for_spawn(self.store, agent, self.repo_account)?;
+        let current = repo_wide(self.accounts.for_spawn(self.store, agent, self.repo_account))?;
         let was_refused = refused.contains(&current);
         let Ok(listed) = self.lanes.accounts(&provider) else {
             return Ok(if was_refused {
@@ -101,7 +102,7 @@ impl LaneStart<'_> {
         }
         let order = rotation_order(self.accounts.rotation, &listed);
         if let Some(to) = next_account(&order, current.as_deref(), &listed, now) {
-            self.rotate(agent, lane, current.as_deref(), &to)?;
+            repo_wide(self.rotate(agent, lane, current.as_deref(), &to))?;
             return Ok(Room::On(Some(to)));
         }
         let limited: Vec<&AccountInfo> = listed

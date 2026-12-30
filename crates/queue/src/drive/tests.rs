@@ -3,37 +3,13 @@ use super::{
 };
 use crate::host::fake::FakeHost;
 use crate::model::notes::record_findings;
-use crate::model::{HostPr, IssueStage, LandHold, QueueEntry, WorkflowState, FLEET_SCOPE};
+use crate::model::{HostPr, IssueStage, LandHold, QueueEntry, FLEET_SCOPE};
 use crate::records::pr_match::match_pr_for_issue;
 use crate::rethink::FOLLOW_THROUGH_PENDING;
+use drover_store::test_support::queue_entry;
 
 fn entry(stage: IssueStage) -> QueueEntry {
-    QueueEntry {
-        repo: "demo".into(),
-        issue: 12,
-        position: 12,
-        stage,
-        round: 0,
-        blocked_by: vec![],
-        lane: None,
-        pr_number: None,
-        pr_url: None,
-        pr_draft: false,
-        issue_url: None,
-        title: None,
-        head_sha: None,
-        failed_heads: vec![],
-        last_verdict: None,
-        waiting: None,
-        updated_at: 0,
-        workflow: WorkflowState::default(),
-        claimed_by: None,
-        claimed_until: None,
-        batch: None,
-        checks_alone: None,
-        check: None,
-        bundle: None,
-    }
+    queue_entry("demo", 12, 12, stage)
 }
 
 fn unowned_pr(title: &str) -> HostPr {

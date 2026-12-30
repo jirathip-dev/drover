@@ -1087,7 +1087,7 @@ fn live_editor_keeps_a_briefly_clean_checkout_or_a_detached_local_commit() -> Re
         assert!(!acted(&reports, "spawned fix"), "{tag} {reports:?}");
         assert_eq!(state()?, before, "{tag}");
         let waiting = waiting(&svc)?;
-        assert!(waiting.starts_with("update blocked by local edits"), "{tag} {waiting}");
+        assert_eq!(waiting, "checkout in use by editor", "{tag}");
         if detached {
             lanes.with_state(|s| s.lanes.remove("editor"))?;
             assert!(!acted(&tick()?, "spawned fix"), "{tag}");

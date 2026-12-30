@@ -1,13 +1,12 @@
 use super::{health_ok, judge_accounts, shed_checks, worktree_check, AccountRow, Status};
 use crate::config::{Config, RepoConfig};
-use crate::model::{IssueStage, QueueEntry, WorkflowState};
+use crate::model::{IssueStage, QueueEntry};
 use anyhow::Result;
+use drover_store::test_support::{queue_entry, test_git as git};
 use serde_json::json;
 use shed_client::fake::Server;
 use shed_client::proto::Method;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::process::Command;
 
 fn acct(provider: &str, name: &str, state: &str) -> AccountRow {
     AccountRow {
@@ -62,53 +61,7 @@ fn anvil_health_needs_ok_true() {
 }
 
 fn entry(issue: u64, stage: IssueStage) -> QueueEntry {
-    QueueEntry {
-        repo: "demo".into(),
-        issue,
-        position: 0,
-        stage,
-        round: 0,
-        blocked_by: vec![],
-        lane: None,
-        pr_number: None,
-        pr_url: None,
-        pr_draft: false,
-        issue_url: None,
-        title: None,
-        head_sha: None,
-        failed_heads: vec![],
-        last_verdict: None,
-        waiting: None,
-        updated_at: 0,
-        workflow: WorkflowState::default(),
-        claimed_by: None,
-        claimed_until: None,
-        batch: None,
-        checks_alone: None,
-        check: None,
-        bundle: None,
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<()> {
-    let ok = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .status()?
-        .success();
-    anyhow::ensure!(ok, "git {args:?} failed");
-    Ok(())
+    queue_entry("demo", issue, 0, stage)
 }
 
 #[test]

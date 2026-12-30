@@ -376,8 +376,8 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::host::fake::FakeHost;
+    use drover_store::test_support::{test_git as git, test_git_env};
     use serde_json::json;
-    use std::process::Command;
 
     const NOW: i64 = 1_797_760_800;
     const DAY: i64 = 86_400;
@@ -626,21 +626,6 @@ mod tests {
         Ok(())
     }
 
-    fn git(dir: &Path, args: &[&str]) -> Result<()> {
-        let out = Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", drover_store::test_support::test_git_config())
-            .args(args)
-            .current_dir(dir)
-            .output()?;
-        anyhow::ensure!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(())
-    }
-
     fn commit_files(dir: &Path, files: &[&str], n: usize, at: i64) -> Result<()> {
         for file in files {
             let path = dir.join(file);
@@ -651,26 +636,11 @@ mod tests {
         }
         git(dir, &["add", "-A"])?;
         let date = format!("@{at} +0000");
-        let out = Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", drover_store::test_support::test_git_config())
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-q",
-                "-m",
-            ])
-            .arg(format!("change {n}"))
-            .env("GIT_AUTHOR_DATE", &date)
-            .env("GIT_COMMITTER_DATE", &date)
-            .current_dir(dir)
-            .output()?;
-        anyhow::ensure!(out.status.success(), "commit: {}", String::from_utf8_lossy(&out.stderr));
+        let dates = [
+            ("GIT_AUTHOR_DATE", date.as_str()),
+            ("GIT_COMMITTER_DATE", date.as_str()),
+        ];
+        test_git_env(dir, &["commit", "-q", "-m", &format!("change {n}")], &dates)?;
         Ok(())
     }
 

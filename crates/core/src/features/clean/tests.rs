@@ -6,10 +6,10 @@ use crate::host::fake::FakeHost;
 use crate::model::{HostPr, IssueStage, LaneInfo, QueueEntry};
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
+use drover_store::test_support::{queue_entry, test_git_env as sh_git};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 fn lane(name: &str, issue: u64, state: &str) -> LaneInfo {
@@ -29,30 +29,8 @@ fn lane(name: &str, issue: u64, state: &str) -> LaneInfo {
 
 fn entry(issue: u64, stage: IssueStage, lane: Option<&str>) -> QueueEntry {
     QueueEntry {
-        repo: "demo".into(),
-        issue,
-        position: 0,
-        stage,
-        round: 0,
-        blocked_by: vec![],
         lane: lane.map(Into::into),
-        pr_number: None,
-        pr_url: None,
-        pr_draft: false,
-        issue_url: None,
-        title: None,
-        head_sha: None,
-        failed_heads: vec![],
-        last_verdict: None,
-        waiting: None,
-        updated_at: 0,
-        workflow: crate::model::WorkflowState::default(),
-        claimed_by: None,
-        claimed_until: None,
-        batch: None,
-        checks_alone: None,
-        check: None,
-        bundle: None,
+        ..queue_entry("demo", issue, 0, stage)
     }
 }
 
@@ -134,29 +112,6 @@ fn branches_are_pruned_by_issue_state_open_prs_and_wip_age() {
     assert_eq!(judge("wip/new", now - 86_400), None);
     assert_eq!(judge("wip/kept", 0), None, "open PR");
     assert_eq!(judge("feature/x", 0), None, "not drover's");
-}
-
-fn sh_git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
-    let out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", crate::tests::test_git_config())
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .envs(env.iter().copied())
-        .output()?;
-    if !out.status.success() {
-        return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn build_origin_template(tpl_root: &Path) -> Result<()> {

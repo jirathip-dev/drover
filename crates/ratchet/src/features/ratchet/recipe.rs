@@ -874,27 +874,11 @@ noise_pct = 3
         fn new(label: &str) -> Result<Self> {
             let repo = Self(drover_base::scratch::ScratchDir::new(label)?);
             repo.git(&["init", "-q"])?;
-            repo.git(&["config", "user.email", "test@example.com"])?;
-            repo.git(&["config", "user.name", "Test"])?;
             Ok(repo)
         }
 
         fn git(&self, args: &[&str]) -> Result<String> {
-            let out = std::process::Command::new("git")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", drover_store::test_support::test_git_config())
-                .args(args)
-                .current_dir(&self.0)
-                .output()
-                .with_context(|| format!("git {}", args.join(" ")))?;
-            if !out.status.success() {
-                bail!(
-                    "git {} failed: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            drover_store::test_support::test_git(&self.0, args)
         }
 
         fn commit_all(&self, msg: &str) -> Result<String> {

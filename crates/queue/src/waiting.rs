@@ -1,5 +1,5 @@
 use crate::drive::holds::is_hold;
-use crate::drive::LAND_HOLD_WAIT;
+use crate::drive::{lane_error, LAND_HOLD_WAIT};
 use crate::flow::{is_repeated_failure, unresolved_blockers};
 use crate::model::{AskRecord, BundleLink, IssueStage, LandHold, LaneInfo, QueueEntry, FLEET_SCOPE};
 use serde::{Deserialize, Serialize};
@@ -125,8 +125,15 @@ type Verdict = (WaitKind, String, Option<String>);
 
 fn classify(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
     held(entry, facts)
+        .or_else(|| cannot_start(entry))
         .or_else(|| in_progress(entry, facts))
         .unwrap_or_else(|| not_moving(entry, facts))
+}
+
+fn cannot_start(entry: &QueueEntry) -> Option<Verdict> {
+    let paused = lane_error::paused(entry).filter(|_| entry.lane.is_none());
+    let waiting = paused.or_else(|| entry.waiting.clone().filter(|_| lane_error::waits(entry)))?;
+    Some((WaitKind::Other, waiting, None))
 }
 
 fn holds_bundle(entry: &QueueEntry) -> bool {
@@ -342,34 +349,14 @@ fn shell_word(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{explain, RepoFacts, WaitKind};
-    use crate::model::{AskRecord, IssueStage, LandHold, LaneInfo, QueueEntry, WorkflowState, FLEET_SCOPE};
+    use crate::model::{AskRecord, IssueStage, LandHold, LaneInfo, QueueEntry, FLEET_SCOPE};
+    use crate::test_support::sample_entry;
 
     fn entry(issue: u64, stage: IssueStage) -> QueueEntry {
         QueueEntry {
-            repo: "demo".into(),
-            issue,
             position: 0,
-            stage,
-            round: 0,
-            blocked_by: vec![],
-            lane: None,
-            pr_number: None,
-            pr_url: None,
-            pr_draft: false,
-            issue_url: None,
-            title: Some(format!("Issue {issue}")),
-            head_sha: None,
-            failed_heads: vec![],
-            last_verdict: None,
-            waiting: None,
             updated_at: 100,
-            workflow: WorkflowState::default(),
-            claimed_by: None,
-            claimed_until: None,
-            batch: None,
-            checks_alone: None,
-            check: None,
-            bundle: None,
+            ..sample_entry(issue, stage)
         }
     }
 

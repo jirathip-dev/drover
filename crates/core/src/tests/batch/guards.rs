@@ -1,7 +1,8 @@
 use super::rig::{Rig, GATE};
 use super::Phase;
+use crate::db::Store;
 use crate::host::RepoHost;
-use crate::model::{AloneCode, BatchMark, BatchState, IssueStage, QueueEntry};
+use crate::model::{AloneCode, BatchMark, BatchState, IssueStage, LaneError, LaneStep, QueueEntry};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
@@ -481,5 +482,26 @@ fn a_member_that_does_part_of_its_issue_lands_and_leaves_it_open() -> Result<()>
     let closing = body.map(|b| crate::records::pr_match::closing_issues(&b));
     assert_eq!(closing, Some(vec![whole]), "the host may close what the batch PR names");
     assert!(rig.no_batch_left()?);
+    Ok(())
+}
+
+#[test]
+fn issue_360_a_paused_pr_joins_no_batch() -> Result<()> {
+    let rig = Rig::new(Some(4), GATE)?;
+    let clean = [rig.reviewed("one.txt", "\n")?, rig.reviewed("two.txt", "\n")?];
+    let paused = rig.reviewed("three.txt", "\n")?;
+    rig.svc()?.with_store(|s| {
+        let mut e = s.queue_get("demo", paused)?.ok_or_else(|| anyhow!("no entry"))?;
+        let failed = LaneError {
+            error: "no space left".into(),
+            tries: 1,
+            pause_secs: 300,
+            retry_at: Store::now_ts() + 300,
+        };
+        e.workflow.lane_errors.insert(LaneStep::Worktree, failed);
+        s.queue_upsert(&e)
+    })?;
+    rig.drive()?;
+    assert_eq!(members(&rig)?, clean, "{:?}", rig.kinds()?);
     Ok(())
 }

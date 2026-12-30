@@ -215,7 +215,7 @@ pub(crate) fn prepare_issue(
     branch: &str,
     before_change: impl Fn(&Path, Change) -> Result<()>,
 ) -> Result<(WorktreePaths, Option<PathBuf>)> {
-    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let bare = manager::repo_wide(ensure_bare(work_dir, repo_name, cfg))?;
     let wt = work_dir.join(repo_name).join(format!("issue-{issue}"));
     let remote_branch = if branch.starts_with("origin/") {
         branch.to_string()
@@ -932,38 +932,10 @@ mod check_path_tests {
 #[cfg(test)]
 mod job_worktree_tests {
     use super::*;
-
-    fn git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", drover_store::test_support::test_git_config())
-            .args(args)
-            .current_dir(dir)
-            .output()?;
-        if !out.status.success() {
-            return Err(anyhow::anyhow!(
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
+    use crate::test_support::git;
 
     fn commit(dir: &Path, msg: &str) -> Result<String> {
-        git(
-            dir,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                msg,
-            ],
-        )?;
+        git(dir, &["commit", "-q", "--allow-empty", "-m", msg])?;
         git(dir, &["rev-parse", "HEAD"])
     }
 

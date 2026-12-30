@@ -1,8 +1,8 @@
 use super::{DriveReport, DriveTurn, LaneCtx};
-use crate::db::{KeptLane, SpawnClaim, UnusedLane};
+use crate::db::{ExpectedPrState, KeptLane, SpawnClaim, UnusedLane};
 use crate::heavy::{HeavyHolder, HeavySlots};
-use crate::model::{IssueStage, LaneInfo, QueueEntry};
-use crate::shed::{close_paused_lane, default_lane_name, StillOpen};
+use crate::model::{IssueStage, LaneInfo, LaneStep, QueueEntry};
+use crate::shed::{close_paused_lane, default_lane_name, MayRun, StillOpen};
 use anyhow::{Error, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -63,12 +63,16 @@ impl Drop for Counting<'_, '_> {
 }
 
 impl LaneCtx<'_> {
-    fn track_unused(&self, claimed: &Claimed<'_>, (name, cloud): (&str, bool), note: &str) -> Result<()> {
+    fn count_as_running(&self, claimed: &Claimed<'_>, (name, cloud): (&str, bool)) {
         let builds = !cloud && drover_laws::heavy::lane_holds_slot(true, claimed.role.as_bytes(), b"running");
         self.unclosed.borrow_mut().push(Survivor {
             slot: builds.then(|| holder(self.repo_name, name, claimed.role, claimed.issue)),
             counted: claimed.counted,
         });
+    }
+
+    fn track_unused(&self, claimed: &Claimed<'_>, (name, cloud): (&str, bool), note: &str) -> Result<()> {
+        self.count_as_running(claimed, (name, cloud));
         let (stage, back_to) = claimed.stages;
         let lane = UnusedLane {
             name,
@@ -80,17 +84,33 @@ impl LaneCtx<'_> {
             .with(|s| s.queue_track_unused(self.repo_name, claimed.issue, lane, claimed.actor))
     }
 
-    pub(super) fn failed_start(&self, entry: &QueueEntry, claimed: &Claimed<'_>, err: Error) -> Result<Option<String>> {
+    pub(super) fn failed_start(
+        &self,
+        entry: &mut QueueEntry,
+        claimed: &Claimed<'_>,
+        expected: &ExpectedPrState,
+        err: Error,
+    ) -> Result<Option<String>> {
+        let name = default_lane_name(self.repo_name, claimed.issue, claimed.role);
         if let Some(open) = err.downcast_ref::<StillOpen>() {
-            let name = default_lane_name(self.repo_name, claimed.issue, claimed.role);
             self.track_unused(claimed, (&name, false), &open.0)?;
-            return Err(err);
+            if let Some(kept) = self.store.with(|s| s.queue_get(self.repo_name, claimed.issue))? {
+                *entry = kept;
+            }
+            let expected = ExpectedPrState::from_entry(entry);
+            self.hold_failed(entry, &expected, LaneStep::Lane, err, claimed.actor)?;
+            return Ok(None);
         }
         let released = self.release(claimed.issue, claimed.stages, &claimed.claim);
         if self.lost_name_to_late_lane(entry, claimed.role) {
             return released.map(|()| None);
         }
-        Err(err)
+        if err.is::<MayRun>() {
+            self.count_as_running(claimed, (&name, false));
+        }
+        released?;
+        self.hold_failed(entry, expected, LaneStep::Lane, err, claimed.actor)?;
+        Ok(None)
     }
 
     pub(super) fn drop_lane(&self, claimed: &Claimed<'_>, name: &str, cloud: bool) -> Result<()> {

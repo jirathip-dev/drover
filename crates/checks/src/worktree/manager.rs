@@ -13,6 +13,45 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// A live lane still uses the checkout, so whatever needs it waits until that lane ends.
+#[derive(Debug)]
+pub struct Deferred(pub String);
+
+impl Deferred {
+    pub fn in_use(lane: &str) -> Self {
+        Self(format!("checkout in use by {lane}"))
+    }
+
+    pub fn is_reason(waiting: &str) -> bool {
+        let put_off = waiting.starts_with("worktree ") && waiting.contains(" deferred while ");
+        waiting.starts_with("checkout in use by ") || put_off && waiting.ends_with(" is active")
+    }
+}
+
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Deferred {}
+
+/// An error met at one issue that concerns every issue of the repo.
+#[derive(Debug)]
+pub struct RepoWide(String);
+
+impl std::fmt::Display for RepoWide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RepoWide {}
+
+pub fn repo_wide<T>(done: Result<T>) -> Result<T> {
+    done.map_err(|err| RepoWide(format!("{err:#}")).into())
+}
+
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
 
@@ -179,9 +218,9 @@ impl WorktreeManager for GitWorktreeManager {
                 Change::Move => "move",
                 Change::Create => "creation",
             };
-            for lane in lanes.list_lanes(None)? {
+            for lane in repo_wide(lanes.list_lanes(None))? {
                 if lane_blocks_worktree_repair(&lane, repo_name, issue, wt) {
-                    anyhow::bail!("worktree {what} deferred while {} is active", lane.name);
+                    return Err(Deferred(format!("worktree {what} deferred while {} is active", lane.name)).into());
                 }
             }
             Ok(())

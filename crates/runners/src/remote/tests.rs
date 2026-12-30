@@ -5,13 +5,9 @@ use crate::process::{is_timeout, Clock, Stopped};
 use crate::scratch::ScratchDir;
 use crate::worktree::manager::GitWorktreeManager;
 use anyhow::{Context, Result};
+use drover_store::test_support::test_git as git;
 use std::path::Path;
 use std::time::Duration;
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-    drover_base::git::out(dir, &[who.as_slice(), args].concat())
-}
 
 fn checkout_with_a_blocking_filter(dir: &Path) -> Result<String> {
     git(dir, &["init", "-q"])?;

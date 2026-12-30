@@ -1,7 +1,7 @@
 use super::{check_alone, one_line, record_left_out, save_member, show, BatchCtx};
 use crate::drive::{
-    body_gate, checks, is_lane_live_for_entry, lane_push, only_part, pr_body, DriveReport, IssueFacts, LaneInfo,
-    PrSnapshot,
+    body_gate, checks, is_lane_live_for_entry, lane_error, lane_push, only_part, pr_body, DriveReport, IssueFacts,
+    LaneInfo, PrSnapshot,
 };
 use crate::flow::{decide, FlowAction};
 use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, IssueStage, QueueEntry};
@@ -65,6 +65,7 @@ impl BatchCtx<'_> {
             || foreign
             || lane_push::has_leak(&entry)
             || checks::is_errored(&entry)
+            || lane_error::paused(&entry).is_some()
             || entry.workflow.body_gate.as_ref().is_some_and(|g| g.push_tries > 0)
             || pr.base_branch != self.cfg().integration
             || self.goes_alone(&entry, &pr.head_sha, tip)?

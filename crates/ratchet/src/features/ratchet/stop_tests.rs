@@ -9,6 +9,7 @@ use crate::ratchet::check::Lab;
 use crate::test_support::FakeLab;
 use anyhow::{ensure, Context, Result};
 use drover_base::scratch::ScratchDir;
+use drover_store::test_support::test_git as git;
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -53,18 +54,11 @@ fn a_stop_ends_the_part_at_the_running_measurement() -> Result<()> {
     Ok(())
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<()> {
-    let mut cmd = Command::new("git");
-    cmd.args(["-c", "user.name=Test", "-c", "user.email=test@example.com"]);
-    ensure!(cmd.args(args).current_dir(dir).status()?.success(), "git {args:?}");
-    Ok(())
-}
-
 fn commit_all(head: &Path) -> Result<()> {
     git(head, &["init", "-q"])?;
     git(head, &["add", "."])?;
     git(head, &["commit", "-qm", "init"])?;
-    git(head, &["update-ref", "refs/remotes/origin/staging", "HEAD"])
+    git(head, &["update-ref", "refs/remotes/origin/staging", "HEAD"]).map(drop)
 }
 
 #[test]

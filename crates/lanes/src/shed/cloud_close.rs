@@ -48,6 +48,24 @@ impl std::fmt::Display for StillOpen {
     }
 }
 
+/// Shed gave no clear answer to a start, so the lane may be running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MayRun;
+
+impl std::fmt::Display for MayRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shed gave no clear answer, so the lane may be running")
+    }
+}
+
+pub(super) fn unclear(err: Error) -> Error {
+    if super::may_have_started(&err) {
+        err.context(MayRun)
+    } else {
+        err
+    }
+}
+
 pub(super) fn after_failed_start(err: Error, closed: Result<Closed>) -> Error {
     match closed {
         Ok(_) => err,

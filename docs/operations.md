@@ -28,6 +28,27 @@ answer from the owner, conflict, checks pending, checks failing, then for issues
 the full in-flight cap, or "next in the queue".
 It refuses to answer when shed can't list lanes, since it then can't tell a live lane from a gone one.
 
+### A lane or check that cannot start
+
+An error while Drover prepares the checkout or starts the lane of one issue holds only that issue. The rest of the repo
+goes on in the same pass. The issue's reason starts with `preparing the checkout failed` or `starting a lane failed` and
+names the try and the pause before the next one: 30 seconds, then 1, 2 and at most 5 minutes. The first failure writes a
+`drive-error` event with the issue number, the `step` (`worktree` or `lane`) and the `error`. More failures of the same
+step in a row write no event, also when the text differs: `drover waiting` shows the newest text. A success ends the row.
+
+During the pause the issue starts no lane, no check and no update of its PR, and joins no batch. A PR that is ready
+still lands. The repo's `drive-error` alert stays on while an issue is paused. A parked or claimed issue, or one that
+waits for your answer, does not keep it on.
+
+`worktree … deferred while <lane> is active` and `checkout in use by <lane>` are normal waits, with no event and no
+pause: a lane still uses that checkout. It goes on when the lane ends or is closed.
+
+An error of the whole repo still ends its pass, with a `drive-error` that has no issue number: the host does not
+answer, Shed cannot list lanes, the first clone fails, or the state database cannot be read or written.
+
+If Shed gives no clear answer to a start, the lane may be running. Its place in `max_in_flight` and its build slot count
+as taken for the rest of that pass. The next pass counts from Shed's list.
+
 ## Local checks during a daemon drive
 
 The daemon reserves one local check worker across the fleet. Long commands, their configured retries

@@ -27,6 +27,7 @@ use crate::records::pr_match::{default_impl_branch, match_pr_for_issue, pr_links
 use crate::repo_ctx::{host_tools_prompt_section, policy_prompt_section, RepoConventions};
 use crate::shed::{default_lane_name, lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
 use crate::spike::{Fleet, SpikeCtx};
+use crate::worktree::manager::repo_wide;
 pub use crate::worktree::manager::GitWorktreeManager;
 pub use crate::worktree::manager::WorktreeManager;
 use crate::worktree::{BranchFacts, UpdateOutcome};
@@ -35,6 +36,7 @@ pub(crate) use closing::close_issue_best_effort;
 pub use closing::{mark_part, only_part, settle_issue};
 pub use landing::mirror_targets;
 use landing::pre_merge_aborted;
+use lane_error::prepare_verified_checkout;
 use lookup::{count_in_flight, planned_matched_pr, record_new_in_flight};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -247,28 +249,6 @@ impl LaneCtx<'_> {
         self.slots.as_ref().is_some_and(|slots| slots.stopping())
     }
 
-    pub(crate) fn prepare(
-        &self,
-        worktrees: &dyn WorktreeManager,
-        issue: u64,
-        branch: &str,
-        actor: &str,
-    ) -> Result<PathBuf> {
-        let (cwd, saved) = worktrees.prepare_for_lane(self.repo_name, self.cfg, issue, branch, self.lanes)?;
-        if let Some(saved) = saved {
-            self.store.with(|s| {
-                s.append_event(
-                    self.repo_name,
-                    Some(issue),
-                    "worktree-repaired",
-                    actor,
-                    &json!({"branch": branch, "path": cwd, "saved": saved}),
-                )
-            })?;
-        }
-        Ok(cwd)
-    }
-
     fn conventions_with(&self, host_tools: &str, cwd: &Path) -> String {
         format!(
             "{}{host_tools}{}",
@@ -346,7 +326,7 @@ impl LaneCtx<'_> {
                 }));
             };
             if miss == Miss::NotStarted {
-                self.expect_late_lane(entry)?;
+                repo_wide(self.expect_late_lane(entry))?;
             }
             if !may_fall_back {
                 let lane = name;
@@ -409,7 +389,7 @@ impl LaneCtx<'_> {
         );
         let started = match started {
             Ok(start) => self.started_or_held(entry, &claimed, start)?,
-            Err(err) => return self.failed_start(entry, &claimed, err),
+            Err(err) => return self.failed_start(entry, &claimed, &req.expected_pr, err),
         };
         let Some(Started { lane, cloud, stayed }) = started else {
             return Ok(None);
@@ -1273,22 +1253,21 @@ fn run_update(
     opened_asks: &mut Vec<AskRecord>,
 ) -> Result<()> {
     let (repo_name, base) = (ctx.repo_name, format!("origin/{}", ctx.cfg.integration));
-    let update = repair::update_or_resume(ctx, worktrees, entry, expected_pr, branch, &head_sha, actor);
-    let update = match update {
-        Ok(None) => {
+    let update = match repair::try_update(ctx, worktrees, entry, expected_pr, (branch, &head_sha), actor)? {
+        repair::Tried::Held => return Ok(()),
+        repair::Tried::Resumed => {
             report
                 .actions
                 .push(format!("{repo_name}#{}: PR #{pr_number} conflict-resumed", entry.issue));
             return Ok(());
         }
-        Ok(Some(UpdateOutcome::NoCapacity)) => {
+        repair::Tried::Ran(Ok(UpdateOutcome::NoCapacity)) => {
             return hold_update(store, entry, expected_pr, crate::heavy::commands::WAIT);
         }
-        Err(err) if err.is::<crate::process::Stopped>() => {
+        repair::Tried::Ran(Err(err)) if err.is::<crate::process::Stopped>() => {
             return hold_update(store, entry, expected_pr, "update stopped with drover, starting over");
         }
-        Ok(Some(outcome)) => Ok(outcome),
-        Err(err) => Err(err),
+        repair::Tried::Ran(update) => update,
     };
     if update.as_ref().is_ok_and(UpdateOutcome::ran_resolve_cmd) {
         heavy.map(HeavySlots::record_check_run);
@@ -1508,38 +1487,6 @@ fn record_refusal(
         }
     }
     Ok(())
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "prepare+verify helper threads lane context, worktrees, entry, expected PR, branch, spec, actor, and report"
-)]
-fn prepare_verified_checkout(
-    ctx: &LaneCtx,
-    worktrees: &dyn WorktreeManager,
-    entry: &mut QueueEntry,
-    expected_pr: &ExpectedPrState,
-    branch: &str,
-    spec: &CheckoutSpec<'_>,
-    actor: &str,
-    report: &mut DriveReport,
-) -> Result<Option<PathBuf>> {
-    let cwd = ctx.prepare(worktrees, entry.issue, branch, actor)?;
-    if verify_checkout(
-        ctx.repo_name,
-        ctx.cfg,
-        ctx.store,
-        worktrees,
-        &cwd,
-        entry,
-        expected_pr,
-        spec,
-        report,
-    )? {
-        Ok(Some(cwd))
-    } else {
-        Ok(None)
-    }
 }
 
 enum FirstImplAdoption {
@@ -2880,10 +2827,11 @@ pub fn drive_repo_with_context(
         let decided = holds::explain(&ctx, host, &pr_snapshot.prs, &facts, decided, actor, &mut report)?;
         merge_turn::give_up(&ctx, entry, &expected_pr, &facts, &decided)?;
         let escalation = matches!(decided, FlowAction::EscalateAsk { .. }).then(|| decided.clone());
-        let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided);
-        let decided = repair::dirty::route(&ctx, worktrees, &facts, decided);
+        let decided = repair::route_interrupted(&ctx, worktrees, entry, matched_pr.as_ref(), lane_live, decided)?;
+        let decided = repair::dirty::route(&ctx, worktrees, &facts, decided)?;
         let decided = repair::keep_escalation(escalation, decided);
         let decided = repair::dirty::ask_again(&ctx, worktrees, &facts, decided)?;
+        let decided = lane_error::pause(entry, decided);
         let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
         let to_cloud = matches!(decided, FlowAction::SpawnImpl) && ctx.goes_to_cloud(entry, turn.cloud_miss);
         let build_slots = heavy.as_deref().filter(|_| !to_cloud);
@@ -2975,7 +2923,9 @@ pub fn drive_repo_with_context(
             FlowAction::SpawnPreImpl { stage } => {
                 let role = stage.as_str();
                 let branch = default_impl_branch(entry);
-                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
+                let Some(cwd) = ctx.prepare_or_hold(worktrees, entry, &expected_pr, &branch, actor)? else {
+                    continue;
+                };
                 let issue_obj = host.get_issue(entry.issue).ok();
                 let title = issue_obj
                     .as_ref()
@@ -3061,7 +3011,9 @@ pub fn drive_repo_with_context(
                     &snapshot_entries,
                 );
                 let persist_impl_branch = should_persist_impl_branch(matched_pr.as_ref(), entry, &branch);
-                let cwd = ctx.prepare(worktrees, entry.issue, &branch, actor)?;
+                let Some(cwd) = ctx.prepare_or_hold(worktrees, entry, &expected_pr, &branch, actor)? else {
+                    continue;
+                };
                 let push = lane_push::LanePush { ctx: &ctx, host, actor };
                 if push.opens_missing_pr(entry, &cwd, &branch, &expected_pr, &mut pr_snapshot, &mut report)? {
                     continue;
@@ -3791,11 +3743,12 @@ pub fn drive_repo_with_context(
                     } else {
                         None
                     };
-                    let wait = match wait {
+                    let wait = match wait.or_else(|| lane_error::paused(entry)) {
                         None => ctx.room_wait(entry.issue, "fix", false, actor, &mut no_room)?,
                         busy => busy,
                     };
-                    let already_waiting = entry.waiting.as_deref().is_some_and(room::holds_lane);
+                    let already_waiting =
+                        entry.waiting.as_deref().is_some_and(room::holds_lane) || lane_error::waits(entry);
                     let msg = format!("{err:#}");
                     if !already_waiting {
                         store.with(|s| {
@@ -3880,6 +3833,7 @@ pub fn drive_repo_with_context(
     record_open_prs_snapshot(open_prs_out, pr_snapshot.prs);
     turn.count_unclosed(heavy.as_deref_mut(), &mut in_flight);
     report.in_flight = in_flight;
+    ctx.tell_paused(&mut report)?;
     Ok(Some(report))
 }
 
@@ -3891,6 +3845,7 @@ mod closing;
 mod fix_check;
 pub(crate) mod holds;
 mod landing;
+pub(crate) mod lane_error;
 mod lane_push;
 mod lookup;
 pub mod machines;

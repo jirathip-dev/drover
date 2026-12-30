@@ -1,5 +1,6 @@
 use crate::config::RepoConfig;
 use crate::db::Store;
+use crate::drive::lane_error::tests::end_pause;
 use crate::drive::lookup::tests::{at_its_limit, claim, silent_after_a_nudge, tells, Bench, Hook, IDLE};
 use crate::drive::DriveTurn;
 use crate::heavy::HeavySlots;
@@ -78,8 +79,7 @@ fn issue_148_a_lane_without_a_prompt_that_shed_cannot_close_is_closed_by_a_later
     for end in ["running", "killed", "gone"] {
         let bench = Bench::two_issues(|_| {})?;
         bench.shed_closes(false)?;
-        let err = bench.drive_then(&refused).err().map_or_default(|e| format!("{e:#}"));
-        assert!(err.contains("agent did not start"), "{err}");
+        tells(&bench.drive_then(&refused)?, &["agent did not start"]);
         if end == "killed" {
             bench.lanes.finish_lane(IMPL, 1, "")?;
         }
@@ -96,6 +96,7 @@ fn issue_148_a_lane_without_a_prompt_that_shed_cannot_close_is_closed_by_a_later
         } else {
             bench.shed_closes(true)?;
         }
+        end_pause(&bench.store, 1)?;
         bench.idle_drive_tells(&[NO_WORK, "spawned impl lane"])?;
         let now = bench.entry()?;
         assert_eq!((now.lane.as_deref(), now.stopping()), (Some(IMPL), None), "{end}");
@@ -126,12 +127,12 @@ fn issue_148_a_lane_whose_issue_was_claimed_as_it_started_is_closed_later() -> R
 
 #[test]
 fn issue_148_a_lane_that_could_not_be_closed_holds_its_slot_and_serial_lock_in_the_same_drive() -> Result<()> {
-    let cases: [(&str, Change<'_>, bool); 3] = [
-        ("prompt", &|_| refused(), false),
-        ("dequeued", &dequeued, true),
-        ("claimed", &claimed, true),
+    let cases: [(&str, Change<'_>); 3] = [
+        ("prompt", &|_| refused()),
+        ("dequeued", &dequeued),
+        ("claimed", &claimed),
     ];
-    for (case, change, goes_on) in cases {
+    for (case, change) in cases {
         let bench = Bench::two_issues(|c| {
             c.heavy = true;
             c.serial = vec!["device".into()];
@@ -140,7 +141,7 @@ fn issue_148_a_lane_that_could_not_be_closed_holds_its_slot_and_serial_lock_in_t
         let path = bench.path();
         bench.shed_closes(false)?;
         let (slots, turn, ok) = bench.drive_counted(&|| change(&path))?;
-        assert_eq!(ok, goes_on, "{case}");
+        assert!(ok, "{case}");
         assert_eq!((slots.active, slots.free(), turn.spawned), (1, false, true), "{case}");
         let holders: Vec<_> = slots.holders.iter().map(|h| h.lane.as_str()).collect();
         assert_eq!(holders, [IMPL], "{case}");

@@ -218,7 +218,7 @@ impl IssueStage {
 }
 
 pub use checked::FailedInput;
-pub use lane::LaneInfo;
+pub use lane::{LaneError, LaneInfo, LaneStep};
 pub use machines::{CheckRun, CheckSlots, Place, RunningCheck, RunsOn, SlotNeed};
 pub use merge::{MergeRetry, MergeTurn};
 pub use remote_check::{RemotePass, RunnerSkip};
@@ -489,6 +489,9 @@ pub struct WorkflowState {
     /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item (anti-starvation counter, drover#144). Reset to 0 once this item advances.
     #[serde(default, skip_serializing_if = "is_default")]
     pub heavy_bypasses: u32,
+    /// The steps that keep a lane or a check of this issue from starting, each until it works again.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub lane_errors: BTreeMap<LaneStep, LaneError>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,21 +602,6 @@ impl WorkflowState {
 
     pub fn failed_own_check(&self, pr: &HostPr) -> bool {
         self.failed_input.as_ref().is_some_and(|f| f.matches(pr))
-    }
-
-    pub fn lane_started(&mut self, cloud: bool) {
-        self.stall_retry = None;
-        self.cloud_lane = cloud;
-        self.cloud_tried |= cloud;
-        self.cloud_late &= !cloud;
-        self.cloud_unclosed = None;
-        self.stopping = None;
-    }
-
-    pub fn clear_impl_retry(&mut self) {
-        self.impl_attempts = 0;
-        self.impl_retry_after = None;
-        self.impl_started_at = None;
     }
 }
 

@@ -1,3 +1,4 @@
+use super::lane_error::paused;
 use super::unused::Claimed;
 use super::{
     default_lane_name, FlowAction, LaneCtx, QueueEntry, SpawnRequest, Start, Started, Store, HEAVY_WAIT, SERIAL_WAIT,
@@ -44,7 +45,7 @@ pub(super) fn holds_lane(waiting: &str) -> bool {
 }
 
 pub(super) fn may_wait_for_vm(entry: &QueueEntry) -> bool {
-    entry.lane.is_none() && !entry.waiting.as_deref().is_some_and(is_account_wait)
+    entry.lane.is_none() && paused(entry).is_none() && !entry.waiting.as_deref().is_some_and(is_account_wait)
 }
 
 impl LaneCtx<'_> {

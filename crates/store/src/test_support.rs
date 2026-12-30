@@ -79,9 +79,17 @@ fn answer(listener: &TcpListener, reply: impl FnOnce() -> Option<String>) -> Res
 }
 
 pub fn test_git(dir: &Path, args: &[&str]) -> Result<String> {
+    test_git_env(dir, args, &[])
+}
+
+/// Like [`test_git`] with more environment, as the dates of a commit.
+pub fn test_git_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
     let out = std::process::Command::new("git")
+        .envs(envs.iter().copied())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", test_git_config())
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .current_dir(dir)
         .output()?;

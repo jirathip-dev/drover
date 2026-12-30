@@ -9,7 +9,7 @@ use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, Quo
 use anyhow::{anyhow, Context, Result};
 use background::{background_child, background_held, Processes};
 use cloud_close::on_cloud;
-pub use cloud_close::{Closed, Seen, StillOpen};
+pub use cloud_close::{Closed, MayRun, Seen, StillOpen};
 pub use drover_base::jobs::default_lane_name;
 use drover_base::jobs::LANE_NAME_PREFIX;
 pub use lane_tmp::PrunedLaneTmp;
@@ -634,7 +634,7 @@ impl LaneRunner for ShedRunner {
                 tmp.keep();
             }
         }
-        let term = started?;
+        let term = started.map_err(cloud_close::unclear)?;
         previous.remove();
         client
             .prompt(&spec.name, &spec.prompt)

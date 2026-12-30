@@ -1,7 +1,7 @@
 use crate::config::RepoConfig;
-use crate::git;
 use crate::ratchet::recipe::Resolved;
 use crate::scratch::ScratchDir;
+use crate::test_support::git;
 use crate::worktree::manager::{GitWorktreeManager, WorktreeManager};
 use anyhow::{bail, Context, Result};
 
@@ -14,11 +14,10 @@ fn bug_150_the_measures_of_a_pr_check_get_the_environment_of_the_repo() -> Resul
     let recipes = head.join(crate::needs::path(crate::needs::Need::RatchetDir));
     std::fs::create_dir_all(&recipes)?;
     std::fs::write(recipes.join("shrink.toml"), RECIPE)?;
-    let user = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-    git::out(&head, &["init", "-q"])?;
-    git::out(&head, &["add", "."])?;
-    git::out(&head, &[&user[..], &["commit", "-qm", "init"]].concat())?;
-    git::out(&head, &["update-ref", "refs/remotes/origin/staging", "HEAD"])?;
+    git(&head, &["init", "-q"])?;
+    git(&head, &["add", "."])?;
+    git(&head, &["commit", "-qm", "init"])?;
+    git(&head, &["update-ref", "refs/remotes/origin/staging", "HEAD"])?;
 
     let cfg = RepoConfig {
         integration: "staging".into(),

@@ -6,6 +6,7 @@ use crate::worktree::{ensure_issue_worktree, is_dirty, merge_parent, update_bran
 use anyhow::{anyhow, Result};
 use drover_base::scratch::ScratchDir;
 use drover_store::test_support::{shared_fixture, test_git_config};
+pub use drover_store::test_support::{test_git as git, test_git_env as git_env};
 use std::path::{Path, PathBuf};
 
 pub mod disk;
@@ -34,32 +35,6 @@ pub fn sha(c: char) -> String {
 
 pub fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(ToString::to_string).collect()
-}
-
-pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    git_env(dir, args, &[])
-}
-
-pub fn git_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
-    let out = std::process::Command::new("git")
-        .envs(envs.iter().copied())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", test_git_config())
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .output()?;
-    if !out.status.success() {
-        return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 pub fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str) -> Result<String> {

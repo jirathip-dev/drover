@@ -1,3 +1,4 @@
+use super::jobs_api::job_off;
 use super::{acted, demo_service_with, finish, set_pr_head, DummyWorktree};
 use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
 use crate::drive::WorktreeManager;
@@ -974,13 +975,7 @@ fn builtin_shrink_runs_weekly_and_seeds_held_counts() -> Result<()> {
 #[test]
 fn builtin_shrink_honors_enabled_false() -> Result<()> {
     let mut cfg = RepoConfig::default();
-    cfg.job.insert(
-        "shrink".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..ScheduledJobConfig::default()
-        },
-    );
+    cfg.job.insert("shrink".into(), job_off());
     let wt = Arc::new(RatchetWorktree::new("shrink-off", &[])?);
     let (svc, _host, _lanes) = demo_service_with(cfg, wt)?;
     let reports = svc.run_due_jobs(true, Some("demo"), "test")?;
@@ -1203,13 +1198,7 @@ fn builtin_speed_app_and_speed_build_run_by_default_and_honor_disable() -> Resul
     );
 
     let mut cfg = RepoConfig::default();
-    cfg.job.insert(
-        "speed-build".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..ScheduledJobConfig::default()
-        },
-    );
+    cfg.job.insert("speed-build".into(), job_off());
     let wt_off = Arc::new(RatchetWorktree::new("builtins-off", &[])?);
     let (svc_off, _host_off, _lanes_off) = demo_service_with(cfg, wt_off)?;
     let rep_off = svc_off.run_due_jobs(true, Some("demo"), "test")?;
@@ -1324,13 +1313,7 @@ fn run_due_jobs_nonblocking_returns_while_ratchet_runs_in_background() -> Result
         finished: (Mutex::new(false), Condvar::new()),
     });
     let mut cfg = RepoConfig::default();
-    cfg.job.insert(
-        "speed-build".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..ScheduledJobConfig::default()
-        },
-    );
+    cfg.job.insert("speed-build".into(), job_off());
     let (svc, _host, _lanes) = demo_service_with(cfg, wt.clone())?;
     let svc = Arc::new(svc);
 
@@ -1475,13 +1458,7 @@ fn shared_ratchet_config(db_path: PathBuf) -> crate::config::Config {
         "hotspots",
         "setup",
     ] {
-        repo_cfg.job.insert(
-            disabled.into(),
-            ScheduledJobConfig {
-                enabled: false,
-                ..ScheduledJobConfig::default()
-            },
-        );
+        repo_cfg.job.insert(disabled.into(), job_off());
     }
     crate::config::Config {
         state_db: db_path,
@@ -1603,13 +1580,7 @@ fn speed_app_only_repo_cfg() -> RepoConfig {
         "hotspots",
         "setup",
     ] {
-        cfg.job.insert(
-            disabled.into(),
-            ScheduledJobConfig {
-                enabled: false,
-                ..ScheduledJobConfig::default()
-            },
-        );
+        cfg.job.insert(disabled.into(), job_off());
     }
     cfg
 }

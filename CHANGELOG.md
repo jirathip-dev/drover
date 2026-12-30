@@ -160,6 +160,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- An issue whose lane or checkout cannot be started no longer stops its whole repo. Before, the error ended the pass, so
+  the issues behind it got no update, check, review or merge until it cleared. Now the pass goes on. One `drive-error`
+  event names the issue for each row of failures, and the next try waits 30 seconds, then up to 5 minutes. A checkout
+  that a live lane still uses is a normal wait in `drover waiting`. See
+  [a lane or check that cannot start](docs/operations.md#a-lane-or-check-that-cannot-start) (#360).
 - A new lane, also of a scheduled job, no longer starts on an account that is at its limit. Drover takes the next account
   with headroom first. If there is none, no lane starts and `drover waiting` shows when the first limit ends, instead of a
   `drive-error` at every drive. See

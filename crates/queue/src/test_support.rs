@@ -1,10 +1,11 @@
 use crate::config::RepoConfig;
 use crate::db::Store;
 use crate::host::RepoHost;
-use crate::model::{HostPr, IssueStage, QueueEntry, WorkflowState};
+use crate::model::{HostPr, IssueStage, QueueEntry};
 use crate::shed::LaneRunner;
 use crate::worktree::manager::WorktreeManager;
 use anyhow::Result;
+use drover_store::test_support::queue_entry;
 
 pub fn drive_demo(
     cfg: &RepoConfig,
@@ -18,30 +19,8 @@ pub fn drive_demo(
 
 pub fn sample_entry(issue: u64, stage: IssueStage) -> QueueEntry {
     QueueEntry {
-        repo: "demo".into(),
-        issue,
-        position: i64::try_from(issue).unwrap_or(0),
-        stage,
-        round: 0,
-        blocked_by: vec![],
-        lane: None,
-        pr_number: None,
-        pr_url: None,
-        pr_draft: false,
-        issue_url: None,
         title: Some(format!("Issue {issue}")),
-        head_sha: None,
-        failed_heads: vec![],
-        last_verdict: None,
-        waiting: None,
-        updated_at: 0,
-        workflow: WorkflowState::default(),
-        claimed_by: None,
-        claimed_until: None,
-        batch: None,
-        checks_alone: None,
-        check: None,
-        bundle: None,
+        ..queue_entry("demo", issue, i64::try_from(issue).unwrap_or(0), stage)
     }
 }
 

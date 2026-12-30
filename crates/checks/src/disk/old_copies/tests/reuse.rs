@@ -14,8 +14,7 @@ fn bug_462_a_git_dependency_stays_when_only_the_times_of_its_sources_changed() -
     fs::write(source.join("src/lib.rs"), "pub fn run() {}\n")?;
     git(&source, &["init", "-q", "."])?;
     git(&source, &["add", "-A"])?;
-    let author = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-    git(&source, &[&author[..], &["commit", "-q", "-m", "first"]].concat())?;
+    git(&source, &["commit", "-q", "-m", "first"])?;
     let dependency = format!("remote = {{ git = \"file://{}\" }}\n", source.display());
     package(&f.wt, "top", "0.1.0", &dependency)?;
     fs::write(f.wt.join("src/lib.rs"), "pub fn run() { remote::run() }\n")?;

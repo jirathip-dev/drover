@@ -626,6 +626,22 @@ Default: none, so the part applies its rules to no measured rows.
 - `MergeDeferred` from a host means "may still be running", `MergeRefused` means "nothing was merged". Every adapter
   returns `MergeDeferred` for a timeout, a rate limit, a server error and a success reply that does not confirm the merge.
 
+## [`crates/queue/src/drive/lane_error.rs`](../crates/queue/src/drive/lane_error.rs)
+
+- An error from preparing a checkout or starting a lane is held on its issue in `WorkflowState::lane_errors`, one entry
+  for each step, and the pass goes on. Only a `RepoWide` error is returned, which ends the pass. Wrap an error with
+  `repo_wide` where it arises when it concerns every issue of the repo, such as a store error or a failed lane listing.
+- An update of a PR prepares its checkout the same way. Only what fails after that is an `update-failed`.
+- `paused` names the newest error until its `retry_at`. Everything that starts a lane, a check, an update or a batch must
+  respect it. A merge does not.
+- A `Deferred` error means that a live lane uses the checkout. It only sets the waiting reason.
+- `Store::queue_save_lane_error` saves the errors, the waiting reason and the event in one transaction, and only while
+  the issue still has the same stage, lane, PR, branch and head. The event is written for the first failure of a row.
+- `DriveReport::lane_failed` keeps the `drive-error` alert of the repo active. It is read from the stored rows at the end
+  of the pass, so a full in-flight cap does not clear it.
+- `MayRun` marks a start without a clear answer from Shed. Its places count as taken for the rest of the pass. A lane
+  that is known and could not be closed is `StillOpen`, and `drive/unused.rs` keeps it on record.
+
 ## [`crates/queue/src/drive/merge_turn.rs`](../crates/queue/src/drive/merge_turn.rs)
 
 - `WorkflowState::merge_turn` has a place in line and the time it was taken. A new place is always later than every other

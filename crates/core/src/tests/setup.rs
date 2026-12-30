@@ -1,4 +1,5 @@
 use super::demo_service_with;
+use super::jobs_api::job_off;
 use crate::config::{Config, Playbook, RepoConfig, ScheduledJobConfig};
 use crate::db::Store;
 use crate::doctor::{self, Status};
@@ -901,13 +902,7 @@ fn broken_builtin_ratchet_recipe_shows_up_as_required_setup_gap() -> Result<()> 
         slug: "org/demo".into(),
         ..RepoConfig::default()
     };
-    rcfg_off.job.insert(
-        "speed-build".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..ScheduledJobConfig::default()
-        },
-    );
+    rcfg_off.job.insert("speed-build".into(), job_off());
     cfg_off.repo.insert("demo".into(), rcfg_off);
     let res_off = scan_with_runner(&cfg_off, "demo", &wt.root, &runner)?;
     assert!(

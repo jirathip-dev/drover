@@ -1,4 +1,4 @@
-use super::{finish, set_pr_head};
+use super::{finish, set_pr_head, test_git as sh_git};
 use crate::config::{Config, ProviderKind, PushConfig, RepoConfig, WebhookConfig};
 use crate::db::Store;
 use crate::drive::{DriveReport, WorktreeManager};
@@ -414,28 +414,6 @@ fn daemon_check_is_not_dispatched_for_a_retargeted_pr() -> Result<()> {
     assert_eq!(h.started(issue)?, 1);
     assert!(h.waiting(issue)?.contains("targets `main`, not `staging`"));
     Ok(())
-}
-
-fn sh_git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn real_check_worktree(h: &GatedHarness, issue: u64, detach: bool) -> Result<(PathBuf, String)> {
