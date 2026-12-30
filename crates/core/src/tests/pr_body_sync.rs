@@ -71,7 +71,7 @@ impl WorktreeManager for BodyWorktree {
 }
 
 fn setup(name: &str) -> Result<(DroverService, FakeHost, Trees, Arc<FakeLaneRunner>)> {
-    let dir = crate::scratch::ScratchDir::new(name)?;
+    let dir = crate::scratch::ScratchDir::in_dir(&std::env::temp_dir().canonicalize()?, name)?;
     std::fs::create_dir_all(dir.join("target/gatekeeper"))?;
     std::fs::create_dir_all(dir.join(".drover"))?;
     let host = FakeHost::new();
