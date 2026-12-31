@@ -1,39 +1,45 @@
+mod agent_keys;
 mod apns;
 mod ask_images;
+mod auto_answer;
 mod batch;
 mod bundle;
+mod cloud;
+mod conflict;
 mod drive_wait;
+mod held;
 mod needs_you;
 pub mod outbound;
 mod pets;
+mod unused;
 
 pub use bundle::{NewBundle, TakeOut};
+pub use conflict::FixAttempt;
 pub use drive_wait::ExpectedPrState;
+pub use unused::{KeptLane, UnusedLane};
 
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::stage::{stage_feedback_key, PreImplStage};
 use crate::model::{
     allocate_fresh_branch, claim_wait_reason, is_park_answer, match_offered_adopt_pr, offered_adopt_prs,
-    resolve_ask_choice, AgentKeyInfo, AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem,
-    SpikeDecision, SpikeState, WorkflowState, APPROVE_STAGE_OPTION, BODY_ASK_KIND, DEFAULT_CLAIM_TTL_SECS, FLEET_SCOPE,
-    MERGE_ASK_KIND, PARK_OPTION, REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS,
-    ROUND_GRANT_PHRASES, START_FRESH_PR_OPTION,
+    resolve_ask_choice, AskRecord, EventRecord, HostPr, IssueStage, LandHold, QueueEntry, RecentDoneItem,
+    SpikeDecision, SpikeState, WorkflowState, APPROVE_STAGE_OPTION, DEFAULT_CLAIM_TTL_SECS, FLEET_SCOPE, PARK_OPTION,
+    REQUEST_REVISIONS_OPTION, RETRY_IMPL_OPTION, RETRY_MERGE_OPTION, ROUND_GRANT_ANSWERS, ROUND_GRANT_PHRASES,
+    START_FRESH_PR_OPTION,
 };
 use crate::records::push::PushSubscription;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Most events one [`Store::list_events`] call returns.
 pub const MAX_EVENTS_PAGE: usize = 500;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -112,7 +118,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
         token_hash TEXT NOT NULL UNIQUE,
         created_at INTEGER NOT NULL,
         revoked_at INTEGER,
-        read_only INTEGER NOT NULL DEFAULT 0
+        read_only INTEGER NOT NULL DEFAULT 0,
+        answers TEXT NOT NULL DEFAULT '[]'
     );
 
     CREATE TABLE IF NOT EXISTS followup_seen (
@@ -243,9 +250,9 @@ pub struct StoppedLane {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaneWatch {
-    /// When its output fingerprint last changed (or it was nudged), unix seconds.
+    /// When its output fingerprint last changed (or Drover last tried to nudge it), unix seconds.
     pub changed_at: i64,
-    /// It has been nudged since it was (re)spawned or last recovered.
+    /// Drover nudged it, or tried to, since it was (re)spawned or last recovered.
     pub nudged: bool,
     /// Stall respawns of the lane under this name since it last recovered.
     pub respawns: u32,
@@ -312,13 +319,11 @@ impl Store {
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "cache_size", -128)?;
         }
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(apns::SCHEMA)?;
-        conn.execute_batch(ask_images::SCHEMA)?;
-        conn.execute_batch(batch::SCHEMA)?;
-        conn.execute_batch(bundle::SCHEMA)?;
-        conn.execute_batch(needs_you::SCHEMA)?;
-        conn.execute_batch(pets::SCHEMA)?;
+        let first = [SCHEMA, apns::SCHEMA, ask_images::SCHEMA, batch::SCHEMA];
+        let more = [bundle::SCHEMA, held::SCHEMA, needs_you::SCHEMA, pets::SCHEMA];
+        for schema in first.iter().chain(&more).chain(&[unused::SCHEMA]) {
+            conn.execute_batch(schema)?;
+        }
         if !is_memory {
             let user_ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if user_ver < SCHEMA_VERSION {
@@ -331,6 +336,7 @@ impl Store {
                 add_column_if_missing(&conn, "lane_watch", "since", "INTEGER NOT NULL DEFAULT 0")?;
                 add_column_if_missing(&conn, "lane_watch", "is_job", "INTEGER NOT NULL DEFAULT 0")?;
                 add_column_if_missing(&conn, "agent_keys", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
+                add_column_if_missing(&conn, "agent_keys", "answers", "TEXT NOT NULL DEFAULT '[]'")?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
         }
@@ -389,7 +395,7 @@ impl Store {
         actor: &str,
         data: &Value,
     ) -> Result<EventRecord> {
-        let json = serde_json::to_string(data)?;
+        let data = crate::records::mirror::public_data(kind, data.clone());
         self.conn
             .prepare_cached("INSERT INTO events (ts, repo, issue, kind, actor, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
             .execute(params![
@@ -398,7 +404,7 @@ impl Store {
                 issue.map(|n| i64::try_from(n).unwrap_or(0)),
                 kind,
                 actor,
-                json
+                serde_json::to_string(&data)?
             ])?;
         let seq = self.conn.last_insert_rowid();
         Ok(EventRecord {
@@ -408,19 +414,8 @@ impl Store {
             issue,
             kind: kind.to_string(),
             actor: actor.to_string(),
-            data: data.clone(),
+            data,
         })
-    }
-
-    pub fn conflict_attempt(&self, entry: &QueueEntry) -> Result<Vec<EventRecord>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, ts, repo, issue, kind, actor, data FROM events
-             WHERE repo = ?1 AND issue = ?2
-             AND kind IN ('lane-ended', 'spawn-fix', 'update-conflict', 'conflict-resumed', 'pure-update', 'queued', 'dequeued')
-             ORDER BY seq DESC LIMIT 3",
-        )?;
-        let rows = stmt.query_map(params![entry.repo, i64::try_from(entry.issue)?], parse_event_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn update_failure_recorded(&self, repo: &str, issue: u64, data: &Value) -> Result<bool> {
@@ -1394,18 +1389,6 @@ impl Store {
         })
     }
 
-    pub fn queue_remember_cloud_left(&self, repo: &str, issue: Option<u64>, left: &str) -> Result<()> {
-        self.in_immediate_tx(|s| {
-            let entry = issue.map(|n| s.queue_get(repo, n)).transpose()?.flatten();
-            let Some(mut entry) = entry.filter(|e| !e.workflow.cloud_late) else {
-                return Ok(());
-            };
-            crate::records::cloud::remember_left(&mut entry, left);
-            entry.workflow.cloud_unclosed = None;
-            s.queue_upsert(&entry)
-        })
-    }
-
     pub fn queue_kill_unclosed(&self, lane: &str, note: &str, actor: &str) -> Result<()> {
         self.in_immediate_tx(|s| {
             let Some((repo, issue)) = s.queue_find_by_lane(lane)? else {
@@ -1603,6 +1586,7 @@ impl Store {
         self.queue_edit_check_wait(repo, issue, expected_pr, from, |e| e.waiting = Some(to.to_string()))
     }
 
+    /// Edit an entry whose check waits as `from`. `false` if its stage, lane, wait or PR changed.
     pub fn queue_edit_check_wait(
         &self,
         repo: &str,
@@ -1749,7 +1733,7 @@ impl Store {
             if fresh.stage != expected_stage
                 || fresh.lane.is_some()
                 || fresh.is_claimed_at(Self::now_ts())
-                || !expected_pr.matches(&fresh)
+                || !expected_pr.allows_spawn(&fresh)
             {
                 return Ok(None);
             }
@@ -1847,7 +1831,7 @@ impl Store {
             let Some(fresh) = s.queue_get(&entry.repo, entry.issue)? else {
                 return Ok(false);
             };
-            if fresh.stage != entry.stage || !expected_pr.matches(&fresh) {
+            if fresh.stage != entry.stage || !expected_pr.allows_spawn(&fresh) {
                 return Ok(false);
             }
             let saved = s.queue_save_drive_in_tx(&fresh, entry, expected_pr, false)?;
@@ -2142,19 +2126,18 @@ impl Store {
     }
 
     pub fn queue_remove_with_event(&self, repo: &str, issue: u64, actor: &str) -> Result<(bool, Option<EventRecord>)> {
-        let issue_i64 = i64::try_from(issue).unwrap_or(0);
-        let n = self
-            .conn
-            .prepare_cached("DELETE FROM queue_items WHERE repo = ?1 AND issue = ?2")?
-            .execute(params![repo, issue_i64])?;
-        let ev = if n > 0 {
-            self.bundle_blockers(repo, issue, &[])?;
-            self.prune_spike_images()?;
-            Some(self.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?)
-        } else {
-            None
-        };
-        Ok((n > 0, ev))
+        self.in_immediate_tx(|s| {
+            s.keep_stopping(repo, issue)?;
+            let delete = "DELETE FROM queue_items WHERE repo = ?1 AND issue = ?2";
+            let issue_i64 = i64::try_from(issue).unwrap_or(0);
+            if s.conn.execute(delete, params![repo, issue_i64])? == 0 {
+                return Ok((false, None));
+            }
+            s.bundle_blockers(repo, issue, &[])?;
+            s.prune_spike_images()?;
+            let ev = s.append_event(repo, Some(issue), "dequeued", actor, &serde_json::json!({}))?;
+            Ok((true, Some(ev)))
+        })
     }
 
     pub fn queue_reorder(&self, repo: &str, ordered_issues: &[u64], actor: &str) -> Result<()> {
@@ -2391,6 +2374,9 @@ impl Store {
             && !matches!(existing.stage, IssueStage::Parked | IssueStage::WaitingAsk)
         {
             existing.stage = IssueStage::Queued;
+        }
+        if !same_actor {
+            existing.forget_fix();
         }
         existing.claimed_by = Some(by.to_string());
         existing.claimed_until = Some(claimed_until);
@@ -2953,11 +2939,8 @@ impl Store {
             return Ok(None);
         }
         self.apply_spike_answer(&mut entry, ask, resolved, actor, events)?;
-        if drive_owned && ask.kind == MERGE_ASK_KIND {
-            entry.workflow.merge_retry = None;
-        }
-        if drive_owned && ask.kind == BODY_ASK_KIND {
-            entry.workflow.body_gate = None;
+        if drive_owned {
+            entry.workflow.ask_answered(&ask.kind, resolved);
         }
         if is_park_answer(resolved) {
             entry.stage = IssueStage::Parked;
@@ -3125,53 +3108,6 @@ impl Store {
             .query_row("SELECT drive_owned FROM asks WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
         Ok(owned.flatten().is_some_and(|o| o != 0))
-    }
-
-    pub fn create_agent_key(&self, name: &str, read_only: bool) -> Result<String> {
-        let now = Self::now_ts();
-        let raw_token = generate_token(name, now);
-        let hash = hash_token(&raw_token);
-        self.conn.execute(
-            "INSERT INTO agent_keys (name, token_hash, created_at, revoked_at, read_only)
-             VALUES (?1, ?2, ?3, NULL, ?4)
-             ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at,
-                revoked_at = NULL, read_only = excluded.read_only",
-            params![name, hash, now, read_only],
-        )?;
-        Ok(raw_token)
-    }
-
-    pub fn verify_agent_key(&self, token: &str) -> Result<Option<AgentKeyInfo>> {
-        let hash = hash_token(token);
-        self.conn
-            .query_row(
-                "SELECT name, created_at, revoked_at, read_only FROM agent_keys WHERE token_hash = ?1 AND revoked_at IS NULL",
-                params![hash],
-                agent_key,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyInfo>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name, created_at, revoked_at, read_only FROM agent_keys ORDER BY name ASC")?;
-        let rows = stmt.query_map([], agent_key)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    pub fn revoke_agent_key(&self, name: &str) -> Result<bool> {
-        let now = Self::now_ts();
-        let n = self.conn.execute(
-            "UPDATE agent_keys SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
-            params![now, name],
-        )?;
-        Ok(n > 0)
     }
 
     /// Adds or replaces the subscription for its endpoint.
@@ -3543,8 +3479,7 @@ fn apply_adopted_pr_to_entry(entry: &mut QueueEntry, pr: &HostPr, now: i64) -> R
     if pr_changed || head_changed || had_claim {
         if pr_changed || head_changed {
             entry.last_verdict = None;
-            entry.workflow.verify = None;
-            entry.workflow.update_conflict = None;
+            entry.workflow.head_replaced();
             entry.workflow.notes.remove(LAST_FAILURE_NOTE);
             entry.workflow.notes.remove(LAST_FAILURE_HEAD_NOTE);
             if pr_changed {
@@ -3621,36 +3556,6 @@ fn is_retry_impl_answer(answer: &str) -> bool {
     answer.trim().eq_ignore_ascii_case(RETRY_IMPL_OPTION)
 }
 
-fn hash_token(token: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(token.as_bytes());
-    let bytes = h.finalize();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
-fn generate_token(name: &str, now: i64) -> String {
-    let pid = std::process::id();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let mut h = Sha256::new();
-    h.update(format!("{name}:{now}:{pid}:{nanos}").as_bytes());
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let mut buf = [0u8; 32];
-        if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
-            h.update(buf);
-        }
-    }
-    let bytes = h.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in bytes {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    format!("drv_{hex}")
-}
-
 fn row_str<'a>(r: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<&'a str> {
     r.get_ref(idx)?
         .as_str()
@@ -3668,16 +3573,7 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
         issue: issue_opt.and_then(|n| u64::try_from(n).ok()),
         kind: r.get(4)?,
         actor: r.get(5)?,
-        data,
-    })
-}
-
-fn agent_key(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentKeyInfo> {
-    Ok(AgentKeyInfo {
-        name: r.get(0)?,
-        created_at: r.get(1)?,
-        revoked_at: r.get(2)?,
-        read_only: r.get(3)?,
+        data: crate::records::mirror::public_data(row_str(r, 4)?, data),
     })
 }
 

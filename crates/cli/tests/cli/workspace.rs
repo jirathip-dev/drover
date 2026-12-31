@@ -1,11 +1,6 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::{
-    ffi::OsString,
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{ffi::OsString, fs, path::Path, process::Command};
 use toml::Table;
 
 fn doctest_gate_off(config: &str) -> Result<bool> {
@@ -79,19 +74,6 @@ fn every_lib_crate_skips_doctests_while_the_doctest_gate_is_off() -> Result<()> 
     Ok(())
 }
 
-fn exclusive_temp_dir(tag: &str) -> Result<PathBuf> {
-    let base = std::env::temp_dir();
-    for attempt in 0..1000_u32 {
-        let dir = base.join(format!("drover-{tag}-{}-{attempt}", std::process::id()));
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err).with_context(|| format!("create {}", dir.display())),
-        }
-    }
-    anyhow::bail!("no free temp dir name for {tag}")
-}
-
 fn write_lib_crate(root: &Path, name: &str, doctest_off: bool, dep: Option<&str>) -> Result<()> {
     let dir = root.join(name);
     fs::create_dir_all(dir.join("src"))?;
@@ -109,19 +91,15 @@ fn write_lib_crate(root: &Path, name: &str, doctest_off: bool, dep: Option<&str>
 
 #[test]
 fn lib_doctest_report_catches_implicit_members() -> Result<()> {
-    let root = exclusive_temp_dir("ws-implicit")?;
-    let result = (|| -> Result<(u32, Vec<String>)> {
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
-        )?;
-        write_lib_crate(&root, "a", true, Some("helper"))?;
-        write_lib_crate(&root, "b", true, None)?;
-        write_lib_crate(&root, "helper", false, None)?;
-        lib_doctest_report(&root)
-    })();
-    fs::remove_dir_all(&root)?;
-    assert_eq!(result?, (3, vec!["helper".to_owned()]));
+    let root = drover_core::scratch::ScratchDir::new("cli-ws-implicit")?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    )?;
+    write_lib_crate(&root, "a", true, Some("helper"))?;
+    write_lib_crate(&root, "b", true, None)?;
+    write_lib_crate(&root, "helper", false, None)?;
+    assert_eq!(lib_doctest_report(&root)?, (3, vec!["helper".to_owned()]));
     Ok(())
 }
 

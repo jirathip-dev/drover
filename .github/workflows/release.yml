@@ -11,7 +11,9 @@ name: release
 # tagged commit's copy of this file. The newest v0.x is Latest; build-<sha7> takes Latest only while there is none.
 # #302: ci/release-sign.sh signs and notarizes the macOS binary of main builds and milestones before SHA256SUMS is made.
 # The script comes from this file's commit, since the built commit can be older. Staging prereleases stay ad-hoc signed.
-# Only that step gets the five Apple secrets; pull requests never run this file.
+# #309: only that step gets the five Apple secrets, in a job of its own: it compiles nothing, installs no toolchain and
+# never starts the built binary. The verify job starts the files that get published. Pull requests never run this file.
+# The signed file is an artifact of its own and the built one is never replaced, so a failed sign job can run again.
 on:
   push:
     tags: ['v*']
@@ -78,43 +80,94 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.SHA }}
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
       - name: build
         run: |
           cargo build --release --locked -p drover --target "$TARGET"
           mkdir -p dist
           cp "target/$TARGET/release/drover" "dist/drover-$TARGET"
-      - if: matrix.target == 'aarch64-apple-darwin' && (env.TAG != '' || env.BRANCH == 'main')
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: signing
-          sparse-checkout: ci/release-sign.sh
-          sparse-checkout-cone-mode: false
-      - name: sign and notarize
-        if: matrix.target == 'aarch64-apple-darwin' && (env.TAG != '' || env.BRANCH == 'main')
-        env:
-          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
-          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
-          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
-        run: sh signing/ci/release-sign.sh "dist/drover-$TARGET"
-      - name: version names the commit
-        run: |
-          said=$("dist/drover-$TARGET" --version)
-          echo "$said"
-          [ "$said" = "drover $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1) ($SHA)" ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: drover-${{ matrix.target }}
           path: dist/drover-${{ matrix.target }}
           if-no-files-found: error
 
-  publish:
+  # Runs for every release, on Linux with no steps for a staging prerelease: a skipped job would skip the jobs after it.
+  sign:
     needs: build
+    runs-on: ${{ (github.event_name == 'push' || github.event.workflow_run.head_branch == 'main') && 'macos-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    outputs:
+      macos: ${{ (env.TAG != '' || env.BRANCH == 'main') && 'signed-aarch64-apple-darwin' || 'drover-aarch64-apple-darwin' }}
+      sha256: ${{ steps.signed.outputs.sha256 }}
+    steps:
+      - if: env.TAG != '' || env.BRANCH == 'main'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: signing
+          sparse-checkout: ci/release-sign.sh
+          sparse-checkout-cone-mode: false
+      - if: env.TAG != '' || env.BRANCH == 'main'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: drover-aarch64-apple-darwin
+          path: dist
+      - name: sign and notarize
+        if: env.TAG != '' || env.BRANCH == 'main'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+        run: sh signing/ci/release-sign.sh dist/drover-aarch64-apple-darwin
+      - id: signed
+        if: env.TAG != '' || env.BRANCH == 'main'
+        run: echo "sha256=$(shasum -a 256 dist/drover-aarch64-apple-darwin | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - if: env.TAG != '' || env.BRANCH == 'main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-aarch64-apple-darwin
+          path: dist/drover-aarch64-apple-darwin
+          if-no-files-found: error
+          overwrite: true
+
+  verify:
+    needs: sign
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: ${{ needs.sign.outputs.macos }}
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: drover-x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+      - name: version names the commit
+        run: |
+          chmod +x "dist/drover-$TARGET"
+          said=$("dist/drover-$TARGET" --version)
+          echo "$said"
+          [ "$said" = "drover $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1) ($SHA)" ]
+
+  publish:
+    needs: [sign, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -124,11 +177,26 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: dist
-          merge-multiple: true
+          name: ${{ needs.sign.outputs.macos }}
+          path: macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: drover-x86_64-unknown-linux-gnu
+          path: linux
+      - if: env.TAG != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+          path: notes
       - name: checksums
-        working-directory: dist
+        env:
+          SIGNED: ${{ needs.sign.outputs.sha256 }}
         run: |
+          mkdir dist
+          mv macos/drover-aarch64-apple-darwin linux/drover-x86_64-unknown-linux-gnu dist
+          if [ -n "$TAG" ]; then mv notes/notes.md dist; fi
+          cd dist
+          if [ -n "$TAG" ] || [ "$BRANCH" = main ]; then [ "$(sha256sum drover-aarch64-apple-darwin | cut -d ' ' -f 1)" = "$SIGNED" ]; fi
           sha256sum drover-* > SHA256SUMS
           cat SHA256SUMS
       - name: publish

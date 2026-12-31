@@ -3,37 +3,13 @@ use super::{
 };
 use crate::host::fake::FakeHost;
 use crate::model::notes::record_findings;
-use crate::model::{HostPr, IssueStage, LandHold, QueueEntry, WorkflowState, FLEET_SCOPE};
+use crate::model::{Failed, HostPr, IssueStage, LandHold, QueueEntry, FLEET_SCOPE};
 use crate::records::pr_match::match_pr_for_issue;
 use crate::rethink::FOLLOW_THROUGH_PENDING;
+use drover_store::test_support::queue_entry;
 
 fn entry(stage: IssueStage) -> QueueEntry {
-    QueueEntry {
-        repo: "demo".into(),
-        issue: 12,
-        position: 12,
-        stage,
-        round: 0,
-        blocked_by: vec![],
-        lane: None,
-        pr_number: None,
-        pr_url: None,
-        pr_draft: false,
-        issue_url: None,
-        title: None,
-        head_sha: None,
-        failed_heads: vec![],
-        last_verdict: None,
-        waiting: None,
-        updated_at: 0,
-        workflow: WorkflowState::default(),
-        claimed_by: None,
-        claimed_until: None,
-        batch: None,
-        checks_alone: None,
-        check: None,
-        bundle: None,
-    }
+    queue_entry("demo", 12, 12, stage)
 }
 
 fn unowned_pr(title: &str) -> HostPr {
@@ -132,8 +108,8 @@ fn lane_spawn_forwards_effort_and_review_effort_with_fallback() -> anyhow::Resul
             let store = Store::open_memory()?;
             let ctx = lane_ctx(&cfg, &lanes, &store);
             let issue = &mut entry(IssueStage::Queued);
-            ctx.spawn(issue, "impl", PathBuf::from("/tmp"), "build".into(), None, false)?;
-            ctx.spawn(issue, "review", PathBuf::from("/tmp"), "review".into(), None, true)?;
+            ctx.spawn(issue, "impl", PathBuf::from("/tmp"), "build".into(), None, false, "t")?;
+            ctx.spawn(issue, "review", PathBuf::from("/tmp"), "review".into(), None, true, "t")?;
             let spawned = lanes.with_state(|s| s.spawned.clone())?;
             let impl_effort = spawned.first().and_then(|sp| sp.effort.clone());
             let review_effort = spawned.get(1).and_then(|sp| sp.effort.clone());
@@ -178,11 +154,9 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
     use super::LaneCtx;
     use crate::config::{HostToolConfig, RepoConfig};
     use crate::db::Store;
-    use crate::liveness::LaneAccounts;
     use crate::shed::FakeLaneRunner;
 
-    let root = std::env::temp_dir().join(format!("drv-conv-test-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
+    let root = crate::scratch::ScratchDir::new("conv-test")?;
     let rules_path = root.join(crate::needs::path(crate::needs::Need::RulesMd));
     if let Some(parent) = rules_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -203,30 +177,22 @@ fn lane_ctx_conventions_includes_rules_host_tools_and_policy() -> anyhow::Result
         hint: "Use sh for smoke checks".into(),
     }];
     let ctx = LaneCtx {
-        repo_name: "demo",
-        cfg: &cfg,
-        lanes: &lanes,
         host_tools: &tools,
         policy_file: Some(&policy),
-        store: crate::db::StoreAccess::Direct(&store),
-        accounts: LaneAccounts::default(),
-        slots: None,
-        cloud: false,
-        trusted_authors: &[],
+        ..lane_ctx(&cfg, &lanes, &store)
     };
     let text = ctx.conventions("impl", &root);
-    drop(std::fs::remove_dir_all(&root));
     assert!(text.contains("# Test Rules"), "{text}");
     assert!(text.contains("Use sh for smoke checks"), "{text}");
     assert!(text.contains("# Fleet Policy Marker"), "{text}");
     Ok(())
 }
 
-struct StubWt(std::collections::HashMap<String, crate::worktree::BranchFacts>);
+pub(super) struct StubWt(pub(super) std::collections::HashMap<String, crate::worktree::BranchFacts>);
 
 impl super::WorktreeManager for StubWt {
     fn prepare(&self, _: &str, _: &crate::config::RepoConfig, _: u64, _: &str) -> anyhow::Result<std::path::PathBuf> {
-        Ok(std::path::PathBuf::from("/tmp"))
+        Ok(std::path::Path::new("/tmp").canonicalize()?)
     }
     fn run_checks(
         &self,
@@ -379,7 +345,7 @@ fn a_light_fix_check_names_the_failed_gates_and_leaves_the_full_run_out() {
     assert!(!unnamed.contains("--gate"), "{unnamed}");
 
     let gates = ["core/pr-body".to_string(), "rust/test".to_string()];
-    queued.workflow.record_failed_check(7, 1, &gates);
+    queued.workflow.record_failed_check(7, 1, &gates.to_vec().into());
     assert_eq!(light_handoff(wrapper, false, &queued), off, "setting off");
     let named = light_handoff(wrapper, true, &queued);
     for tool in ["core/pr-body", "rust/test"].map(|g| format!("{wrapper} --gate '{g}' --base origin/staging")) {
@@ -388,7 +354,7 @@ fn a_light_fix_check_names_the_failed_gates_and_leaves_the_full_run_out() {
     for light in [&unnamed, &named] {
         assert!(light.contains(&format!("{wrapper} --pack core --base origin/staging --pr-body {body}")));
         assert!(light.contains("Tests related to your change") && light.contains(super::FINISH_TURN));
-        assert!(!light.contains(&full), "{light}");
+        assert!(!light.contains(&full) && !light.contains("too heavy"), "{light}");
     }
     assert!(light_handoff("gatekeeper check", true, &queued).contains("HEAD) gatekeeper check --pack core"));
 }
@@ -396,9 +362,9 @@ fn a_light_fix_check_names_the_failed_gates_and_leaves_the_full_run_out() {
 #[test]
 fn bug_337_a_fix_lane_is_never_told_to_push_when_drover_pushes() {
     let wrapper = crate::needs::gatekeeper_check_cmd();
-    let mut queued = entry(IssueStage::Fix);
+    let (mut queued, failed) = (entry(IssueStage::Fix), vec!["core/pr-body".to_string()].into());
     for _ in 0..3 {
-        queued.workflow.record_failed_check(7, 1, &["core/pr-body".to_string()]);
+        queued.workflow.record_failed_check(7, 1, &failed);
         queued.workflow.start_fix_round();
     }
     for light in [false, true] {
@@ -439,54 +405,15 @@ fn the_full_check_returns_after_two_failed_fix_rounds_in_a_row() {
             queued.workflow.start_fix_round();
         }
         last = round;
-        queued.workflow.record_failed_check(7, round, &[]);
+        queued.workflow.record_failed_check(7, round, &Failed::default());
         assert_eq!(asks_full(&queued), full, "round {round}");
     }
     queued.workflow.start_fix_round();
-    queued.workflow.record_failed_check(8, 1, &[]);
+    queued.workflow.record_failed_check(8, 1, &Failed::default());
     assert!(!asks_full(&queued), "another PR's failures do not count");
     queued.workflow.start_fix_round();
-    queued.workflow.record_failed_check(7, 1, &[]);
+    queued.workflow.record_failed_check(7, 1, &Failed::default());
     assert!(!asks_full(&queued), "a new PR starts over");
-}
-
-#[test]
-fn mirror_targets_matches_anvil_integration_and_wildcard_only() {
-    use crate::config::{MirrorConfig, ProviderKind, RepoConfig};
-    let mirror = |url: &str, branch: &str, leak_check: bool| -> MirrorConfig {
-        serde_json::from_value(serde_json::json!({"remote_url": url, "branch": branch, "leak_check": leak_check}))
-            .unwrap()
-    };
-    let mirrors = vec![
-        mirror("git@gh:org/repo-stg", "staging", true),
-        mirror("git@gh:org/repo-all", "*", false),
-        mirror("git@gh:org/repo-main", "main", true),
-    ];
-    let anvil = RepoConfig {
-        provider: ProviderKind::Anvil,
-        integration: "staging".into(),
-        mirror: mirrors.clone(),
-        ..RepoConfig::default()
-    };
-    assert_eq!(
-        super::mirror_targets(&anvil),
-        vec![
-            ("git@gh:org/repo-stg", "staging", true),
-            ("git@gh:org/repo-all", "staging", false),
-        ]
-    );
-    let batched = RepoConfig {
-        batch_mirrors: true,
-        ..anvil
-    };
-    assert_eq!(super::mirror_targets(&batched), Vec::new());
-    let github = RepoConfig {
-        provider: ProviderKind::Github,
-        integration: "staging".into(),
-        mirror: mirrors,
-        ..RepoConfig::default()
-    };
-    assert_eq!(super::mirror_targets(&github), Vec::new());
 }
 
 #[test]
@@ -853,38 +780,17 @@ fn first_impl_candidate_and_default_branch_pr_matching() {
 
     let clean = entry(IssueStage::Queued);
     assert!(super::is_first_impl_candidate(&clean));
-    for bad in [
-        {
-            let mut e = clean.clone();
-            e.workflow.spike = Some(SpikeState::default());
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.pr_number = Some(1);
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.stage = IssueStage::Impl;
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.round = 1;
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.workflow.impl_attempts = 1;
-            e
-        },
-        {
-            let mut e = clean.clone();
-            e.workflow.skip_auto_adopt = true;
-            e
-        },
-    ] {
+    let changes: [fn(&mut QueueEntry); 6] = [
+        |e| e.workflow.spike = Some(SpikeState::default()),
+        |e| e.pr_number = Some(1),
+        |e| e.stage = IssueStage::Impl,
+        |e| e.round = 1,
+        |e| e.workflow.impl_attempts = 1,
+        |e| e.workflow.skip_auto_adopt = true,
+    ];
+    for change in changes {
+        let mut bad = clean.clone();
+        change(&mut bad);
         assert!(!super::is_first_impl_candidate(&bad), "{bad:?}");
     }
 
@@ -916,6 +822,7 @@ fn lane_ctx<'a>(
         store: crate::db::StoreAccess::Direct(store),
         accounts: crate::liveness::LaneAccounts::default(),
         slots: None,
+        unclosed: super::unused::Survivors::default(),
         cloud: false,
         trusted_authors: &[],
     }
@@ -1077,7 +984,7 @@ fn classify_heavy_case(
     prs: &[HostPr],
     asked: &std::collections::HashSet<u64>,
     in_flight: usize,
-) -> crate::dispatch::DispatchClass {
+) -> anyhow::Result<crate::dispatch::DispatchClass> {
     use crate::model::LaneInfo;
     use std::collections::{HashMap, HashSet};
     let lane_map = HashMap::from([(
@@ -1089,8 +996,11 @@ fn classify_heavy_case(
         },
     )]);
     let (empty_done, empty_facts) = (HashSet::new(), HashMap::new());
+    let running = super::machines::Running::default();
     let small_files = HashMap::from([(12u64, vec!["a.rs".into()])]);
+    let store = crate::db::Store::open_memory()?;
     let plan = super::HeavyPlanCtx {
+        store: crate::db::StoreAccess::Direct(&store),
         worktrees: &StubWt(HashMap::new()),
         cfg,
         host,
@@ -1104,11 +1014,12 @@ fn classify_heavy_case(
         pr_files: &small_files,
         trusted_authors: &[],
         verify_enabled: false,
+        running: &running,
         in_flight,
         effective_cap: 2,
         now: 100,
     };
-    super::classify_entry_for_heavy_plan(target, &plan)
+    Ok(super::classify_entry_for_heavy_plan(target, &plan))
 }
 
 #[test]
@@ -1130,25 +1041,25 @@ fn classify_entry_for_heavy_plan_guards() -> anyhow::Result<()> {
     );
     (blocked.blocked_by, live.lane) = (vec![99], Some("live".into()));
     assert_eq!(
-        classify_heavy_case(&host, &entry(IssueStage::Parked), &cfg, &prs, &empty_asked, 0),
+        classify_heavy_case(&host, &entry(IssueStage::Parked), &cfg, &prs, &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &prs, &HashSet::from([12u64]), 0),
+        classify_heavy_case(&host, &q, &cfg, &prs, &HashSet::from([12u64]), 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(
-        classify_heavy_case(&host, &blocked, &cfg, &prs, &empty_asked, 0),
+        classify_heavy_case(&host, &blocked, &cfg, &prs, &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(
-        classify_heavy_case(&host, &live, &cfg, &prs, &empty_asked, 0),
+        classify_heavy_case(&host, &live, &cfg, &prs, &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(host.with_state(|s| s.pr_checks_calls)?, 0);
     let calls_before = host.with_state(|s| s.pr_checks_calls)?;
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &[draft_pr], &empty_asked, 0),
+        classify_heavy_case(&host, &q, &cfg, &[draft_pr], &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     assert_eq!(host.with_state(|s| s.pr_checks_calls)?, calls_before);
@@ -1168,20 +1079,20 @@ fn classify_entry_for_heavy_plan_classes() -> anyhow::Result<()> {
     host.with_state(|s| s.checks.insert(def_pr.head_sha.clone(), CheckState::None))?;
     let (prs, q) = (vec![def_pr], entry(IssueStage::Queued));
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &prs, &empty_asked, 0),
+        classify_heavy_case(&host, &q, &cfg, &prs, &empty_asked, 0)?,
         DispatchClass::FastCheck
     );
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &[], &empty_asked, 1),
+        classify_heavy_case(&host, &q, &cfg, &[], &empty_asked, 1)?,
         DispatchClass::DeferrableBuild
     );
     assert_eq!(
-        classify_heavy_case(&host, &q, &cfg, &[], &empty_asked, 2),
+        classify_heavy_case(&host, &q, &cfg, &[], &empty_asked, 2)?,
         DispatchClass::NonHeavy
     );
     let paused = RepoConfig { paused: true, ..cfg };
     assert_eq!(
-        classify_heavy_case(&host, &q, &paused, &[], &empty_asked, 0),
+        classify_heavy_case(&host, &q, &paused, &[], &empty_asked, 0)?,
         DispatchClass::NonHeavy
     );
     Ok(())
@@ -1243,12 +1154,9 @@ fn sync_matched_pr_metadata_invalidation_rules() {
 }
 
 #[test]
-fn harvest_tail_lines_kind_and_verify_har_triggers() {
-    use crate::model::LaneInfo;
-
-    assert_eq!(super::harvest_tail_lines(IssueStage::Design, false), 400);
-    assert_eq!(super::harvest_tail_lines(IssueStage::Impl, false), 120);
-    assert_eq!(super::harvest_tail_lines(IssueStage::Impl, true), 400);
+fn harvest_tail_lines_and_kind() {
+    assert_eq!(super::harvest_tail_lines(false), 120);
+    assert_eq!(super::harvest_tail_lines(true), 400);
     assert_eq!(super::harvest_kind(IssueStage::Spike, true), super::HarvestKind::Spike);
     assert_eq!(super::harvest_kind(IssueStage::Spike, false), super::HarvestKind::Other);
     assert_eq!(
@@ -1271,56 +1179,16 @@ fn harvest_tail_lines_kind_and_verify_har_triggers() {
         super::harvest_kind(IssueStage::Fix, false),
         super::HarvestKind::ImplOrFix
     );
-
-    let plain = LaneInfo::default();
-    let verify = LaneInfo {
-        role: Some("verify".into()),
-        ..LaneInfo::default()
-    };
-    assert!(super::should_harvest_verify_hars(IssueStage::Verify, &plain, "d-1-r"));
-    assert!(super::should_harvest_verify_hars(IssueStage::Review, &verify, "d-1-r"));
-    assert!(!super::should_harvest_verify_hars(IssueStage::Review, &plain, "d-1-r"));
-    assert!(!super::should_harvest_verify_hars(
-        IssueStage::Impl,
-        &verify,
-        "d-1-verify"
-    ));
-    assert!(super::should_harvest_verify_hars(
-        IssueStage::Checking,
-        &verify,
-        "d-1-o"
-    ));
-    assert!(super::should_harvest_verify_hars(
-        IssueStage::Checking,
-        &plain,
-        "d-1-verify"
-    ));
-    assert!(!super::should_harvest_verify_hars(
-        IssueStage::Checking,
-        &plain,
-        "d-1-o"
-    ));
 }
 
 #[test]
-fn count_in_flight_and_tracked_pr_to_hydrate() {
+fn only_an_open_tracked_pr_that_nobody_was_asked_about_is_hydrated() {
     use std::collections::HashSet;
 
     let mut merged_with_pr = entry(IssueStage::Merged);
     merged_with_pr.pr_number = Some(1);
     let mut queued_with_pr = entry(IssueStage::Queued);
     queued_with_pr.pr_number = Some(2);
-    assert_eq!(super::count_in_flight(std::slice::from_ref(&queued_with_pr)), 1);
-    assert_eq!(super::count_in_flight(std::slice::from_ref(&merged_with_pr)), 0);
-    assert_eq!(
-        super::count_in_flight(&[
-            merged_with_pr.clone(),
-            queued_with_pr.clone(),
-            entry(IssueStage::Queued),
-            entry(IssueStage::Impl),
-        ]),
-        2
-    );
     let (asked, no_asked) = (HashSet::from([12u64]), HashSet::new());
     let mut parked_with_pr = entry(IssueStage::Parked);
     parked_with_pr.pr_number = Some(3);
@@ -1541,63 +1409,15 @@ struct FailSecondListHost {
 }
 
 impl crate::host::RepoHost for FailSecondListHost {
-    fn provider_name(&self) -> &'static str {
-        self.inner.provider_name()
-    }
-    fn list_issues(&self, open_only: bool) -> anyhow::Result<Vec<crate::model::HostIssue>> {
-        self.inner.list_issues(open_only)
-    }
-    fn get_issue(&self, number: u64) -> anyhow::Result<crate::model::HostIssue> {
-        self.inner.get_issue(number)
-    }
-    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> anyhow::Result<crate::model::HostIssue> {
-        self.inner.create_issue(title, body, labels)
-    }
-    fn comment_issue(&self, number: u64, body: &str) -> anyhow::Result<()> {
-        self.inner.comment_issue(number, body)
-    }
-    fn edit_issue_body(&self, number: u64, body: &str) -> anyhow::Result<()> {
-        self.inner.edit_issue_body(number, body)
-    }
-    fn close_issue(&self, number: u64) -> anyhow::Result<()> {
-        self.inner.close_issue(number)
-    }
-    fn add_labels(&self, number: u64, labels: &[String]) -> anyhow::Result<()> {
-        self.inner.add_labels(number, labels)
-    }
+    crate::host::fake::host_calls!(self.inner:
+        provider_name list_issues get_issue create_issue comment_issue edit_issue_body close_issue add_labels
+        get_pr create_pr edit_pr mark_pr_ready pr_diff pr_checks post_commit_status merge_pr
+    );
     fn list_prs(&self, open_only: bool) -> anyhow::Result<Vec<HostPr>> {
         if self.list_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
             anyhow::bail!("host unavailable on refresh");
         }
         self.inner.list_prs(open_only)
-    }
-    fn get_pr(&self, number: u64) -> anyhow::Result<HostPr> {
-        self.inner.get_pr(number)
-    }
-    fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> anyhow::Result<HostPr> {
-        self.inner.create_pr(title, body, head, base)
-    }
-    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> anyhow::Result<()> {
-        self.inner.edit_pr(pr_number, title, body)
-    }
-    fn mark_pr_ready(&self, pr_number: u64) -> anyhow::Result<()> {
-        self.inner.mark_pr_ready(pr_number)
-    }
-    fn pr_diff(&self, number: u64) -> anyhow::Result<String> {
-        self.inner.pr_diff(number)
-    }
-    fn pr_checks(&self, pr: &HostPr) -> anyhow::Result<crate::model::CheckState> {
-        self.inner.pr_checks(pr)
-    }
-    fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> anyhow::Result<()> {
-        self.inner.post_commit_status(sha, state, context, description)
-    }
-    fn merge_pr(
-        &self,
-        target: &crate::model::PendingMerge,
-        grant: &drover_laws::merge::MayMerge,
-    ) -> anyhow::Result<()> {
-        self.inner.merge_pr(target, grant)
     }
 }
 
@@ -1620,7 +1440,7 @@ fn idle_drive_reports_the_polled_repository_and_its_configured_capacity() -> any
     Ok(())
 }
 
-fn seed_done_lane(
+pub(super) fn seed_done_lane(
     lanes: &crate::shed::FakeLaneRunner,
     name: &str,
     issue: u64,
@@ -1760,69 +1580,6 @@ fn drive_loop_parked_pr_matches_own_number_and_merge_keeps_sibling_pr() -> anyho
     Ok(())
 }
 
-pub(super) fn sample_har_json(url: &str, size: u64) -> String {
-    serde_json::json!({
-        "log": {
-            "version": "1.2",
-            "entries": [{
-                "startedDateTime": "2026-12-20T00:00:00.000Z",
-                "time": 10.0,
-                "request": { "method": "GET", "url": url, "headers": [], "queryString": [] },
-                "response": { "status": 200, "headers": [], "content": { "size": size }, "bodySize": size }
-            }]
-        }
-    })
-    .to_string()
-}
-
-#[test]
-fn claim_and_spawn_rollback_clears_hars_only_for_verify_role() -> anyhow::Result<()> {
-    use crate::db::{ExpectedPrState, Store};
-    use crate::shed::FakeLaneRunner;
-    use std::collections::HashSet;
-
-    let tmp = std::env::temp_dir().join(format!("drover-claim-har-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
-    let (cfg, store, lanes) = (minimal_drive_cfg(), Store::open_memory()?, FakeLaneRunner::new());
-    let lctx = lane_ctx(&cfg, &lanes, &store);
-    for (issue, role, target, expect_exists) in [
-        (1, "verify", IssueStage::Verify, false),
-        (2, "impl", IssueStage::Impl, true),
-    ] {
-        let cwd = tmp.join(format!("issue-{issue}"));
-        let har_dir = crate::har::resolve_verify_har_dir(&cwd);
-        std::fs::create_dir_all(&har_dir)?;
-        let har_file = har_dir.join("after-spawn.har");
-        store.queue_add("demo", issue, None, None, "t")?;
-        let mut e = store.queue_get("demo", issue)?.unwrap();
-        let req = super::SpawnRequest {
-            expected_stage: IssueStage::Queued,
-            target_stage: target,
-            expected_pr: ExpectedPrState::from_entry(&e),
-            role,
-            cwd,
-            prompt: "p".into(),
-            cloud_prompt: None,
-            reviewer: false,
-            actor: "t",
-        };
-        let spawned = lctx.claim_and_spawn(
-            &mut e,
-            req,
-            &HashSet::new(),
-            |en| {
-                drop(std::fs::write(&har_file, "{}"));
-                en.stage = IssueStage::Parked;
-            },
-            |_| None,
-        )?;
-        assert_eq!(spawned, None);
-        assert_eq!(har_file.exists(), expect_exists);
-    }
-    drop(std::fs::remove_dir_all(&tmp));
-    Ok(())
-}
-
 #[test]
 fn pr_body_howto_and_misc_harvest_helpers() -> anyhow::Result<()> {
     use crate::host::RepoHost;
@@ -1843,9 +1600,9 @@ fn pr_body_howto_and_misc_harvest_helpers() -> anyhow::Result<()> {
 
     let mut e = entry(IssueStage::Design);
     e.workflow.done = vec!["design".into()];
-    super::apply_pre_impl_notes(&host, &mut e, "design", "notes");
+    super::apply_pre_impl_notes(&mut e, "design", "notes");
     assert_eq!(e.workflow.done, vec!["design".to_string()]);
-    super::apply_pre_impl_notes(&host, &mut e, "architect", "arch");
+    super::apply_pre_impl_notes(&mut e, "architect", "arch");
     assert_eq!(e.workflow.done, vec!["design".to_string(), "architect".to_string()]);
 
     let done_lane = LaneInfo {
@@ -1911,7 +1668,7 @@ fn harvest_impl_or_fix_clears_retry_only_for_impl_with_open_pr() -> anyhow::Resu
             "t",
             &mut e,
             "l",
-            None,
+            &super::no_pr::Ending::default(),
             &mut snap,
             &[],
             3,
@@ -1924,25 +1681,17 @@ fn harvest_impl_or_fix_clears_retry_only_for_impl_with_open_pr() -> anyhow::Resu
 }
 
 #[test]
-fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Result<()> {
+fn harvest_missing_lane_routes_fix_only() -> anyhow::Result<()> {
     use crate::db::{Store, StoreAccess};
 
-    let tmp = std::env::temp_dir().join(format!("drover-missing-har-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
     let (cfg, store, host) = (minimal_drive_cfg(), Store::open_memory()?, FakeHost::new());
-    let wt = super::GitWorktreeManager { work_dir: tmp.clone() };
     let cases = [
-        (1, IssueStage::Verify, "demo-1-other", false, false),
-        (2, IssueStage::Review, "demo-2-verify", false, false),
-        (3, IssueStage::Review, "demo-3-review", true, false),
-        (4, IssueStage::Fix, "demo-4-fix", true, true),
+        (1, IssueStage::Verify, "demo-1-other", false),
+        (2, IssueStage::Review, "demo-2-verify", false),
+        (3, IssueStage::Review, "demo-3-review", false),
+        (4, IssueStage::Fix, "demo-4-fix", true),
     ];
-    for (issue, stage, lane_name, want_raw_secret, want_lane_ended) in cases {
-        let cwd = tmp.join("demo").join(format!("issue-{issue}"));
-        let har_dir = crate::har::resolve_verify_har_dir(&cwd);
-        std::fs::create_dir_all(&har_dir)?;
-        let har_file = har_dir.join("page.har");
-        std::fs::write(&har_file, sample_har_json("https://app.example/auth?token=leaked", 10))?;
+    for (issue, stage, lane_name, want_lane_ended) in cases {
         store.queue_add("demo", issue, None, None, "t")?;
         let mut e = store.queue_get("demo", issue)?.unwrap();
         (e.stage, e.lane) = (stage, Some(lane_name.into()));
@@ -1961,8 +1710,6 @@ fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Resu
             "demo",
             &cfg,
             StoreAccess::Direct(&store),
-            &host,
-            &wt,
             "t",
             &mut e,
             lane_name,
@@ -1971,89 +1718,12 @@ fn harvest_missing_lane_scrubs_verify_hars_and_routes_fix_only() -> anyhow::Resu
             &mut report,
             &mut asks,
         )?;
-        assert_eq!(std::fs::read_to_string(&har_file)?.contains("leaked"), want_raw_secret);
         let has_ended = store
             .recent_events(Some("demo"), 50)?
             .iter()
             .any(|ev| ev.issue == Some(issue) && ev.kind == "lane-ended");
         assert_eq!(has_ended, want_lane_ended);
     }
-    drop(std::fs::remove_dir_all(&tmp));
-    Ok(())
-}
-
-#[test]
-fn harvest_verify_hars_uses_speed_app_recipe() -> anyhow::Result<()> {
-    use crate::db::{Store, StoreAccess};
-    use crate::host::RepoHost;
-
-    let tmp = std::env::temp_dir().join(format!("drover-har-recipe-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
-    let ratchet_dir = tmp.join(crate::needs::path(crate::needs::Need::RatchetDir));
-    std::fs::create_dir_all(&ratchet_dir)?;
-    std::fs::write(
-        ratchet_dir.join("speed-app.toml"),
-        "[network]\ncapture = \"true\"\nslow_ms = 800\nunbounded_bytes = 10\n",
-    )?;
-    let har_dir = crate::har::resolve_verify_har_dir(&tmp);
-    std::fs::create_dir_all(&har_dir)?;
-    std::fs::write(
-        har_dir.join("home.har"),
-        sample_har_json("https://app.example/data", 50),
-    )?;
-
-    let (cfg, store, host) = (minimal_drive_cfg(), Store::open_memory()?, FakeHost::new());
-    let mut report = super::DriveReport::default();
-    super::file_har_findings_for_drive(
-        "demo",
-        &cfg,
-        StoreAccess::Direct(&store),
-        &host,
-        &super::scrub_verify_hars("demo", &tmp, &mut report),
-        "t",
-        &mut report,
-        &mut Vec::new(),
-    );
-    assert_eq!(host.list_issues(true)?.len(), 1);
-    drop(std::fs::remove_dir_all(&tmp));
-    Ok(())
-}
-
-#[test]
-fn a_held_public_finding_is_reported_and_asked_once() -> anyhow::Result<()> {
-    use crate::config::{ProviderKind, RepoConfig};
-    use crate::db::{Store, StoreAccess};
-
-    let (store, host) = (Store::open_memory()?, FakeHost::new());
-    let pub_cfg = RepoConfig {
-        provider: ProviderKind::Github,
-        slug: "org/pub".into(),
-        ..RepoConfig::default()
-    };
-    let scrubbed = crate::har::scrub_json("home", &sample_har_json("https://app.example/auth?token=leaked", 10))?;
-    let findings: Vec<_> = crate::har::findings(&[scrubbed], &crate::har::AnalysisConfig::default())
-        .into_iter()
-        .map(|f| (f, None))
-        .collect();
-    let (mut r1, mut r2) = (super::DriveReport::default(), super::DriveReport::default());
-    let mut opened = Vec::new();
-    let store = StoreAccess::Direct(&store);
-    for report in [&mut r1, &mut r2] {
-        super::file_har_findings_for_drive("pub", &pub_cfg, store, &host, &findings, "t", report, &mut opened);
-    }
-    assert!(r1
-        .actions
-        .iter()
-        .any(|a| a.contains("held public security HAR finding")));
-    assert!(!r2
-        .actions
-        .iter()
-        .any(|a| a.contains("held public security HAR finding")));
-    assert_eq!(
-        opened.len(),
-        findings.len(),
-        "a held finding hands over its ask once: {opened:?}"
-    );
     Ok(())
 }
 
@@ -2081,7 +1751,7 @@ fn pr_with_main_or_integration_head_branch_is_never_adopted_203() {
     }
 }
 
-fn check_run_pass(name: &str) -> crate::model::CheckRunInfo {
+pub(super) fn check_run_pass(name: &str) -> crate::model::CheckRunInfo {
     crate::model::CheckRunInfo {
         name: name.into(),
         state: crate::model::CheckState::Pass,
@@ -2109,7 +1779,7 @@ fn foreign_green_status_does_not_skip_check_cmd_and_host_ci_fails_closed_on_none
     };
     let wt = StubWt(std::collections::HashMap::new());
     assert_eq!(
-        super::pr_body::status(&local_cfg, &host, &wt, &e, &pr, false),
+        super::pr_body::status(&local_cfg, &host, &wt, &e, &pr, false)?,
         crate::model::CheckState::None
     );
 
@@ -2125,7 +1795,7 @@ fn foreign_green_status_does_not_skip_check_cmd_and_host_ci_fails_closed_on_none
     let gh_host = FakeHost::new();
     let gh_pr = gh_host.create_pr("Fix #2", "Fixes #2", "drover/issue-2", "staging")?;
     assert_eq!(
-        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false),
+        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false)?,
         crate::model::CheckState::Pending
     );
     gh_host.with_state(|s| {
@@ -2135,7 +1805,7 @@ fn foreign_green_status_does_not_skip_check_cmd_and_host_ci_fails_closed_on_none
         )
     })?;
     assert_eq!(
-        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false),
+        super::pr_body::status(&gh_cfg, &gh_host, &wt, &e, &gh_pr, false)?,
         crate::model::CheckState::Pass
     );
     Ok(())
@@ -2171,7 +1841,7 @@ fn bug_202_only_drover_checks_can_pass_a_repo_without_a_configured_check_cmd() -
             let mut runs = vec![run("foreign/ci", foreign)];
             runs.extend((own != Unchecked).then(|| run("drover/checks", own)));
             host.with_state(|s| s.check_runs.insert(pr.head_sha.clone(), runs))?;
-            let got = super::pr_body::status(&cfg, &host, &wt, &entry(IssueStage::Checking), &pr, false);
+            let got = super::pr_body::status(&cfg, &host, &wt, &entry(IssueStage::Checking), &pr, false)?;
             assert_eq!(got, want, "own {own:?}, foreign {foreign:?}");
         }
     }

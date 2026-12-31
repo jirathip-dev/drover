@@ -23,7 +23,7 @@ pub(crate) fn format_fixed_bugs_list(bugs: &BTreeSet<u64>) -> String {
     bugs.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
 }
 
-/// Merged issues of `repo` that were queued `--repro`, filed as a counterexample, or labelled `bug`/`repro` in drover's event log (ADR S7).
+/// The fixed bugs of `repo` in Drover's event log (ADR S7), as `fixed_bugs::fixed_bug_issues` reads them.
 pub fn fixed_bug_issues(svc: &impl crate::service_api::ServiceApi, repo: &str) -> Result<BTreeSet<u64>> {
     svc.with_store_ro(|s| super::store::fixed_bug_issues(s, repo))?
 }
@@ -437,11 +437,11 @@ pub fn scan_bugs(root: &Path, lang: Option<Lang>, fixed_bugs: Option<&BTreeSet<u
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
         if want_rust && ext == "rs" {
-            if let Ok(src) = std::fs::read_to_string(&path) {
+            if let Some(src) = crate::process::text_of(&path)? {
                 scan_rust_file(&rel, &src, &mut hits);
             }
         } else if want_ts && is_ts_ext(ext) {
-            if let Ok(src) = std::fs::read_to_string(&path) {
+            if let Some(src) = crate::process::text_of(&path)? {
                 scan_ts_file(&rel, &src, &mut hits);
             }
         }
@@ -506,12 +506,10 @@ pub fn count_mutant_survivors(root: &Path) -> Result<MutantReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drover_base::scratch::ScratchDir;
 
-    fn temp_dir(name: &str) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("drv-ratchet-bugs-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+    fn temp_dir(name: &str) -> Result<ScratchDir> {
+        Ok(ScratchDir::new(&format!("ratchet-bugs-{name}"))?)
     }
 
     #[test]
@@ -570,7 +568,6 @@ fn bug_99999_not_a_fixed_bug() {}
         assert_eq!(parse_fixed_bugs_list(&format_fixed_bugs_list(&fixed)), fixed);
         assert!(parse_fixed_bugs_list(&format_fixed_bugs_list(&empty)).is_empty());
 
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -593,7 +590,6 @@ test("bug_99999_bogus", () => {});
         assert_eq!(rep.count, 2, "{rep:?}");
         let summary: Vec<(u64, BugKind)> = rep.covered.iter().map(|b| (b.bug, b.kind)).collect();
         assert_eq!(summary, [(15, BugKind::Regression), (22, BugKind::Property)]);
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -613,7 +609,6 @@ test("bug_99999_bogus", () => {});
         let rep = count_mutant_survivors(&dir)?;
         assert_eq!(rep.survivors, 2);
         assert!(rep.configured);
-        drop(std::fs::remove_dir_all(&dir));
 
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let own = count_mutant_survivors(&repo_root)?;

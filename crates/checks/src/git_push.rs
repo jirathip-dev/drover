@@ -1,5 +1,5 @@
 use crate::config::RepoConfig;
-use crate::git::git_with_auth;
+use crate::git::{git_with_auth, real_git};
 use crate::host::RepoHost;
 use crate::model::{is_forbidden_head_branch, HostPr};
 use crate::worktree::FETCH_BRANCHES;
@@ -7,6 +7,10 @@ use anyhow::{bail, ensure, Context, Result};
 use drover_leakscan::{scan_commits, scan_labeled_texts, ScanReport};
 use std::path::Path;
 use std::process::Command;
+
+mod outgoing;
+
+pub use outgoing::Frozen;
 
 #[derive(Debug)]
 pub enum PushOutcome {
@@ -21,20 +25,20 @@ pub enum PrStep<'a> {
     Publish(&'a mut dyn FnMut()),
 }
 
-pub(crate) fn scan_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<&str>) -> ScanReport {
+pub(crate) fn scan_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<&str>) -> Result<ScanReport> {
     let parts = [("PR title", title), ("PR body", body)];
     let given = parts.into_iter().filter_map(|(at, text)| text.map(|text| (at, text)));
-    scan_labeled_texts(given, &cfg.private_names)
+    Ok(scan_labeled_texts(given, &cfg.all_private_names()?))
 }
 
 pub fn ensure_clean_pr_text(cfg: &RepoConfig, title: Option<&str>, body: Option<&str>) -> Result<()> {
-    let report = scan_pr_text(cfg, title, body);
+    let report = scan_pr_text(cfg, title, body)?;
     ensure!(report.is_clean(), "the leak scan found {}", report.summary());
     Ok(())
 }
 
 fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = real_git()
         .env("LC_ALL", "C")
         .current_dir(cwd)
         .args(args)
@@ -62,6 +66,11 @@ fn commits_past(cwd: &Path, base: &str, head: &str) -> Result<u64> {
         .with_context(|| format!("reading the commit count past {base}"))
 }
 
+/// The scan of a push, for the commits that `revs` names: a private name counts anywhere in a new line.
+pub fn scan_new_commits(cwd: &Path, cfg: &RepoConfig, revs: &[&str]) -> Result<ScanReport> {
+    scan_commits(cwd, revs, &cfg.all_private_names()?)
+}
+
 fn scan_past_integration(cwd: &Path, cfg: &RepoConfig, branch: &str, tip: &str) -> Result<ScanReport> {
     let integration = format!("refs/remotes/origin/{}", cfg.integration);
     let own = format!("--exclude=origin/{branch}");
@@ -70,7 +79,7 @@ fn scan_past_integration(cwd: &Path, cfg: &RepoConfig, branch: &str, tip: &str) 
     } else {
         vec![tip, "--not", &own, "--remotes=origin"]
     };
-    scan_commits(cwd, &revs, &cfg.private_names)
+    scan_new_commits(cwd, cfg, &revs)
 }
 
 pub fn scan_branch(cwd: &Path, cfg: &RepoConfig, branch: &str) -> Result<ScanReport> {
@@ -151,7 +160,7 @@ pub fn scan_and_push_branch(
     let body = build_pr_body(cwd, issue_number);
     let mut report = ScanReport::default();
     if wants_pr {
-        report.extend(scan_pr_text(cfg, Some(&title), Some(&body)));
+        report.extend(scan_pr_text(cfg, Some(&title), Some(&body))?);
     }
     report.extend(scan_past_integration(cwd, cfg, branch, &head_sha)?);
     if !report.is_clean() {
@@ -229,17 +238,11 @@ mod tests {
     use super::*;
     use crate::host::fake::FakeHost;
     use crate::model::ProviderKind;
+    use crate::scratch::ScratchDir;
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    fn setup_pair() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("drover-push-test-{}-{id}", std::process::id()));
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
-        }
+    fn setup_pair() -> Result<(ScratchDir, std::path::PathBuf)> {
+        let root = ScratchDir::new("push-test")?;
         let bare = root.join("origin.git");
         let work = root.join("work");
         fs::create_dir_all(&bare)?;
@@ -267,8 +270,36 @@ mod tests {
     }
 
     #[test]
-    fn scan_and_push_blocks_leaks_and_pushes_clean_commits() -> Result<()> {
+    fn bug_357_a_private_author_stops_a_push_only_until_it_is_on_the_integration_branch() -> Result<()> {
         let (root, work) = setup_pair()?;
+        let cfg = RepoConfig {
+            provider: ProviderKind::Github,
+            slug: "o/r".into(),
+            private_names: vec!["SecretClient".into()],
+            ..RepoConfig::default()
+        };
+        let host = FakeHost::new();
+        let commit = |email: &str, file: &str| -> Result<String> {
+            git_stdout(&work, &["config", "user.email", email])?;
+            fs::write(work.join(file), "x\n")?;
+            git_stdout(&work, &["add", "."])?;
+            git_stdout(&work, &["commit", "-m", file])
+        };
+        let push = || scan_and_push_branch(&work, &cfg, &host, 5, Some("Fix"), "drover/issue-5", PrStep::Open);
+
+        commit("jane@secretclient.example", "one.txt")?;
+        assert!(matches!(push()?, PushOutcome::LeakBlocked { published: false, .. }));
+        git_stdout(&work, &["push", "origin", "HEAD:staging"])?;
+        git_stdout(&work, &["fetch", "origin"])?;
+        commit("test@example.com", "two.txt")?;
+        assert!(matches!(push()?, PushOutcome::Pushed { .. }));
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn scan_and_push_blocks_leaks_and_pushes_clean_commits() -> Result<()> {
+        let (_root, work) = setup_pair()?;
         let cfg = RepoConfig {
             provider: ProviderKind::Github,
             slug: "o/r".into(),
@@ -293,7 +324,44 @@ mod tests {
         let pushed = scan_and_push_branch(&work, &cfg, &host, 5, Some("Clean fix"), "drover/issue-5", PrStep::Open)?;
         assert!(matches!(pushed, PushOutcome::Pushed { pr: Some(_), .. }));
         assert_eq!(host.list_open_prs()?.len(), 1);
-        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_pushed_without_the_names_of_a_file() -> Result<()> {
+        let (root, work) = setup_pair()?;
+        let file = root.join("names.txt");
+        let cfg = RepoConfig {
+            provider: ProviderKind::Github,
+            slug: "o/r".into(),
+            private_names_files: vec![file.clone()],
+            ..RepoConfig::default()
+        };
+        let host = FakeHost::new();
+        let mode = |mode| fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(mode));
+        let push = |title| scan_and_push_branch(&work, &cfg, &host, 5, Some(title), "drover/issue-5", PrStep::Open);
+        commit(&work, "work.txt", "for Globex\n")?;
+        let refused = |said: Option<anyhow::Error>, wanted: &str| {
+            let said = said.map_or_default(|e| format!("{e:#}"));
+            assert!(said.contains(wanted) && !said.contains("SecretClient"), "{said}");
+        };
+        refused(push("Fix").err(), "No such file");
+        fs::write(&file, "SecretClient\n")?;
+        mode(0o644)?;
+        refused(push("Fix").err(), "chmod 600");
+        refused(scan_branch(&work, &cfg, "drover/issue-5").err(), "chmod 600");
+        refused(ensure_clean_pr_text(&cfg, Some("Fix"), None).err(), "chmod 600");
+        assert_eq!(
+            git_stdout(&work, &["ls-remote", "origin", "refs/heads/drover/issue-5"])?,
+            ""
+        );
+
+        mode(0o600)?;
+        assert!(matches!(push("For SecretClient")?, PushOutcome::LeakBlocked { .. }));
+        assert_eq!(host.list_open_prs()?.len(), 0);
+        assert!(matches!(push("Fix")?, PushOutcome::Pushed { pr: Some(_), .. }));
+        commit(&work, "later.txt", "for secretclient\n")?;
+        assert!(matches!(push("Fix")?, PushOutcome::LeakBlocked { .. }));
         Ok(())
     }
 
@@ -312,8 +380,9 @@ mod tests {
         let (hooks, seen) = (root.join("hooks"), root.join("seen"));
         fs::create_dir_all(&hooks)?;
         let hook = hooks.join("pre-push");
+        let key = "http.https://git.example.com.extraHeader";
         let script = format!(
-            "#!/bin/sh\n{{ echo \"$GIT_CONFIG_PARAMETERS\"; cat; }} > '{}'\n",
+            "#!/bin/sh\n{{ git config --get '{key}'; cat; }} > '{}'\n",
             seen.display()
         );
         fs::write(&hook, script)?;
@@ -321,26 +390,27 @@ mod tests {
         git_stdout(&work, &["config", "core.hooksPath", &hooks.to_string_lossy()])?;
         let token_file = root.join("token");
         fs::write(&token_file, "test-token\n")?;
+        fs::set_permissions(&token_file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         let cfg = RepoConfig {
             provider: ProviderKind::Forgejo,
+            api_url: Some("https://git.example.com".into()),
             token_file: Some(token_file),
             ..RepoConfig::default()
         };
         scan_and_push_branch(&work, &cfg, &FakeHost::new(), 5, None, "drover/issue-5", PrStep::Open)?;
         let push = fs::read_to_string(&seen)?;
-        for part in [
-            format!("{head} {head} refs/heads/drover/issue-5"),
-            "Authorization: token test-token".into(),
-        ] {
-            assert!(push.contains(&part), "{part} was not used:\n{push}");
-        }
-        fs::remove_dir_all(&root)?;
+        let mut lines = push.lines();
+        assert_eq!(lines.next(), Some("Authorization: token test-token"));
+        let pushed = lines.next().unwrap_or_default();
+        let wanted = format!("{head} {head} refs/heads/drover/issue-5 ");
+        assert!(pushed.starts_with(&wanted), "{pushed}");
+        assert_eq!(lines.next(), None);
         Ok(())
     }
 
     #[test]
     fn a_secret_in_an_earlier_commit_or_the_pr_body_is_never_published() -> Result<()> {
-        let (root, work) = setup_pair()?;
+        let (_root, work) = setup_pair()?;
         let cfg = RepoConfig::default();
         let host = FakeHost::new();
         let secret = format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234");
@@ -358,13 +428,39 @@ mod tests {
         assert!(matches!(push()?, PushOutcome::LeakBlocked { published: false, .. }));
         assert_eq!(git_stdout(&work, &["ls-remote", "origin", "drover/issue-5"])?, "");
         assert_eq!(host.list_prs(false)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_local_replacement_of_a_commit_changes_nothing_about_a_push() -> Result<()> {
+        let (root, work) = setup_pair()?;
+        let cfg = RepoConfig::default();
+        let host = FakeHost::new();
+        let push = || scan_and_push_branch(&work, &cfg, &host, 5, None, "drover/issue-5", PrStep::Keep);
+        let base = git_stdout(&work, &["rev-parse", "HEAD"])?;
+        let secret = format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234");
+        commit(&work, "key.txt", &secret)?;
+        let clean = git_stdout(&work, &["commit-tree", "HEAD~1^{tree}", "-p", "HEAD~1", "-m", "clean"])?;
+        git_stdout(&work, &["replace", "HEAD", &clean])?;
+        assert!(matches!(push()?, PushOutcome::LeakBlocked { published: false, .. }));
+        assert_eq!(git_stdout(&work, &["ls-remote", "origin", "drover/issue-5"])?, "");
+
+        git_stdout(&work, &["reset", "-q", "--hard", &base])?;
+        commit(&work, "clean.txt", "public\n")?;
+        let head = git_stdout(&work, &["rev-parse", "HEAD"])?;
+        let around = git_stdout(&work, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "around"])?;
+        git_stdout(&work, &["replace", &base, &around])?;
+        let PushOutcome::Pushed { head_sha, .. } = push()? else {
+            bail!("the replacement made the branch look merged");
+        };
+        assert_eq!(head_sha, head);
         fs::remove_dir_all(&root)?;
         Ok(())
     }
 
     #[test]
     fn a_leak_the_lane_pushed_itself_is_reported() -> Result<()> {
-        let (root, work) = setup_pair()?;
+        let (_root, work) = setup_pair()?;
         let cfg = RepoConfig::default();
         let host = FakeHost::new();
         let secret = format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234");
@@ -381,7 +477,6 @@ mod tests {
         git_stdout(&work, &["commit", "-m", "clean"])?;
         assert!(matches!(push()?, PushOutcome::Pushed { .. }));
         assert!(matches!(push()?, PushOutcome::NothingToPush));
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 
@@ -422,13 +517,12 @@ mod tests {
         let refused = push().err().context("a person's commit was replaced")?;
         assert!(refused.to_string().contains("this checkout never had"), "{refused:#}");
         assert_eq!(on_host()?, theirs);
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 
     #[test]
     fn a_pr_the_host_failed_to_create_is_opened_once_by_a_later_call() -> Result<()> {
-        let (root, work) = setup_pair()?;
+        let (_root, work) = setup_pair()?;
         let cfg = RepoConfig::default();
         let host = FakeHost::new();
         let push = || scan_and_push_branch(&work, &cfg, &host, 5, Some("Fix"), "drover/issue-5", PrStep::Open);
@@ -453,7 +547,6 @@ mod tests {
             matches!(push()?, PushOutcome::NothingToPush),
             "a closed PR stays closed"
         );
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

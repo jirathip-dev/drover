@@ -1,17 +1,16 @@
-use super::{configure, nonce, Command, Config, Entry, Pool, Queue, WAIT};
+use super::{configure, Command, Config, Entry, Pool, Queue, WAIT};
 use crate::config::RepoConfig;
+use crate::model::RunsOn;
+use crate::scratch::ScratchDir;
 use anyhow::{Context, Result};
 use std::{fs, path::PathBuf, time::Duration};
 
-struct Fixture(PathBuf);
+struct Fixture(ScratchDir);
 
 impl Fixture {
     fn make() -> Result<Self> {
-        let root = std::env::temp_dir()
-            .canonicalize()?
-            .join(format!("drover-heavy-{}", nonce()?));
-        fs::create_dir(&root)?;
-        Ok(Self(root))
+        let base = std::env::temp_dir().canonicalize()?;
+        Ok(Self(ScratchDir::in_dir(&base, "heavy")?))
     }
 
     fn config(&self, cap: Option<usize>) -> Result<Config> {
@@ -37,12 +36,6 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
-    }
-}
-
 fn pool<'a>(cfg: &'a Config, name: &str) -> Result<&'a Pool> {
     cfg.repo(name)?.command_pool.as_ref().context("pool expected")
 }
@@ -65,6 +58,8 @@ fn queued(slot: usize, role: &str) -> Entry {
         queued_at: 10,
         started_at: None,
         wait_secs: 0,
+        runs_on: RunsOn::default(),
+        fell_back: None,
     };
     Entry {
         slot,
@@ -175,7 +170,7 @@ fn all_lanes_receive_guarded_paths_and_preserve_existing_environment() -> Result
         assert_eq!(env["DROVER_PREVIOUS_BASH_ENV"], "/example/config.bash");
     }
     let light = cfg.repo("light")?;
-    assert_eq!(light.lane_env(), light.agent_env("fix", Some(42))?);
+    assert_eq!(light.lane_env()?, light.agent_env("fix", Some(42))?);
     Ok(())
 }
 

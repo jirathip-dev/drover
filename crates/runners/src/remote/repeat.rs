@@ -50,6 +50,7 @@ impl Judged {
         Self {
             failed: next.failed,
             after: next.after,
+            tests: next.tests,
             ..self
         }
     }

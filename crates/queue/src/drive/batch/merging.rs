@@ -172,7 +172,7 @@ impl BatchCtx<'_> {
         let changed = match (&batch.merge_stale, ensure_checked(batch, &pr, number)) {
             (Some(why), _) => Some(why.clone()),
             (None, Err(changed)) => Some(changed.to_string()),
-            (None, Ok(())) if due => return self.merge(batch, number, report),
+            (None, Ok(())) if due => return self.merge_again(batch, number, report),
             (None, Ok(())) => self.stale(batch)?,
         };
         changed.map_or(Ok(()), |why| self.only_look(batch, number, &why))

@@ -2,7 +2,7 @@
 use drover_base::scratch;
 use drover_base::{config, git, heavy, host, jobs, lockfile, model, needs, process};
 use drover_lanes::shed;
-use drover_ratchet::{har, ratchet};
+use drover_ratchet::ratchet;
 use drover_store::{db, records};
 
 pub mod ci_guard;

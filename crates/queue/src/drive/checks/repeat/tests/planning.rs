@@ -4,7 +4,6 @@ use crate::config::runners::{RunnerConfig, RunnerName};
 use crate::config::RepoConfig;
 use crate::drive::remote::{Remote, Request};
 use crate::drive::slot::Slot;
-use crate::heavy::HeavySlots;
 use crate::lockfile::{self, wait_within};
 use crate::model::CheckState;
 use crate::process::Clock;
@@ -76,7 +75,7 @@ fn a_restart_ends_the_plan_a_killed_drover_was_reading_for_a_remote_check() -> R
         "the plan that is left holds the slot"
     );
 
-    Slot::new(None).accounted(&mut HeavySlots::default(), Some(&work))?;
+    Slot::new(None).look_back(&work, &|_| false);
     assert!(rig.dir.join("cleaned").exists(), "the plan still runs");
     assert!(lockfile::try_acquire(&slot)?.is_some());
     std::fs::remove_file(rig.dir.join("broken"))?;

@@ -28,24 +28,24 @@ pub(super) fn status(
     entry: &crate::model::QueueEntry,
     pr: &crate::model::HostPr,
     busy: bool,
-) -> crate::model::CheckState {
+) -> anyhow::Result<crate::model::CheckState> {
     use crate::model::CheckState;
+    let runs = host.pr_check_runs(pr)?;
     let checks = if cfg.uses_host_ci() {
-        let runs = host.pr_check_runs(pr).unwrap_or_default();
-        match crate::host::evaluate_check_runs(&runs, &cfg.remote.required_checks) {
-            CheckState::None => CheckState::Pending,
-            other => other,
-        }
+        let ci = &cfg.remote;
+        crate::host::evaluate_required_checks(&runs, &ci.required_checks, ci.allow_skipped_checks)
     } else {
-        let runs = host.pr_check_runs(pr).unwrap_or_default();
         let own = crate::host::evaluate_drover_check_runs(&runs);
-        match crate::host::evaluate_check_runs(&runs, &[]) {
+        match crate::host::evaluate_check_runs(&runs) {
             _ if cfg.check_cmd.is_some() => own,
             CheckState::Fail => CheckState::Fail,
             all if own == CheckState::Pass => all,
             _ => own,
         }
     };
+    if super::checks::is_for_another_check(entry, pr, cfg) {
+        return Ok(CheckState::None);
+    }
     if checks != CheckState::Fail
         || busy
         || cfg.provider != crate::config::ProviderKind::Anvil
@@ -58,7 +58,7 @@ pub(super) fn status(
         || entry.head_sha.as_deref() != Some(pr.head_sha.as_str())
         || pr.issue.is_some_and(|i| i != entry.issue)
     {
-        return checks;
+        return Ok(checks);
     }
     let changed = match entry.workflow.failed_input.as_ref().filter(|f| f.matches(pr)) {
         Some(failure) => {
@@ -70,21 +70,13 @@ pub(super) fn status(
                         .any(|b| !failure.tried(&digest(&b.body), &fingerprint(&cwd, b)))
                 });
             pending
-                || failure.body_digest != digest(&pr.body)
+                || failure.owes_check(&digest(&pr.body))
                 || (entry.stage == crate::model::IssueStage::Fix && entry.lane.is_none())
                 || super::checks::is_errored(entry)
         }
-        None => legacy_recheck(entry, pr),
+        None => super::checks::legacy_recheck(entry, pr),
     };
-    if changed {
-        CheckState::None
-    } else {
-        checks
-    }
-}
-
-fn legacy_recheck(entry: &crate::model::QueueEntry, pr: &crate::model::HostPr) -> bool {
-    entry.failed_heads.contains(&pr.head_sha) && !entry.workflow.checked_input.as_ref().is_some_and(|c| c.matches(pr))
+    Ok(if changed { CheckState::None } else { checks })
 }
 
 fn is_stale(cwd: &Path, found: &LaneBody, failure: Option<&crate::model::FailedInput>, live: &str) -> bool {
@@ -229,11 +221,6 @@ fn candidates(cwd: &Path) -> Vec<LaneBody> {
     lane.into_iter().chain(gate).collect()
 }
 
-#[cfg(test)]
-fn untried(cwd: &Path) -> Option<LaneBody> {
-    candidates(cwd).into_iter().next()
-}
-
 pub(super) fn fingerprint(cwd: &Path, found: &LaneBody) -> String {
     let body = digest(&found.body);
     match modified(cwd, found.source).and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()) {
@@ -340,12 +327,6 @@ impl Sync {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn sync(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str, warnings: &mut Vec<String>) -> Sync {
-    let cfg = crate::config::RepoConfig::default();
-    sync_found(&cfg, host, cwd, pr_number, live, untried(cwd), false, warnings)
-}
-
 fn sync_found(
     cfg: &crate::config::RepoConfig,
     host: &dyn RepoHost,
@@ -442,8 +423,8 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::{
-        read_trimmed, record, sync, untried, write, LaneBody, Sync, EARLY_BODY, FAILED_BODY, GATE_BODY, GATE_SEEN,
-        LIVE_GATE_BODY,
+        candidates, read_trimmed, record, sync_found, write, LaneBody, Sync, EARLY_BODY, FAILED_BODY, GATE_BODY,
+        GATE_SEEN, LIVE_GATE_BODY,
     };
     use crate::db::{Store, StoreAccess};
     use crate::drive::DriveReport;
@@ -459,6 +440,19 @@ mod tests {
         std::fs::create_dir_all(dir.join(".drover"))?;
         std::fs::create_dir_all(dir.join("target/gatekeeper"))?;
         Ok(dir)
+    }
+
+    fn untried(cwd: &Path) -> Option<LaneBody> {
+        candidates(cwd).into_iter().next()
+    }
+
+    fn sync(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str, warnings: &mut Vec<String>) -> Sync {
+        let cfg = crate::config::RepoConfig::default();
+        sync_found(&cfg, host, cwd, pr_number, live, untried(cwd), false, warnings)
+    }
+
+    fn unchanged(host: &dyn RepoHost, cwd: &Path, pr_number: u64, live: &str) -> bool {
+        matches!(sync(host, cwd, pr_number, live, &mut Vec::new()), Sync::Unchanged)
     }
 
     fn lane_body(cwd: &Path, live: &str) -> Option<LaneBody> {
@@ -559,10 +553,7 @@ mod tests {
         let dir = worktree("sync")?;
         let host = FakeHost::new();
         let pr = host.create_pr("t", "Fixes #1", "drover/issue-1", "staging")?;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &pr.body, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &pr.body));
 
         put(&dir, GATE_BODY, "Fixes #1\n## For humans\nnew")?;
         let pushed = sync(&host, &dir, pr.number, &pr.body, &mut Vec::new());
@@ -582,10 +573,7 @@ mod tests {
             "Fixes #1\n## For humans\nnewer"
         );
         assert!(
-            matches!(
-                sync(&host, &dir, pr.number, "Fixes #1", &mut Vec::new()),
-                Sync::Unchanged
-            ),
+            unchanged(&host, &dir, pr.number, "Fixes #1"),
             "a refused body is tried once, not every run"
         );
 
@@ -609,38 +597,23 @@ mod tests {
         let host = FakeHost::new();
         let pr = host.create_pr("t", "## For humans\nsame", "drover/issue-1", "staging")?;
         put(&dir, LANE_BODY, "## For humans\nsame\n")?;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &pr.body, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &pr.body));
         assert!(!dir.join(LANE_BODY).exists(), "an equal lane file is spent");
 
         host.edit_pr(pr.number, None, Some("## For humans\nedited by hand"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert_eq!(host.get_pr(pr.number)?.body, "## For humans\nedited by hand");
 
         put(&dir, GATE_BODY, "## For humans\nedited by hand")?;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         host.edit_pr(pr.number, None, Some("## For humans\nedited again"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert_eq!(host.get_pr(pr.number)?.body, "## For humans\nedited again");
 
         put(&dir, LANE_BODY, " \n")?;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert!(!dir.join(LANE_BODY).exists(), "a blank lane file is removed");
         Ok(())
     }
@@ -674,10 +647,7 @@ mod tests {
 
         host.edit_pr(pr.number, None, Some("## For humans\nedited by hand"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert_eq!(host.get_pr(pr.number)?.body, "## For humans\nedited by hand");
 
         put(&dir, GATE_BODY, "## For humans\nnew from the lane")?;
@@ -691,10 +661,7 @@ mod tests {
         );
         host.edit_pr(pr.number, None, Some("## For humans\nedited again"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         Ok(())
     }
 
@@ -709,10 +676,7 @@ mod tests {
         );
         host.edit_pr(pr.number, None, Some("## For humans\nedited by hand"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
 
         put(&dir, GATE_BODY, "## For humans\nold")?;
         let later = std::fs::metadata(dir.join(GATE_SEEN))?.modified()? + std::time::Duration::from_secs(2);
@@ -728,10 +692,7 @@ mod tests {
 
         host.edit_pr(pr.number, None, Some("## For humans\nedited again"))?;
         let live = host.get_pr(pr.number)?.body;
-        assert!(matches!(
-            sync(&host, &dir, pr.number, &live, &mut Vec::new()),
-            Sync::Unchanged
-        ));
+        assert!(unchanged(&host, &dir, pr.number, &live));
         assert_eq!(host.get_pr(pr.number)?.body, "## For humans\nedited again");
         Ok(())
     }

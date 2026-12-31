@@ -1,17 +1,18 @@
 use crate::config::RepoConfig;
-use crate::model::{HostPr, ProviderKind};
+use crate::model::{HostPr, ProviderKind, QueueEntry};
+use crate::records::pr_match::default_impl_branch;
 
 #[must_use]
 pub(crate) fn is_author_trusted(cfg: &RepoConfig, author: Option<&str>, extra_trusted: &[String]) -> bool {
-    let local_forge = matches!(cfg.provider, ProviderKind::Anvil | ProviderKind::Forgejo);
-    if local_forge && cfg.remote.trusted_authors.is_empty() && extra_trusted.is_empty() {
+    let is_anvil = cfg.provider == ProviderKind::Anvil;
+    if is_anvil && cfg.remote.trusted_authors.is_empty() && extra_trusted.is_empty() {
         return true;
     }
     let Some(raw) = author.map(str::trim).filter(|s| !s.is_empty()) else {
-        return local_forge;
+        return is_anvil;
     };
     let is_anvil_name = raw.eq_ignore_ascii_case("drover") || raw.eq_ignore_ascii_case("owner");
-    if cfg.provider == ProviderKind::Anvil && is_anvil_name {
+    if is_anvil && is_anvil_name {
         return true;
     }
     if !cfg.agent.is_empty() && raw.eq_ignore_ascii_case(&cfg.agent) {
@@ -33,13 +34,31 @@ pub(crate) fn is_author_trusted(cfg: &RepoConfig, author: Option<&str>, extra_tr
 }
 
 #[must_use]
-pub(crate) fn is_pr_author_trusted(
+pub(crate) fn is_pr_trusted(cfg: &RepoConfig, entry: &QueueEntry, pr: &HostPr, extra_trusted: &[String]) -> bool {
+    let is_from_drover = pr.own_login || cfg.provider == ProviderKind::Anvil;
+    entry.pr_number == Some(pr.number)
+        || (is_from_drover && pr.head_branch == default_impl_branch(entry))
+        || is_author_trusted(cfg, pr.author.as_deref(), extra_trusted)
+}
+
+pub(crate) fn strangers_pr<'a>(
     cfg: &RepoConfig,
-    pr: &HostPr,
-    explicitly_adopted: bool,
+    entry: &QueueEntry,
+    branch: &str,
+    prs: &'a [HostPr],
     extra_trusted: &[String],
-) -> bool {
-    explicitly_adopted || is_author_trusted(cfg, pr.author.as_deref(), extra_trusted)
+) -> Option<&'a HostPr> {
+    let on_branch = |pr: &&HostPr| pr.state.eq_ignore_ascii_case("open") && pr.same_repo && pr.head_branch == branch;
+    if prs
+        .iter()
+        .filter(on_branch)
+        .any(|pr| entry.pr_number == Some(pr.number))
+    {
+        return None;
+    }
+    prs.iter()
+        .filter(on_branch)
+        .find(|pr| !entry.workflow.declined_prs.contains(&pr.number) && !is_pr_trusted(cfg, entry, pr, extra_trusted))
 }
 
 #[cfg(test)]
@@ -84,13 +103,35 @@ mod tests {
     }
 
     #[test]
-    fn anvil_trusts_by_default_unless_allowlist_configured() {
-        let cfg = RepoConfig {
-            provider: ProviderKind::Anvil,
-            slug: "demo".into(),
-            ..RepoConfig::default()
-        };
-        assert!(is_author_trusted(&cfg, Some("anyone"), &[]));
-        assert!(is_author_trusted(&cfg, None, &[]));
+    fn only_anvil_trusts_unlisted_or_missing_authors() {
+        for provider in [
+            ProviderKind::Github,
+            ProviderKind::Azure,
+            ProviderKind::Forgejo,
+            ProviderKind::Anvil,
+        ] {
+            let is_anvil = provider == ProviderKind::Anvil;
+            let open = RepoConfig {
+                provider,
+                slug: "alice/shed".into(),
+                ..RepoConfig::default()
+            };
+            let listed = RepoConfig {
+                provider,
+                ..github_cfg()
+            };
+            for (cfg, author) in [
+                (&open, Some("stranger")),
+                (&open, None),
+                (&open, Some(" ")),
+                (&listed, None),
+                (&listed, Some(" ")),
+            ] {
+                let trusted = is_author_trusted(cfg, author, &[]);
+                assert_eq!(trusted, is_anvil, "{author:?} on {provider:?}");
+            }
+            assert!(!is_author_trusted(&listed, Some("stranger"), &[]), "{provider:?}");
+            assert!(is_author_trusted(&open, Some("alice"), &[]), "{provider:?}");
+        }
     }
 }

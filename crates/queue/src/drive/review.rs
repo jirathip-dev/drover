@@ -1,3 +1,4 @@
+use self::comment::comment_on_saved;
 use self::markdown::{placed_lines, said_lines, with_closed_fence, without_blank_ends, without_emphasis, Place};
 use self::progress::is_progress;
 use super::{clear_findings, count_failed_lane_round, findings_section, pr_body, record_failed_head};
@@ -8,6 +9,7 @@ use crate::host::RepoHost;
 use crate::model::notes::record_findings;
 use crate::model::{AskRecord, IssueStage, LaneInfo, QueueEntry, StageVerdict};
 use crate::shed::{LaneRunner, Transcript};
+use crate::tracker_text::without_secrets;
 use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
@@ -51,7 +53,7 @@ const SEVERITIES: [&str; 10] = [
     "CRITICAL", "BLOCKER", "BLOCKING", "SEVERE", "HIGH", "MAJOR", "MEDIUM", "MODERATE", "MINOR", "LOW",
 ];
 const LABEL_MAX_WORDS: usize = 3;
-const COMMENT_FAILED: &str = "review-comment-failed";
+const SECRET_TAIL: &str = "[drover: left out, it holds something that looks like a secret]";
 const NO_MESSAGE: &str = "the transcript has no message from the reviewer";
 
 pub(super) fn read(
@@ -76,7 +78,7 @@ pub(super) fn read(
     } else {
         final_review(&messages)
     };
-    Ok(cfg.scrub(&review.unwrap_or_default()))
+    Ok(review.unwrap_or_default())
 }
 
 fn line_verdict(line: &str) -> Option<&'static str> {
@@ -371,6 +373,14 @@ fn shorten(text: &str, max: usize) -> String {
     )
 }
 
+pub(super) fn safe_text(cfg: &RepoConfig, text: &str) -> String {
+    without_secrets(text).map_or_else(|| SECRET_TAIL.into(), |safe| cfg.scrub(&safe.text))
+}
+
+fn safe_event_text(cfg: &RepoConfig, review: &str) -> String {
+    event_text(&safe_text(cfg, review))
+}
+
 fn event_text(review: &str) -> String {
     let review = review.trim();
     if cut(review, EVENT_MAX_CHARS).is_none() {
@@ -440,28 +450,6 @@ fn not_saved(entry: &QueueEntry, stage: &str, lane_name: &str) -> String {
     )
 }
 
-fn comment_on_saved(
-    host: &dyn RepoHost,
-    store: StoreAccess<'_>,
-    actor: &str,
-    entry: &QueueEntry,
-    (stage, what): (&str, &str),
-    text: &str,
-    report: &mut DriveReport,
-) -> Result<()> {
-    let Err(err) = host.comment_issue_in_parts(entry.issue, text) else {
-        return Ok(());
-    };
-    let why = format!("{err:#}");
-    report.actions.push(format!(
-        "{}#{}: {what} on the issue failed: {why}",
-        entry.repo, entry.issue
-    ));
-    let data = json!({"stage": stage, "head_sha": entry.head_sha, "comment_error": why});
-    store.with(|s| s.append_event(&entry.repo, Some(entry.issue), COMMENT_FAILED, actor, &data))?;
-    Ok(())
-}
-
 fn record_fail_verdict(entry: &mut QueueEntry, findings: &str) {
     let head = entry.head_sha.clone();
     entry.review_failed();
@@ -469,6 +457,24 @@ fn record_fail_verdict(entry: &mut QueueEntry, findings: &str) {
         record_failed_head(entry, sha);
     }
     record_findings(entry, head.as_deref(), findings);
+}
+
+fn record_verdict(entry: &mut QueueEntry, verdict: &str, findings: &str) {
+    errored::forget(entry);
+    if entry.stage == IssueStage::Verify {
+        entry.workflow.verify = entry.head_sha.clone().map(|sha| StageVerdict {
+            sha,
+            pass: verdict == "PASS",
+        });
+    } else {
+        entry.last_verdict = Some(verdict.to_string());
+    }
+    if verdict == "FAIL" {
+        record_fail_verdict(entry, findings);
+    } else {
+        clear_findings(entry);
+        entry.review_passed();
+    }
 }
 
 fn harvest_no_verdict(
@@ -479,7 +485,7 @@ fn harvest_no_verdict(
     max_rounds: u32,
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
-) -> Result<bool> {
+) -> Result<()> {
     let (stage, why) = (entry.stage.as_str(), "no verdict emitted");
     let data = json!({"lane": lane_name, "stage": stage, "note": why, "round": entry.round.saturating_add(1)});
     let ev = ("lane-ended", data);
@@ -492,7 +498,7 @@ fn harvest_no_verdict(
     if saved.is_none() {
         report.actions.push(not_saved(entry, stage, lane_name));
     }
-    Ok(saved.is_some())
+    Ok(())
 }
 
 #[allow(
@@ -510,33 +516,29 @@ pub(super) fn harvest_verdict(
     cfg: &RepoConfig,
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
-) -> Result<bool> {
+) -> Result<()> {
     let stage = entry.stage.as_str();
     let verdict = parse_review_verdict(out);
     if let Some(why) = error.filter(|_| verdict != Some("FAIL")) {
-        return errored::harvest(host, store, actor, entry, lane_name, (out, why), report, opened_asks);
+        return errored::harvest(
+            host,
+            store,
+            actor,
+            entry,
+            lane_name,
+            cfg,
+            (out, why),
+            report,
+            opened_asks,
+        );
     }
     let Some(v) = verdict else {
         return harvest_no_verdict(store, actor, entry, lane_name, cfg.max_rounds, report, opened_asks);
     };
-    errored::forget(entry);
-    if entry.stage == IssueStage::Verify {
-        entry.workflow.verify = entry
-            .head_sha
-            .clone()
-            .map(|sha| StageVerdict { sha, pass: v == "PASS" });
-    } else {
-        entry.last_verdict = Some(v.to_string());
-    }
     let findings = errored::with_note(out.trim(), error);
-    if v == "FAIL" {
-        record_fail_verdict(entry, &findings);
-    } else {
-        clear_findings(entry);
-        entry.review_passed();
-    }
+    record_verdict(entry, v, &cfg.scrub(&findings));
     let kind = format!("{stage}-verdict");
-    let data = json!({"verdict": v, "head_sha": entry.head_sha, "tail": event_text(out), "error": error});
+    let data = json!({"verdict": v, "head_sha": entry.head_sha, "tail": safe_event_text(cfg, out), "error": error});
     let saved = store.with(|s| {
         s.queue_end_lane(entry, lane_name, |s, entry| {
             s.queue_save_drive_with_ask(entry, None, Some(lane_name), &[(&kind, data)], actor)
@@ -544,21 +546,33 @@ pub(super) fn harvest_verdict(
     })?;
     if saved.is_none() {
         report.actions.push(not_saved(entry, stage, lane_name));
-        return Ok(false);
+        return Ok(());
     }
     report
         .actions
         .push(format!("{repo_name}#{}: harvested {stage} verdict {v}", entry.issue));
     if v != "FAIL" || findings.is_empty() {
-        return Ok(true);
+        return Ok(());
     }
     let at = reviewed_at(entry);
-    let text = format!("### {stage} verdict: FAIL{at}\n\nThe next fix round gets these findings.\n\n{findings}");
+    let heading = format!("### {stage} verdict: FAIL{at}\n\nThe next fix round gets these findings.");
     let what = format!("{stage} findings kept for the fix lane, but posting all of them");
-    comment_on_saved(host, store, actor, entry, (stage, &what), &text, report)?;
-    Ok(true)
+    let said = (heading.as_str(), findings.as_str());
+    comment_on_saved(
+        host,
+        store,
+        actor,
+        entry,
+        cfg,
+        (stage, &what),
+        said,
+        report,
+        opened_asks,
+    )?;
+    Ok(())
 }
 
+mod comment;
 mod errored;
 mod markdown;
 mod progress;

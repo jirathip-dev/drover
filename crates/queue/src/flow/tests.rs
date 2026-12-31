@@ -1,6 +1,7 @@
+use crate::config::RepoConfig;
 use crate::flow::FlowAction;
 use crate::flow::{
-    batch_grant, decide, effective_in_flight_cap, is_dependency_of_occupied, is_repeated_failure, next_pre_impl_stage,
+    batch_grant, decide, in_flight_limit, is_dependency_of_occupied, is_repeated_failure, next_pre_impl_stage,
     stage_feedback_key, IssueFacts, PreImplStage,
 };
 use crate::model::{
@@ -132,28 +133,127 @@ fn a_repeated_failure_needs_two_distinct_heads_in_a_pr_stage() {
     assert!(!is_repeated_failure(&failing(1, IssueStage::Impl, &[&a, &b])));
 }
 
-#[test]
-fn a_paused_repo_keeps_its_configured_cap_despite_repeated_failures() {
-    let (a, b) = ("a".repeat(40), "b".repeat(40));
-    let entries = [
-        failing(1, IssueStage::Fix, &[&a, &b]),
-        failing(2, IssueStage::Fix, &[&a, &b]),
-    ];
-    assert_eq!(effective_in_flight_cap(4, true, false, &entries), (2, true));
-    assert_eq!(effective_in_flight_cap(4, true, true, &entries), (4, false));
+fn limit_of_four(auto_recovery: bool, paused: bool) -> RepoConfig {
+    RepoConfig {
+        max_in_flight: 4,
+        auto_recovery,
+        paused,
+        ..RepoConfig::default()
+    }
+}
+
+fn cap(auto_recovery: bool, paused: bool, entries: &[QueueEntry]) -> (usize, bool) {
+    let limit = in_flight_limit(&limit_of_four(auto_recovery, paused), entries, |_| false);
+    (limit.effective_cap, limit.recovery_active)
+}
+
+fn claimed(mut e: QueueEntry, until: i64) -> QueueEntry {
+    (e.claimed_by, e.claimed_until) = (Some("alice".into()), Some(until));
+    e
 }
 
 #[test]
-fn an_in_flight_issue_without_a_pr_yet_counts_as_occupied() {
+fn issue_541_a_claimed_issue_takes_a_place_only_while_a_lane_or_a_check_of_it_runs() {
+    let counted = |e: &QueueEntry, active: bool| {
+        in_flight_limit(&limit_of_four(true, false), std::slice::from_ref(e), |_| active).in_flight
+    };
+    let open = failing(1, IssueStage::Checking, &[]);
+    assert_eq!(counted(&open, false), 1);
+    for until in [i64::MAX, 0] {
+        let mut held = claimed(open.clone(), until);
+        assert_eq!((counted(&held, false), counted(&held, true)), (0, 1), "until {until}");
+        held.blocked_by = vec![9];
+        for active in [false, true] {
+            let overrides = is_dependency_of_occupied(9, std::slice::from_ref(&held), |_| active);
+            assert_eq!(overrides, active, "until {until}");
+        }
+        held.stage = IssueStage::Merged;
+        assert_eq!(counted(&held, true), 0, "until {until}");
+    }
+    let queued = claimed(sample_entry(2, IssueStage::Queued), i64::MAX);
+    assert_eq!(counted(&queued, true), 0);
+}
+
+#[test]
+fn issue_541_a_claimed_issue_is_no_repeated_failure_for_the_brake() {
     let (a, b) = ("a".repeat(40), "b".repeat(40));
-    let mut entries = [
-        failing(1, IssueStage::Fix, &[&a, &b]),
-        failing(2, IssueStage::Fix, &[&a, &b]),
-    ];
+    let bad = |issue| failing(issue, IssueStage::Fix, &[&a, &b]);
+    let mut entries = vec![bad(1), claimed(bad(2), i64::MAX), claimed(bad(3), 0)];
+    let limit = in_flight_limit(&limit_of_four(true, false), &entries, |_| true);
+    assert_eq!((limit.in_flight, limit.effective_cap), (3, 4));
+    assert_eq!((limit.recovery_active, limit.recovery_issues), (false, vec![]));
+
+    entries.push(bad(4));
+    let limit = in_flight_limit(&limit_of_four(true, false), &entries, |e| e.issue == 2);
+    assert_eq!((limit.in_flight, limit.effective_cap), (3, 3));
+    assert_eq!((limit.recovery_active, limit.recovery_issues), (true, vec![1, 4]));
+}
+
+#[test]
+fn a_paused_repo_keeps_its_cap_and_an_in_flight_issue_without_a_pr_yet_counts_as_occupied() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let mut entries = [1, 2].map(|issue| failing(issue, IssueStage::Fix, &[&a, &b]));
+    assert_eq!(cap(true, false, &entries), (2, true));
+    assert_eq!(cap(true, true, &entries), (4, false));
     for e in &mut entries {
         e.pr_number = None;
     }
-    assert_eq!(effective_in_flight_cap(4, true, false, &entries), (2, true));
+    assert_eq!(cap(true, false, &entries), (2, true));
+}
+
+#[test]
+fn issue_148_merged_and_closed_issues_with_a_pr_do_not_count_as_occupied() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let mut entries = vec![
+        failing(1, IssueStage::Fix, &[&a, &b]),
+        failing(2, IssueStage::Fix, &[&a, &b]),
+    ];
+    for (issue, stage) in [
+        (3, IssueStage::Merged),
+        (4, IssueStage::Closed),
+        (5, IssueStage::Merged),
+    ] {
+        let mut ended = failing(issue, stage, &[]);
+        ended.blocked_by = vec![9];
+        entries.push(ended);
+    }
+    assert_eq!(cap(true, false, &entries), (2, true));
+    assert!(!is_dependency_of_occupied(9, &entries, |_| false));
+
+    let mut waiting = failing(6, IssueStage::Queued, &[]);
+    waiting.blocked_by = vec![9];
+    entries.push(waiting);
+    assert_eq!(cap(true, false, &entries), (3, true));
+    assert!(is_dependency_of_occupied(9, &entries, |_| false));
+}
+
+#[test]
+fn issue_148_a_fix_lane_that_drover_stopped_goes_on_in_its_last_round() {
+    let stopped = |checks: CheckState, change: fn(&mut IssueFacts)| {
+        let mut entry = sample_entry(7, IssueStage::Fix);
+        entry.pr_number = Some(70);
+        entry.start_round(3, HEAD, "review failed");
+        entry.interrupt_fix();
+        let mut facts = facts(entry, Some(green_pr(HEAD)), checks);
+        change(&mut facts);
+        decide(&facts, true, &HashSet::new())
+    };
+    let goes_on = |action: &FlowAction, why: &str| {
+        matches!(action, FlowAction::SpawnFix { pr_number: 70, head_sha, next_round: 3, reason }
+            if head_sha == HEAD && reason == why)
+    };
+    for checks in [CheckState::Pass, CheckState::Fail, CheckState::None] {
+        let action = stopped(checks, |_| {});
+        assert!(goes_on(&action, "review failed"), "{action:?}");
+    }
+    let conflict = stopped(CheckState::Pass, |f| {
+        f.pr.iter_mut().for_each(|pr| pr.mergeable = false);
+    });
+    assert!(goes_on(&conflict, "merge conflict with staging"), "{conflict:?}");
+    let pushed = stopped(CheckState::Fail, |f| {
+        f.pr.iter_mut().for_each(|pr| pr.head_sha = "8".repeat(40));
+    });
+    assert!(is_escalate(&pushed), "{pushed:?}");
 }
 
 const HEAD: &str = "7777777777777777777777777777777777777777";
@@ -194,7 +294,9 @@ fn failed_input(head: &str, retried_unchanged: bool) -> FailedInput {
         branch: "drover/issue-7".into(),
         base: "staging".into(),
         body_digest: String::new(),
+        command_digest: None,
         retried_unchanged,
+        recheck_due: false,
         refused: Vec::new(),
     }
 }
@@ -265,13 +367,13 @@ fn recovery_cap_triggers_on_two_repeated_failures_and_allows_dep_override() {
     let c = sample_entry(3, IssueStage::Queued);
     let entries = vec![a, b, c];
 
-    let (cap, active) = effective_in_flight_cap(4, true, false, &entries);
+    let (lowered, active) = cap(true, false, &entries);
     assert!(active);
-    assert_eq!(cap, 2);
-    assert!(is_dependency_of_occupied(3, &entries));
-    assert!(!is_dependency_of_occupied(99, &entries));
+    assert_eq!(lowered, 2);
+    assert!(is_dependency_of_occupied(3, &entries, |_| false));
+    assert!(!is_dependency_of_occupied(99, &entries, |_| false));
 
-    let (cap_off, active_off) = effective_in_flight_cap(4, false, false, &entries);
+    let (cap_off, active_off) = cap(false, false, &entries);
     assert!(!active_off);
     assert_eq!(cap_off, 4);
 }
@@ -343,11 +445,11 @@ fn pre_impl_stages_run_in_roles_order() {
 fn a_blocker_of_an_issue_in_flight_counts_with_or_without_a_pr() {
     let mut waiting = sample_entry(1, IssueStage::Impl);
     waiting.blocked_by = vec![3];
-    assert!(is_dependency_of_occupied(3, std::slice::from_ref(&waiting)));
+    assert!(is_dependency_of_occupied(3, std::slice::from_ref(&waiting), |_| false));
     waiting.stage = IssueStage::Queued;
-    assert!(!is_dependency_of_occupied(3, std::slice::from_ref(&waiting)));
+    assert!(!is_dependency_of_occupied(3, std::slice::from_ref(&waiting), |_| false));
     waiting.pr_number = Some(10);
-    assert!(is_dependency_of_occupied(3, &[waiting]));
+    assert!(is_dependency_of_occupied(3, &[waiting], |_| false));
 }
 
 #[test]
@@ -471,4 +573,23 @@ fn flow_never_merges_a_spike_or_a_spike_branch() {
         "{action:?}"
     );
     assert!(!crate::dispatch::action_needs_slot(&FlowAction::SpawnSpike));
+}
+
+#[test]
+fn issue_288_the_ask_counts_the_rounds_the_owner_granted() {
+    let mut entry = sample_entry(7, IssueStage::Checking);
+    entry.round = 20;
+    for _ in 0..9 {
+        entry.grant_round();
+        entry.start_round(20, HEAD, "checks failed");
+    }
+    for mergeable in [true, false] {
+        let mut pr = green_pr(HEAD);
+        pr.mergeable = mergeable;
+        let mut facts = facts(entry.clone(), Some(pr), CheckState::Fail);
+        facts.max_rounds = 20;
+        let asked = format!("{:?}", decide(&facts, true, &HashSet::new()));
+        let words = ["EscalateAsk", "after 29 rounds"];
+        assert!(words.iter().all(|w| asked.contains(w)), "{asked}");
+    }
 }

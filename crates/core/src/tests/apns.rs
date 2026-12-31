@@ -30,15 +30,7 @@ impl Fleet {
         cfg.push.apns = relay.config();
         cfg.min_free_disk_gb = Some(0);
         cfg.work_dir = root.join("work");
-        let shared = host.clone();
-        let svc = DroverService::with_components(
-            cfg,
-            Store::open_memory()?,
-            lanes.clone(),
-            Arc::new(DummyWorktree { checks_ok: true }),
-            Arc::new(move |_| Ok(Box::new(shared.clone()))),
-        )
-        .with_inline_push(Arc::new(crate::push::tests::FakeTransport::default()));
+        let svc = inline(cfg, Store::open_memory()?, lanes.clone(), &host);
         Ok(Self {
             svc,
             relay,
@@ -84,6 +76,12 @@ impl Fleet {
         let events = self.svc.with_store(|s| s.list_events(None, None, &[kind.into()], 1))?;
         Ok(events.first().map_or_default(|e| e.data.clone()))
     }
+}
+
+fn inline(cfg: Config, store: Store, lanes: Arc<FakeLaneRunner>, host: &FakeHost) -> DroverService {
+    service_on(cfg, store, lanes, Arc::new(DummyWorktree { checks_ok: true }), host)
+        .with_inline_push(Arc::new(crate::push::tests::FakeTransport::default()))
+        .with_push_disk_for_test(|_| None)
 }
 
 fn events(seen: &[Request]) -> Vec<&str> {
@@ -214,10 +212,12 @@ fn an_ask_starts_one_activity_that_ends_when_the_fleet_is_clear() -> Result<()> 
     let seen = fleet.relay.take();
     assert_eq!(events(&seen), vec!["update"], "the second ask waits out the debounce");
     assert_eq!(seen.first().and_then(|r| counter(r, "open_asks")), Some(1));
+    assert_eq!(seen.first().and_then(|r| counter(r, "disk_free_gb")), Some(0));
 
     fleet.age_sends()?;
     fleet.svc.answer_ask(&first.id, "Ship Globex", "owner")?;
-    assert!(fleet.relay.take().is_empty(), "back to one open ask, already shown");
+    let raw: Vec<_> = fleet.relay.take().into_iter().map(|r| r.raw).collect();
+    assert!(raw.is_empty(), "one ask is open and already shown, yet it sent {raw:?}");
     fleet.svc.answer_ask(&second.id, "Ship Globex", "owner")?;
     let seen = fleet.relay.take();
     assert_eq!(events(&seen), vec!["end"]);
@@ -405,18 +405,7 @@ fn an_unreachable_relay_is_reported_once_and_retried() -> Result<()> {
     let mut cfg = fleet.svc.config_snapshot()?;
     let unused = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let live = cfg.push.apns.relay_url.replace(format!("http://{unused}/push"));
-    let host = fleet.host.clone();
-    let build = |cfg: Config, store: Store| {
-        let host = host.clone();
-        DroverService::with_components(
-            cfg,
-            store,
-            Arc::new(FakeLaneRunner::new()),
-            Arc::new(DummyWorktree { checks_ok: true }),
-            Arc::new(move |_| Ok(Box::new(host.clone()))),
-        )
-        .with_inline_push(Arc::new(crate::push::tests::FakeTransport::default()))
-    };
+    let build = |cfg: Config, store: Store| inline(cfg, store, Arc::new(FakeLaneRunner::new()), &fleet.host);
     let db = fleet.root.join("drover.db");
     let svc = build(cfg.clone(), Store::open(&db)?);
     svc.apns_register(token(TokenKind::Alert, "aa", "phone"), "test")?;

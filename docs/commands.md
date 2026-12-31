@@ -13,11 +13,11 @@ Every `drover` subcommand. Two global flags go before or after any of them:
 |---|---|
 | `drover init` | Writes a default config file if there is none |
 | `drover attach <name> --provider anvil\|github\|azure\|forgejo --slug <owner/repo>` | Attaches a repo, or updates it if `<name>` is already attached |
-| `drover move <repo> --to anvil\|github\|azure\|forgejo --slug <slug> [--apply]` | One-time leak-scanned migration between hosts (dry-run by default; preserves exact numbers/timestamps when moving to Anvil; other targets get issues but no PRs, and the report lists what was not moved; `--clone-url` also pushes branches and tags; safe to rerun) |
+| `drover move <repo> --to anvil\|github\|azure\|forgejo --slug <slug> [--apply]` | One-time migration between hosts. It stops when the leak scan finds a secret or a private name, also in [who wrote something](architecture/multi-host.md#private-names-in-authors) (dry-run by default; preserves exact numbers/timestamps when moving to Anvil; other targets get issues but no PRs, and the report lists what was not moved; `--clone-url` also pushes branches and tags; safe to rerun) |
 | `drover trust ls <repo>` | List trusted authors for stranger quarantine on a repo |
 | `drover trust add <repo> <author>` | Add a trusted author for stranger quarantine |
 | `drover trust rm <repo> <author>` | Remove a trusted author |
-| `drover doctor` | Checks shed, signed-in accounts, Anvil health, Gatekeeper, the Litestream backup and worktrees; exits 1 on a failed row ([operations](operations.md#drover-doctor)) |
+| `drover doctor` | Checks shed, signed-in accounts, Anvil health, Gatekeeper, the mirrors, the Litestream backup and worktrees; exits 1 on a failed row ([operations](operations.md#drover-doctor)) |
 
 `attach` also takes `--api-url`, `--web-url`, `--clone-url`, `--token-file`, `--integration` (default `staging`),
 `--check-cmd`, `--max-in-flight` (default 4), `--paused`, `--heavy`, `--agent` (default `claude`) and `--model`.
@@ -48,14 +48,15 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover prs edit <repo> <number> [--title t] [--body b \| --body-file f]` | Replaces a pull request's body and/or title on the host. Before a check run, drive also pushes a lane-written body itself: a non-empty `pr-body.md` the lane writes in its worktree's `.drover/` directory, or a `target/gatekeeper/pr-body.md` with a `## For humans` part that differs from the live body. Each file is tried once: that `pr-body.md` file is removed once pushed, refused or found equal to the live body (a refused body is kept in `target/gatekeeper/pr-body.failed.md`), and drive's own copy in the gate file never counts, so a leftover file can't overwrite a later edit |
 | `drover prs ready <repo> <number>` | Marks a draft pull request ready for review on the host |
 | `drover lanes ls [--repo r]` | Live shed agent lanes |
-| `drover lanes tail <name> [--lines n]` | The last lines (default 120) of a lane's output |
+| `drover lanes tail <name> [--lines n]` | The last lines (default 120) of the output of one of Drover's lanes, with `private_names` masked |
 | `drover events [--repo r] [--limit n]` | Recent workflow events (default 40) |
 | `drover drive [--repo r]` | Runs one drive tick now: spawn lanes, sync checks, harvest reviews, merge verified PRs |
 | `drover needs-you` | Everything that needs you: open asks, stuck lanes, failing mirrors and a failing backup, and what could not be read ([what counts](api.md#what-needs-you)) |
 | `drover waiting [--repo r]` | Why each queued or in-flight issue waits, who it waits on, and the command that moves it ([operations](operations.md#drover-waiting---repo-r)) |
 | `drover workflow [--write page]` | Prints the [workflow diagram](workflow.md) as Mermaid; `--write` rewrites the generated block in a page |
+| `drover held [id]` | What Drover kept off a tracker: the list, or with an id the whole text. For the owner only, a lane may not run it ([held texts](public-contracts.md#held-texts)) |
 | `drover amend <repo> <issue> "<line>" [--replace]` | An owner note on a queued or in-flight issue: its body, every later prompt, and its live lane ([operations](operations.md#drover-amend-repo-issue-line---replace)) |
-| `drover signal <repo> --source s --key k --text t [--issue] [--queue] [--severity crash\|error\|warn]` | Records an inbound signal (Beacon Signals Hub): dedupes open issues via `<!-- drover-signal: s/k -->`, auto-queues crashes/`--queue` at the front when unpaused (`queued #N`), or opens a `signal` owner ask (`issue #N`) |
+| `drover signal <repo> --source s --key k --text t [--issue] [--queue] [--severity crash\|error\|warn]` | Records an inbound signal (Beacon Signals Hub): dedupes open issues via `<!-- drover-signal: s/k -->` (a number instead of `s/k` when a name in it is masked), auto-queues crashes/`--queue` at the front when unpaused (`queued #N`), or opens a `signal` owner ask (`issue #N`). A signal with a secret is held off a public tracker and prints `held <ask>` ([held texts](public-contracts.md#held-texts)) |
 
 ## Owner asks
 
@@ -74,16 +75,17 @@ drover attach demo --provider anvil --slug demo --api-url http://127.0.0.1:7781 
 | `drover land status` | Lists the holds in place |
 | `drover land override REPO ISSUE --pr N --head SHA --actor owner\|agent --reason TEXT [--apply]` | Preflight or apply a [single owner waiver](operations.md#one-time-owner-review-waiver) on Anvil staging |
 | `drover clean [--repo r] [--yes] [--wip-days n]` | Prunes dead lanes, orphan worktrees and stale `drover/issue-*` / `wip/` branches; a dry run without `--yes` |
-| `drover heavy status` | Show heavy slot holders and queued commands with wait times, any shell that bypasses the wrappers, and where the config file and the running service disagree. See [command limits](configuration.md#command-limits-for-heavy-repos). |
+| `drover full-check --repo <repo> [--issue n] [--role r] -- <command> [args...]` | Runs a repo's full check once no other full check runs on this host, and ends with its exit code. Lanes use it. See [one full check at a time](configuration.md#one-full-check-at-a-time) |
+| `drover heavy status` | Show heavy slot holders and queued commands with wait times, on which machine each command runs and why one fell back to this host, any shell that bypasses the wrappers, and where the config file and the running service disagree. See [command limits](configuration.md#command-limits-for-heavy-repos). |
 | `drover heavy run --repo <repo> [--wait-secs <n>] -- <command> [args...]` | Reserve command capacity and execute a build on a participating host. |
-| `drover housekeep` | Reclaims idle Cargo caches and verified debug libraries under [disk pressure](configuration.md#free-space-for-builds), prunes clean orphaned worktrees, [temporary directories of dead lanes](configuration.md#temporary-directories-of-agent-lanes) and stale Xcode `DerivedData`, enforces `worktree_budget_gb` (idle build output first, then idle worktrees) and emits `disk-warning` above 85% disk usage |
+| `drover housekeep` | Reclaims idle Cargo caches and verified debug libraries under [disk pressure](configuration.md#free-space-for-builds), prunes clean orphaned worktrees, [temporary directories of ended lanes](configuration.md#temporary-directories-of-agent-lanes) and stale Xcode `DerivedData`, enforces `worktree_budget_gb` (idle build output first, then idle worktrees and [scratch folders](configuration.md#scratch-folders-of-lanes)) and emits `disk-warning` above 85% disk usage |
 | `drover triage close <repo> <issue> --why done\|duplicate\|superseded --evidence e` | Closes an issue citing `#N`, a URL, or (for `done`) a commit on the integration branch |
 | `drover triage fold <repo> <issue> --spec <file>` | Folds the issue's `## Amendments` into a new current spec |
 | `drover triage label <repo> <issue> <label>...` | Adds labels |
 | `drover triage dedupe <repo> --line keep --dup drop` | Drops a duplicate follow-up digest line |
 | `drover triage age <repo> [--days n]` | Drops follow-up digest lines older than `n` days |
 | `drover triage promote <repo> --line l` | Files a bug-tagged digest line as its own issue and queues it |
-| `drover triage gather <repo>` | Gathers stray `follow-up …` issues into the follow-ups digest |
+| `drover triage gather <repo>` | Gathers stray `follow-up: …` issues into the follow-ups digest |
 | `drover triage bundle <repo> <n> <n>... --title t --spec <file> [--keep-open]` | Files one issue for 2 to 6 small open ones, so they are built, checked, reviewed and merged once ([bundles](operations.md#bundles)) |
 | `drover triage unbundle <repo> <bundle> [<n>...] [--why reason]` | Puts issues of a bundle back in the queue alone; with no issue, undoes the whole bundle |
 | `drover lessons check [--root dir] [--run]` | Lints `.drover/rules.md` and `.drover/lessons/*.md`; `--run` also runs their check commands (trusted repos only) |
@@ -106,7 +108,6 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 | `drover ratchet invariants [--root dir] [--kind laws\|kani\|proptest\|all] [--lang l]` | Counts `[law]` gates in `.gatekeeper/gates/*.toml`, Kani proof harnesses, or property tests |
 | `drover ratchet invariants [--root dir] --evidence [REPORT]` | [Audit law and Kani execution](ratchet.md#execution-evidence) against a clean checkout. Use `--json` for the inventory and evidence together. |
 | `drover ratchet setup [--repo r] [--scan] [--items] [--dir d]` | Shows stored setup gaps from the last `setup-scanned` event, or runs a live scan (`--scan` / `--items`) |
-| `drover ratchet har <repo> --dir d [--slow-ms n] [--allow-host h]... [--file] [--delete-after]` | Scrubs raw HAR files in `d`, computes network metrics/waterfalls/budgets, and optionally files deduped `--repro` bugs (holding security findings locally on public GitHub trackers) |
 | `drover setup scan <repo> [--items] [--dir d]` | Scans a repo checkout for missing needs and `<tool> setup --json` gaps, recording `setup-scanned` |
 | `drover setup ls [--repo r]` | Shows stored setup gaps from the last `setup-scanned` event (read-only) |
 | `drover bench status [--ms] [--iters n]` | Measures mean milliseconds per `DroverService::status()` call over a deterministic in-memory fleet (used by `.drover/ratchet/speed-app.toml`) |
@@ -124,14 +125,15 @@ No `triage` verb touches an issue with a live lane, an open PR, an open ask or t
 |---|---|
 | `drover serve [--bind addr] [--hooks-bind addr] [--drive-secs n] [--ui-dir dir]` | Runs `/api/v1`, the event stream `/api/v1/stream`, MCP over HTTP at `/mcp`, and the UI; `--hooks-bind` opens an isolated listener serving only `/api/v1/hooks/{repo}` and `/api/v1/health` |
 | `drover mcp` | Runs the MCP server over stdio ([MCP](mcp.md)) |
-| `drover key create <name> [--read-only]` | Creates a Bearer agent key for `/mcp`; it is printed once and only its sha256 is stored. With `--read-only` it can [list and read only](mcp.md#read-only-keys) |
+| `drover key create <name> [--read-only] [--answers <kind,…>]` | Creates a Bearer agent key for `/mcp`; it is printed once and only its sha256 is stored. With `--read-only` it can [list and read only](mcp.md#read-only-keys), and with `--answers` also [answer asks of those kinds](mcp.md#keys-that-may-answer-some-asks) |
 | `drover key ls` | Lists keys |
 | `drover key revoke <name>` | Revokes a key at once |
 
 `serve` binds `127.0.0.1:7780` unless `--bind` or `bind` in the config says otherwise. It ticks the drive every
 `--drive-secs` (default 30, `0` turns the timer off) and also as soon as something happens
 ([configuration](configuration.md#event-driven-drive)). `--ui-dir` (or `ui_dir` in the config) serves a
-[drover-ui](https://github.com/jirathip-dev/drover-ui) build; without one, a small embedded page is served.
+[drover-ui](https://github.com/jirathip-dev/drover-ui) build; without one, a small embedded page is served. To open it
+under a host name, list that name in [`allowed_hosts`](configuration.md#host-names-of-the-server).
 
 ## Services and self-update
 
@@ -145,6 +147,9 @@ On macOS the jobs are LaunchAgent plists, on Linux `systemctl --user` units. `de
 `drover serve`, kept alive and logging to `serve.log` beside the state DB. `dev.drover.backup` runs
 `drover backup stream` when `[backup]` is set. A job file with other contents is kept unless you pass `--force`.
 
+launchd lets a job hold only 256 files open. `drover serve` raises that to 10,240 when it starts, or to the most the host
+allows, and its checks and lanes get the same limit. The job file does not set it, so `--force` does not lose it.
+
 GitHub `ci` compares a staging push with the previous tip from the push event, including every
 commit delivered together. A missing, unrelated or empty range runs the full regular checks, as
 does every main push. Pull requests use their base, head and body. The Actions summary names the
@@ -156,8 +161,9 @@ After `ci` passes on a push, `.github/workflows/release.yml` publishes `drover-a
 files as a [milestone release](../CONTRIBUTING.md#milestone-releases), which `self-update` ignores.
 
 The macOS binary in `build-<sha7>` and `v0.x.y` releases is signed with the owner's Developer ID certificate (identifier
-`drover`, hardened runtime) and notarized by Apple before `SHA256SUMS` is made. If either step fails, nothing is
-published. Prereleases from `staging` are not signed this way: they carry only the linker's ad-hoc signature.
+`drover`, hardened runtime) and notarized by Apple before `SHA256SUMS` is made, in a job that does not build or start it.
+Both binaries must then start and name the release's commit. If any of this fails, nothing is published. Prereleases
+from `staging` are not signed this way: they carry only the linker's ad-hoc signature.
 [Contributing](../CONTRIBUTING.md#signing-the-macos-binary) lists the secrets and how to check a download.
 
 `drover self-update`:
@@ -218,7 +224,9 @@ workflow file, never the name the run gives itself.
 `drover promote REPO` reads the local Anvil forge and GitHub Actions. It reports the latest fully
 green first-parent staging commit ahead of main, the count of newer commits waiting, and check
 states and run IDs for the requested SHA (default staging tip). A red tip leaves an older green
-candidate available. Review failed run IDs with mirror-watch. No queue drain is needed.
+candidate available. Review failed run IDs with mirror-watch. No queue drain is needed. A `failed` check has a
+`reason` when GitHub had no machine for one of its jobs and no other job failed. The run still does not count: rerun
+its failed jobs on GitHub.
 
 Install the matching Anvil protection hook first. The trusted operator opts in by placing
 `promotion.json` inside the bare repo. This also enables the Anvil main guard. Example policy

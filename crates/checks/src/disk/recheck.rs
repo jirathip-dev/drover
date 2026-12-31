@@ -1,6 +1,6 @@
 use super::evict::{Candidate, Eviction, Trash, Verdict};
 use super::usage::has_recent_mtime;
-use super::{real_dir, Inventory};
+use super::{elsewhere, real_dir, scratch, Inventory, Live};
 use crate::config::Config;
 use crate::db::StoreAccess;
 use crate::process::path_eq_or_inside;
@@ -12,10 +12,10 @@ use std::time::SystemTime;
 const ACTIVE_GRACE_SECS: u64 = 3600;
 
 /// Check one candidate again, right before it goes, and move it into `trash` when nothing uses it.
-pub fn evict(
+pub fn evict<L: Into<Live>>(
     cfg: &Config,
     store: StoreAccess<'_>,
-    lanes: impl FnOnce() -> Option<Vec<PathBuf>>,
+    lanes: impl FnOnce() -> Option<L>,
     candidate: &Candidate,
     trash: &mut Trash,
 ) -> Result<Verdict> {
@@ -35,18 +35,17 @@ pub fn evict(
         return Ok(Verdict::held("live lanes or checks could not be listed"));
     };
     let inventory = Inventory::load(cfg, store, paths)?;
+    if *kind == Eviction::Elsewhere {
+        let unfit = elsewhere::unfit(candidate, &inventory);
+        return Ok(unfit.unwrap_or_else(|| elsewhere::discard(candidate, trash)));
+    }
+    if matches!(kind, Eviction::Scratch(_)) {
+        return Ok(scratch::evict(candidate, &inventory, trash));
+    }
     if inventory.in_use(path, name) {
         return Ok(Verdict::InUse);
     }
     let hold = match kind {
-        Eviction::Har(n) => {
-            let owner = format!("issue-{n}");
-            let wt = root.join(&owner);
-            if wt.try_exists()? || inventory.in_use(&wt, &owner) {
-                return Ok(Verdict::InUse);
-            }
-            None
-        }
         Eviction::Subagent => {
             if claude_worktree_is_live(root, base, path, &inventory.protected, SystemTime::now()) {
                 return Ok(Verdict::InUse);
@@ -57,13 +56,14 @@ pub fn evict(
         Eviction::Budget | Eviction::Job | Eviction::Orphan(_) => inventory.hold(base, path),
         Eviction::Merged(_) => inventory.merged_hold(base, path),
         Eviction::Output(_) => inventory.output_hold(base, path),
+        Eviction::Elsewhere | Eviction::Scratch(_) => return unknown(),
     };
     let merged = inventory.is_merged(path);
     let hold = hold.or_else(|| merged.then(|| super::merged::busy(path))?.map(Into::into));
     Ok(hold.map_or_else(|| candidate.discard_owned(merged, trash), Verdict::Held))
 }
 
-/// Remove a finished checkout and its captures while holding its Cargo locks. The error says why it was kept.
+/// Remove a finished checkout while holding its Cargo locks. The error says why it was kept.
 pub fn remove_checkout(base: &Path, wt: &Path, merged: bool) -> Result<(), &'static str> {
     if let Some(why) = merged.then(|| super::merged::busy(wt)).flatten() {
         return Err(why);
@@ -74,9 +74,6 @@ pub fn remove_checkout(base: &Path, wt: &Path, merged: bool) -> Result<(), &'sta
     }
     if wt.exists() {
         drop(std::fs::remove_dir_all(wt));
-    }
-    if let Some(har) = super::evict::har_sibling(wt) {
-        drop(std::fs::remove_dir_all(har));
     }
     prune_git_worktrees(base);
     if wt.exists() {

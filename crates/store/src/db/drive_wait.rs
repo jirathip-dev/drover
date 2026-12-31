@@ -1,15 +1,20 @@
 use crate::db::Store;
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
-use crate::model::rounds::ReviewRounds;
-use crate::model::{MergeTurn, QueueEntry, WorkflowState};
+use crate::model::rounds::{FixRound, ReviewRounds};
+use crate::model::{IssueStage, MergeTurn, QueueEntry, WorkflowState};
 use anyhow::Result;
+
+const LEFT: &str = "issue left the queue";
+const CHANGED: &str = "queue entry changed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedPrState {
     pub pr_number: Option<u64>,
     pub pr_head_branch: Option<String>,
     pub head_sha: Option<String>,
+    stage: IssueStage,
     merge_turn: Option<MergeTurn>,
+    fix: Option<FixRound>,
 }
 
 impl ExpectedPrState {
@@ -18,7 +23,9 @@ impl ExpectedPrState {
             pr_number: entry.pr_number,
             pr_head_branch: entry.workflow.pr_head_branch.clone(),
             head_sha: entry.head_sha.clone(),
+            stage: entry.stage,
             merge_turn: entry.workflow.merge_turn,
+            fix: entry.workflow.review_rounds.fix.clone(),
         }
     }
 
@@ -28,10 +35,17 @@ impl ExpectedPrState {
             && self.head_sha == fresh.head_sha
     }
 
+    pub(super) fn allows_spawn(&self, fresh: &QueueEntry) -> bool {
+        self.matches(fresh) && self.fix == fresh.workflow.review_rounds.fix
+    }
+
     pub(super) fn workflow_to_save(&self, fresh: &WorkflowState, entry: &WorkflowState) -> WorkflowState {
         let mut saved = entry.clone();
         if fresh.merge_turn.is_none() && saved.merge_turn == self.merge_turn {
             saved.merge_turn = None;
+        }
+        if fresh.review_rounds.fix.is_none() && saved.review_rounds.fix == self.fix {
+            saved.review_rounds.fix = None;
         }
         saved
     }
@@ -63,6 +77,75 @@ impl Store {
             }
             save(s, entry).map(Some)
         })
+    }
+
+    /// Save the lane errors and the waiting reason of `entry`, with one event if `event` is set. `false` if its stage, lane or PR changed.
+    pub fn queue_save_lane_error(
+        &self,
+        entry: &QueueEntry,
+        expected: &ExpectedPrState,
+        event: Option<&serde_json::Value>,
+        actor: &str,
+    ) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            let fresh = s.queue_get(&entry.repo, entry.issue)?;
+            let same = |f: &QueueEntry| f.stage == expected.stage && f.lane == entry.lane && expected.matches(f);
+            let Some(mut fresh) = fresh.filter(same) else {
+                return Ok(false);
+            };
+            fresh.workflow.lane_errors.clone_from(&entry.workflow.lane_errors);
+            if !fresh.is_claimed_at(Self::now_ts()) {
+                fresh.waiting.clone_from(&entry.waiting);
+            }
+            fresh.updated_at = entry.updated_at;
+            s.queue_upsert(&fresh)?;
+            if let Some(data) = event {
+                s.append_event(&entry.repo, Some(entry.issue), "drive-error", actor, data)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Save what the check of an entry in `round` ended with, and leave a claim made meanwhile in place. Gives the reason if it cannot be saved.
+    pub fn queue_end_check(
+        &self,
+        (repo, issue, round): (&str, u64, u32),
+        expected: &ExpectedPrState,
+        end: impl FnOnce(&mut QueueEntry),
+    ) -> Result<Option<&'static str>> {
+        self.in_immediate_tx(|s| {
+            if let Some(why) = s.queue_check_refusal((repo, issue, round), expected)? {
+                return Ok(Some(why));
+            }
+            let Some(fresh) = s.queue_get(repo, issue)? else {
+                return Ok(Some(LEFT));
+            };
+            let mut entry = fresh.clone();
+            end(&mut entry);
+            entry.claimed_by.clone_from(&fresh.claimed_by);
+            entry.claimed_until = fresh.claimed_until;
+            if fresh.is_claimed_at(Self::now_ts()) {
+                entry.waiting.clone_from(&fresh.waiting);
+            }
+            let saved = s.queue_save_drive_in_tx(&fresh, &entry, expected, false)?;
+            Ok((!saved).then_some(CHANGED))
+        })
+    }
+
+    /// Why the result of a check of an entry in `round` cannot be saved now, or `None` if it can.
+    pub fn queue_check_refusal(
+        &self,
+        (repo, issue, round): (&str, u64, u32),
+        expected: &ExpectedPrState,
+    ) -> Result<Option<&'static str>> {
+        let Some(fresh) = self.queue_get(repo, issue)? else {
+            return Ok(Some(LEFT));
+        };
+        if fresh.stage == IssueStage::Parked {
+            return Ok(Some("issue is parked"));
+        }
+        let waits = fresh.stage == IssueStage::Checking && fresh.lane.is_none() && fresh.round == round;
+        Ok((!waits || !expected.matches(&fresh)).then_some(CHANGED))
     }
 
     pub(super) fn end_merge_turn(&self, repo: &str, issue: Option<u64>) -> Result<()> {
@@ -163,6 +246,56 @@ mod tests {
         entry.workflow.merge_turn = taken;
         assert!(store.queue_save_drive_expected(&entry, &expected)?);
         assert_eq!(queued(&store)?.workflow.merge_turn, taken);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_148_a_save_from_before_a_claim_does_not_bring_the_interrupted_fix_back() -> Result<()> {
+        let store = Store::open_memory()?;
+        let mut loaded = queue_entry("demo", 1, 1, IssueStage::Fix);
+        loaded.start_round(1, "aaa", "checks failed");
+        store.queue_upsert(&loaded)?;
+        store.queue_claim_with_event("demo", 1, None, None, "alice", None, true, None, "t")?;
+        store.queue_unclaim_with_event("demo", 1, None, true, false, "t")?;
+        loaded.interrupt_fix();
+        assert!(store.queue_save_drive(&loaded)?);
+        assert_eq!(queued(&store)?.interrupted_fix("aaa"), None);
+
+        let expected = ExpectedPrState::from_entry(&queued(&store)?);
+        loaded.start_round(2, "aaa", "review failed");
+        assert!(store.queue_save_drive_expected(&loaded, &expected)?);
+        assert_eq!(queued(&store)?.workflow.review_rounds, loaded.workflow.review_rounds);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_529_the_end_of_a_check_is_saved_only_while_the_entry_waits_for_it() -> Result<()> {
+        type Change = fn(&mut QueueEntry);
+        let changes: [(Option<&str>, Change); 6] = [
+            (None, |_| ()),
+            (Some("queue entry changed"), |e| e.stage = IssueStage::Fix),
+            (Some("queue entry changed"), |e| e.lane = Some("rev".into())),
+            (Some("queue entry changed"), |e| e.round += 1),
+            (Some("queue entry changed"), |e| e.head_sha = Some("new".into())),
+            (Some("issue is parked"), |e| e.stage = IssueStage::Parked),
+        ];
+        for (refused, change) in changes {
+            let store = Store::open_memory()?;
+            let checked = queue_entry("demo", 1, 1, IssueStage::Checking);
+            let expected = ExpectedPrState::from_entry(&checked);
+            let end = |s: &Store| {
+                s.queue_end_check(("demo", 1, checked.round), &expected, |e| {
+                    e.waiting = Some("checks failed".into());
+                })
+            };
+            assert_eq!(end(&store)?, Some("issue left the queue"));
+            let mut now = checked.clone();
+            change(&mut now);
+            store.queue_upsert(&now)?;
+            let before = queued(&store)?;
+            assert_eq!(end(&store)?, refused);
+            assert_eq!(queued(&store)? == before, refused.is_some());
+        }
         Ok(())
     }
 

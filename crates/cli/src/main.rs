@@ -5,7 +5,11 @@
 )]
 
 mod backup;
+mod heavy;
+mod held;
+mod key;
 mod promote;
+mod serve;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use drover_core::config::{Config, ProviderKind, RepoConfig};
@@ -75,6 +79,8 @@ enum Cmd {
         #[command(subcommand)]
         sub: HeavyCmd,
     },
+    #[command(about = "Run a repo's full check once no other full check runs on this host")]
+    FullCheck(heavy::FullCheck),
     #[command(about = "Inspect tested staging snapshots or explicitly request validation or prepare owner review")]
     Promote(promote::Args),
     #[command(about = "Initialize config file if it does not exist")]
@@ -145,6 +151,8 @@ enum Cmd {
         #[command(subcommand)]
         sub: AsksCmd,
     },
+    #[command(about = "Read what Drover kept off a tracker: list the texts, or show one of them whole")]
+    Held(held::Args),
     #[command(
         about = "Record an inbound signal (Beacon Signals Hub): deduped issue + crash auto-queue or warning owner-ask"
     )]
@@ -351,7 +359,7 @@ enum Cmd {
     #[command(about = "Manage revocable Bearer agent keys for Streamable HTTP /mcp")]
     Key {
         #[command(subcommand)]
-        sub: KeyCmd,
+        sub: key::KeyCmd,
     },
 }
 
@@ -449,7 +457,7 @@ enum TriageCmd {
         #[arg(long)]
         line: String,
     },
-    #[command(about = "Gather stray `follow-up …` issues into the follow-ups digest")]
+    #[command(about = "Gather stray `follow-up: …` issues into the follow-ups digest")]
     Gather { repo: String },
     #[command(
         about = "File one issue for 2 to 6 small open issues, so they are built, checked, reviewed and merged once"
@@ -586,28 +594,6 @@ enum RatchetCmd {
         #[arg(help = "Optional ad-hoc checkout directory to scan (does not record a `setup-scanned` event)")]
         #[arg(long)]
         dir: Option<PathBuf>,
-    },
-    #[command(about = "Scrub and analyze HAR captures in a directory (deletes raw HARs; optionally files repro bugs)")]
-    Har {
-        #[arg(help = "Configured repository name")]
-        repo: String,
-        #[arg(help = "Directory containing `<screen>.har` files")]
-        #[arg(long)]
-        dir: PathBuf,
-        #[arg(help = "Slow request threshold in milliseconds (default: 800)")]
-        #[arg(long)]
-        slow_ms: Option<u64>,
-        #[arg(help = "Allowed host(s) for unknown-host checks (may be repeated)")]
-        #[arg(long)]
-        allow_host: Vec<String>,
-        #[arg(
-            help = "File unsafe/N+1/unbounded findings as deduped `--repro` bugs on `repo` (security findings are held locally on public GitHub trackers)"
-        )]
-        #[arg(long)]
-        file: bool,
-        #[arg(help = "Delete scrubbed `.har` files instead of keeping redacted copies on disk")]
-        #[arg(long)]
-        delete_after: bool,
     },
 }
 
@@ -856,22 +842,6 @@ enum AsksCmd {
     Answer {
         id: String,
         choice: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum KeyCmd {
-    Create {
-        name: String,
-        #[arg(
-            long,
-            help = "The key can list and read, and is refused by every tool that changes something"
-        )]
-        read_only: bool,
-    },
-    Ls,
-    Revoke {
-        name: String,
     },
 }
 
@@ -1581,21 +1551,6 @@ fn open_service(config: Option<PathBuf>) -> Result<DroverService> {
     DroverService::open_with_path(cfg, Some(cfg_path))
 }
 
-fn warn_heavy_bypass(bypass: &[String]) {
-    for reason in bypass {
-        eprintln!("warning: heavy_commands is on but lane limits stay in effect: {reason}");
-    }
-}
-
-fn print_heavy_status(heavy: drover_core::heavy::HeavySlots, bind: &str) -> Result<()> {
-    let report = drover_core::heavy::report::StatusReport::compare(heavy, bind);
-    warn_heavy_bypass(&report.heavy.bypass);
-    for difference in &report.mismatch {
-        eprintln!("warning: {difference} (a service keeps the config it started with; restart it to apply the file)");
-    }
-    print_json(&report)
-}
-
 fn run_status_cmd(svc: &DroverService, json: bool) -> Result<()> {
     emit(json, &svc.status()?, |snap| {
         for r in &snap.repos {
@@ -1619,9 +1574,9 @@ fn run_status_cmd(svc: &DroverService, json: bool) -> Result<()> {
                 r.name,
                 r.provider,
                 r.slug,
-                r.in_flight,
-                r.effective_cap,
-                if r.recovery_active { "(rec)" } else { "" },
+                r.limit.in_flight,
+                r.limit.effective_cap,
+                r.limit.recovery_tag(),
                 r.queued,
                 r.open_asks
             );
@@ -1743,7 +1698,7 @@ fn execute_fast_cmd(cmd: FastCmd) -> Result<()> {
         FastCmd::Status { config, json } => run_status_cmd(&open_service(config)?, json),
         FastCmd::Drive { config, repo } => {
             let svc = open_service(config)?;
-            warn_heavy_bypass(&svc.config_snapshot()?.heavy_bypass);
+            heavy::warn_bypass(&svc.config_snapshot()?.heavy_bypass);
             print_json(&svc.drive_now(repo.as_deref(), "cli")?)
         }
         FastCmd::QueueLs {
@@ -1787,22 +1742,6 @@ enum TrustCmd {
 
 #[cold]
 #[inline(never)]
-fn run_serve(
-    svc: Arc<DroverService>,
-    addr: &str,
-    hooks_bind: Option<&str>,
-    drive_secs: u64,
-    ui_dir: Option<PathBuf>,
-) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("starting tokio runtime for `drover serve`")?;
-    rt.block_on(drover_server::serve_with_hooks(
-        svc, addr, hooks_bind, drive_secs, ui_dir,
-    ))
-}
-
 fn run_workflow(page: Option<&std::path::Path>) -> Result<()> {
     if let Some(path) = page {
         let text = std::fs::read_to_string(path)?;
@@ -1815,7 +1754,7 @@ fn run_workflow(page: Option<&std::path::Path>) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    drover_core::heavy::commands::run_shim()?;
+    drover_core::heavy::commands::run_shim(heavy::send)?;
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd) = parse_fast_path(&raw_args) {
         return execute_fast_cmd(cmd);
@@ -1912,7 +1851,7 @@ fn main() -> Result<()> {
     let (bind_default, ui_dir_default) = (cfg.bind.clone(), cfg.ui_dir.clone());
     match cli.cmd {
         Cmd::Heavy { sub: HeavyCmd::Status } if cfg.command_mode() => {
-            return print_heavy_status(drover_core::heavy::HeavySlots::snapshot(&cfg)?, &cfg.bind);
+            return heavy::print_status(drover_core::heavy::HeavySlots::snapshot(&cfg)?, &cfg.bind);
         }
         Cmd::Heavy {
             sub: HeavyCmd::Run {
@@ -1924,6 +1863,7 @@ fn main() -> Result<()> {
             return drover_core::heavy::commands::run(&cfg, &repo, &command, std::time::Duration::from_secs(wait_secs));
         }
         Cmd::Promote(args) => return promote::run(&cfg, &args),
+        Cmd::FullCheck(args) => std::process::exit(heavy::full_check(&cfg, &args)?),
         Cmd::SelfUpdate {
             dry_run,
             channel,
@@ -2089,6 +2029,7 @@ fn main() -> Result<()> {
                 print_json(&svc.answer_ask(&id, &choice, "cli")?)?;
             }
         },
+        Cmd::Held(args) => held::run(&svc, &args, json)?,
         Cmd::Signal {
             repo,
             source,
@@ -2165,7 +2106,7 @@ fn main() -> Result<()> {
         } => emit(json, &svc.amend(&repo, issue, &text, replace, "cli")?, |rep| {
             let lane = match (&rep.lane_notified, &rep.lane_error) {
                 (Some(l), _) => format!("; sent to lane {l}"),
-                (None, Some(e)) => format!("; sending to its lane failed: {e}"),
+                (None, Some(e)) => format!("; NOT sent to its running lane, only saved for the next one: {e}"),
                 (None, None) => String::new(),
             };
             println!("{repo} #{issue}: amended{lane}");
@@ -2373,25 +2314,6 @@ fn main() -> Result<()> {
             RatchetCmd::Setup { repo, scan, items, dir } => {
                 handle_ratchet_setup(&svc, repo.as_deref(), scan, items, dir.as_deref(), json)?;
             }
-            RatchetCmd::Har {
-                repo,
-                dir,
-                slow_ms,
-                allow_host,
-                file,
-                delete_after,
-            } => handle_ratchet_har(
-                &svc,
-                &HarCliOpts {
-                    repo,
-                    dir,
-                    slow_ms,
-                    allow_host,
-                    file,
-                    delete_after,
-                },
-                json,
-            )?,
         },
         Cmd::Setup { sub } => handle_setup_cmd(&svc, sub, json)?,
         Cmd::Jobs { sub } => match sub {
@@ -2419,8 +2341,8 @@ fn main() -> Result<()> {
             ui_dir,
         } => {
             let addr = bind.unwrap_or(bind_default);
-            warn_heavy_bypass(&svc.config_snapshot()?.heavy_bypass);
-            run_serve(svc, &addr, hooks_bind.as_deref(), drive_secs, ui_dir.or(ui_dir_default))?;
+            heavy::warn_bypass(&svc.config_snapshot()?.heavy_bypass);
+            serve::run(svc, &addr, hooks_bind.as_deref(), drive_secs, ui_dir.or(ui_dir_default))?;
         }
         Cmd::Move {
             repo,
@@ -2514,25 +2436,14 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Mcp => drover_server::mcp::serve_stdio(&svc)?,
-        Cmd::Key { sub } => match sub {
-            KeyCmd::Create { name, read_only } => println!("{}", svc.create_agent_key(&name, read_only)?),
-            KeyCmd::Ls => emit(json, &svc.list_agent_keys()?, |keys| {
-                for k in keys {
-                    let access = if k.read_only { "read-only" } else { "full" };
-                    println!(
-                        "{:<20} created={} revoked={:?} access={access}",
-                        k.name, k.created_at, k.revoked_at
-                    );
-                }
-            })?,
-            KeyCmd::Revoke { name } => println!("revoked={}", svc.revoke_agent_key(&name)?),
-        },
-        Cmd::Heavy { sub: HeavyCmd::Status } => print_heavy_status(svc.status()?.heavy, &bind_default)?,
+        Cmd::Key { sub } => key::run(sub, &svc, json)?,
+        Cmd::Heavy { sub: HeavyCmd::Status } => heavy::print_status(svc.status()?.heavy, &bind_default)?,
         Cmd::Init
         | Cmd::Heavy {
             sub: HeavyCmd::Run { .. },
         }
         | Cmd::Promote(_)
+        | Cmd::FullCheck(_)
         | Cmd::Attach { .. }
         | Cmd::Lessons { .. }
         | Cmd::Bench { .. }
@@ -2627,106 +2538,11 @@ fn print_setup_snapshot(snap: &drover_core::setup_scan::SetupSnapshot, json: boo
     })
 }
 
-struct HarCliOpts {
-    repo: String,
-    dir: PathBuf,
-    slow_ms: Option<u64>,
-    allow_host: Vec<String>,
-    file: bool,
-    delete_after: bool,
-}
-
-struct HarCliOutput {
-    report: drover_core::har::HarReport,
-    filed: Vec<drover_core::har::FiledFinding>,
-    slow_ms: u64,
-}
-
-impl HarCliOutput {
-    fn to_json_value(&self) -> serde_json::Value {
-        serde_json::json!({ "report": &self.report, "filed": &self.filed })
-    }
-}
-
-fn run_ratchet_har(svc: &DroverService, opts: &HarCliOpts) -> Result<HarCliOutput> {
-    let cfg_snap = svc.config_snapshot()?;
-    let _ = cfg_snap.repo(&opts.repo)?;
-    let meta = std::fs::metadata(&opts.dir).with_context(|| format!("invalid --dir `{}`", opts.dir.display()))?;
-    if !meta.is_dir() {
-        anyhow::bail!("--dir `{}` is not a directory", opts.dir.display());
-    }
-    let scrubbed = drover_core::har::scrub_dir(&opts.dir, !opts.delete_after)?;
-    let mut cfg = drover_core::har::AnalysisConfig::default();
-    if let Some(ms) = opts.slow_ms {
-        cfg.slow_ms = ms;
-    }
-    if !opts.allow_host.is_empty() {
-        cfg.allow_hosts.clone_from(&opts.allow_host);
-    }
-    let report = drover_core::har::analyze(&scrubbed, &cfg);
-    let filed = if opts.file && !report.findings.is_empty() {
-        let paired: Vec<_> = report.findings.iter().cloned().map(|f| (f, None)).collect();
-        drover_core::har::file_findings(svc, &opts.repo, &paired, "cli")?
-    } else {
-        Vec::new()
-    };
-    Ok(HarCliOutput {
-        report,
-        filed,
-        slow_ms: cfg.slow_ms,
-    })
-}
-
-fn handle_ratchet_har(svc: &DroverService, opts: &HarCliOpts, json: bool) -> Result<()> {
-    let out = run_ratchet_har(svc, opts)?;
-    emit(json, &out.to_json_value(), |_| {
-        print_har_report(&out.report, out.slow_ms, &out.filed);
-    })
-}
-
-fn print_har_report(report: &drover_core::har::HarReport, slow_ms: u64, filed: &[drover_core::har::FiledFinding]) {
-    println!(
-        "HAR summary: {} requests, {} bytes, {} dupes, {} slow (>{slow_ms}ms), max waterfall {}ms",
-        report.requests, report.bytes, report.dupes, report.slow, report.max_waterfall_ms
-    );
-    for s in &report.screens {
-        println!(
-            "  screen `{}`: {} reqs, {} bytes, {} dupes, {} slow, waterfall {}ms",
-            s.screen, s.requests, s.bytes, s.dupes, s.slow, s.waterfall_ms
-        );
-        for ep in &s.slowest_endpoints {
-            println!(
-                "    slowest: {} {}{} ({:.0}ms, {} bytes, status {})",
-                ep.method, ep.host, ep.path, ep.time_ms, ep.bytes, ep.status
-            );
-        }
-    }
-    for b in &report.budget_breaches {
-        println!("  budget breach: {}", b.detail);
-    }
-    for f in &report.findings {
-        println!(
-            "  finding [{}]: {} ({}{}, screen `{}`)",
-            f.class().as_str(),
-            f.kind.summary(),
-            f.host,
-            f.path,
-            f.screen
-        );
-    }
-    for f in filed {
-        if f.held_public {
-            println!("  held (public tracker): {} on `{}`", f.kind, f.screen);
-        } else if let Some(issue) = f.issue {
-            let tag = if f.deduped { "deduped" } else { "filed" };
-            println!("  {tag} #{issue}: {} on `{}`", f.kind, f.screen);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{parse_fast_path, BenchCmd, Cli, CliSignalSeverity, Cmd, HeavyCmd, PrsCmd, RatchetCmd, SetupCmd};
+    mod signal_args;
+
+    use super::{parse_fast_path, BenchCmd, Cli, Cmd, HeavyCmd, PrsCmd, RatchetCmd, SetupCmd};
     use clap::{CommandFactory, Parser};
 
     #[test]
@@ -2794,310 +2610,6 @@ mod tests {
             Some(Cmd::Ratchet {
                 sub: RatchetCmd::Invariants { kind, .. }
             }) if kind == drover_core::ratchet::invariants::DEFAULT_KIND
-        ));
-    }
-
-    #[test]
-    fn ratchet_har_cli_parse() {
-        let parsed = Cli::try_parse_from([
-            "drover",
-            "ratchet",
-            "har",
-            "demo",
-            "--dir",
-            "/tmp/hars",
-            "--slow-ms",
-            "300",
-            "--allow-host",
-            "app.example",
-            "--file",
-        ])
-        .ok()
-        .map(|c| c.cmd);
-        assert!(matches!(
-            &parsed,
-            Some(Cmd::Ratchet {
-                sub: RatchetCmd::Har {
-                    repo,
-                    dir,
-                    slow_ms: Some(300),
-                    allow_host,
-                    file: true,
-                    delete_after: false,
-                }
-            }) if repo == "demo" && dir == std::path::Path::new("/tmp/hars") && allow_host == &["app.example"]
-        ));
-    }
-
-    #[test]
-    fn ratchet_har_help_mentions_public_tracker_policy_and_default_slow_ms() -> anyhow::Result<()> {
-        let cmd = Cli::command();
-        let mut har_cmd = cmd
-            .get_subcommands()
-            .find(|c| c.get_name() == "ratchet")
-            .and_then(|c| c.get_subcommands().find(|s| s.get_name() == "har"))
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing `drover ratchet har` subcommand"))?;
-        let help = har_cmd.render_long_help().to_string();
-        assert!(
-            help.contains("security findings are held locally on public GitHub trackers"),
-            "help text must mention public GitHub tracker policy:\n{help}"
-        );
-        let default_slow = drover_core::har::AnalysisConfig::default().slow_ms;
-        assert!(
-            help.contains(&format!("default: {default_slow}")),
-            "help text must match AnalysisConfig::default().slow_ms ({default_slow}):\n{help}"
-        );
-        Ok(())
-    }
-
-    const RAW_HAR_WITH_SECRET: &str = r#"{"log":{"entries":[{"startedDateTime":"2026-01-01T00:00:00.000Z","time":100.0,"request":{"method":"GET","url":"https://app.example/api","headers":[{"name":"Authorization","value":"Bearer supersecret99"}],"queryString":[],"cookies":[]},"response":{"status":200,"headers":[],"cookies":[],"content":{"size":2,"mimeType":"application/json","text":"{}"}}}]}}"#;
-
-    struct HarFixture {
-        root: std::path::PathBuf,
-        har_dir: std::path::PathBuf,
-        har_file: std::path::PathBuf,
-        svc: super::DroverService,
-    }
-
-    impl Drop for HarFixture {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.root));
-        }
-    }
-
-    fn setup_har_fixture(name: &str) -> anyhow::Result<HarFixture> {
-        let root = std::env::temp_dir().join(format!("drover-cli-har-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        let har_dir = root.join("hars");
-        std::fs::create_dir_all(&har_dir)?;
-        let har_file = har_dir.join("home.har");
-        std::fs::write(&har_file, RAW_HAR_WITH_SECRET)?;
-        let mut cfg = super::Config {
-            state_db: root.join("state.db"),
-            ..super::Config::default()
-        };
-        cfg.repo.insert("demo".into(), super::RepoConfig::default());
-        Ok(HarFixture {
-            root,
-            har_dir,
-            har_file,
-            svc: super::DroverService::open(cfg)?,
-        })
-    }
-
-    fn har_opts(repo: &str, dir: std::path::PathBuf, allow_host: Vec<String>, delete_after: bool) -> super::HarCliOpts {
-        super::HarCliOpts {
-            repo: repo.into(),
-            dir,
-            slow_ms: None,
-            allow_host,
-            file: false,
-            delete_after,
-        }
-    }
-
-    #[test]
-    fn ratchet_har_validates_repo_and_dir_before_scrubbing() -> anyhow::Result<()> {
-        let fx = setup_har_fixture("val")?;
-
-        let bad_repo = super::handle_ratchet_har(
-            &fx.svc,
-            &har_opts("unknown-repo", fx.har_dir.clone(), Vec::new(), true),
-            true,
-        );
-        assert!(bad_repo.is_err(), "unknown repo must be rejected");
-        assert_eq!(
-            std::fs::read_to_string(&fx.har_file)?,
-            RAW_HAR_WITH_SECRET,
-            "raw HAR must not be scrubbed/deleted when repo is invalid"
-        );
-
-        let missing_dir = super::handle_ratchet_har(
-            &fx.svc,
-            &har_opts("demo", fx.root.join("does-not-exist"), Vec::new(), false),
-            true,
-        );
-        assert!(missing_dir.is_err(), "missing --dir must be rejected");
-
-        let file_as_dir =
-            super::handle_ratchet_har(&fx.svc, &har_opts("demo", fx.har_file.clone(), Vec::new(), true), true);
-        assert!(file_as_dir.is_err(), "non-directory --dir must be rejected");
-        assert_eq!(
-            std::fs::read_to_string(&fx.har_file)?,
-            RAW_HAR_WITH_SECRET,
-            "file passed to --dir must not be mutated"
-        );
-
-        let valid = har_opts("demo", fx.har_dir.clone(), vec!["app.example".into()], false);
-        super::handle_ratchet_har(&fx.svc, &valid, true)?;
-        let scrubbed = std::fs::read_to_string(&fx.har_file)?;
-        assert!(!scrubbed.contains("supersecret99"), "secret must be scrubbed");
-        assert!(
-            scrubbed.contains("<redacted>"),
-            "scrubbed HAR should remain with redaction marker"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn ratchet_har_scrubs_multipart_and_rejects_malformed_hars_safely() -> anyhow::Result<()> {
-        let fx = setup_har_fixture("edges")?;
-        std::fs::write(
-            &fx.har_file,
-            r#"{"log":{"entries":[{"request":{"method":"POST","url":"https://user:password@app.example/?token=canary","postData":{"mimeType":"multipart/form-data; boundary=xyz","text":"--xyz\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nCanaryPass42\r\n--xyz--\r\n"}},"response":{"status":200}}]}}"#,
-        )?;
-        super::handle_ratchet_har(&fx.svc, &har_opts("demo", fx.har_dir.clone(), Vec::new(), false), true)?;
-        let retained = std::fs::read_to_string(&fx.har_file)?;
-        assert!(!retained.contains("CanaryPass42"), "{retained}");
-        assert!(!retained.contains("user:password"), "{retained}");
-        assert!(retained.contains("https://<redacted>@app.example/"), "{retained}");
-
-        for bad in [
-            r#"{"log":{"entries":[{"request":{"cookies":"session=CanarySensitive42","method":"POST","url":"https://app.example/"},"response":{"status":200}}]}}"#,
-            r#"{"log":{}}"#,
-        ] {
-            std::fs::write(&fx.har_file, bad)?;
-            let err =
-                super::handle_ratchet_har(&fx.svc, &har_opts("demo", fx.har_dir.clone(), Vec::new(), false), true)
-                    .err()
-                    .ok_or_else(|| anyhow::anyhow!("malformed HAR must fail"))?;
-            let rendered = format!("{err:#}");
-            assert!(!fx.har_file.exists(), "raw malformed HAR must be deleted");
-            assert!(
-                !rendered.contains("CanarySensitive42"),
-                "error leaked secret: {rendered}"
-            );
-        }
-        Ok(())
-    }
-
-    const RAW_HAR_JSON_KEYS_AND_TUPLES: &str = r#"{
-        "log": {
-            "entries": [{
-                "request": {
-                    "method": "POST",
-                    "url": "https://app.example/batch?token=urlCanaryTok1",
-                    "headers": [],
-                    "queryString": [{"name": "token", "value": "urlCanaryTok1"}],
-                    "cookies": [],
-                    "postData": {
-                        "mimeType": "application/json",
-                        "text": "{\"https://app.example/cb?token=keyCanaryTok2&page=1\":{\"status\":200},\"https://keyCanaryUser:keyCanaryPass@app.example/items\":{\"keep\":\"benign-json-val\"},\"headers\":[[\"Authorization\",\"Bearer tupleCanaryBearer3\"],[\"X-Api-Key\",\"tupleCanaryApiKey4\"],[\"Cookie\",\"sid=tupleCanaryCookie5\"],[\"password\",\"tupleCanaryPass6\"],[\"X-Request-Id\",\"req-keep-42\"]]}"
-                    }
-                },
-                "response": {
-                    "status": 200,
-                    "headers": [],
-                    "cookies": [],
-                    "content": {
-                        "size": 64,
-                        "mimeType": "application/json",
-                        "text": "{\"https://respCanaryUser:respCanaryPass@app.example/me?api_key=respKeyCanary7\":\"ok\",\"pairs\":[[\"Authorization\",\"respTupleCanary8\"]]}"
-                    }
-                }
-            }]
-        }
-    }"#;
-
-    #[test]
-    fn ratchet_har_scrubs_json_object_keys_and_credential_tuples_in_retained_har_and_cli_json() -> anyhow::Result<()> {
-        let fx = setup_har_fixture("json-keys-tuples")?;
-        std::fs::write(&fx.har_file, RAW_HAR_JSON_KEYS_AND_TUPLES)?;
-
-        let out = super::run_ratchet_har(&fx.svc, &har_opts("demo", fx.har_dir.clone(), Vec::new(), false))?;
-        assert!(
-            !out.report.findings.is_empty(),
-            "expected finding so CLI JSON output embeds redacted HAR entry"
-        );
-        let retained = std::fs::read_to_string(&fx.har_file)?;
-        let cli_json = serde_json::to_string_pretty(&out.to_json_value())?;
-
-        for (label, text) in [("retained HAR", &retained), ("CLI JSON output", &cli_json)] {
-            for secret in [
-                "urlCanaryTok1",
-                "keyCanaryTok2",
-                "keyCanaryUser:keyCanaryPass",
-                "tupleCanaryBearer3",
-                "tupleCanaryApiKey4",
-                "tupleCanaryCookie5",
-                "tupleCanaryPass6",
-                "respCanaryUser:respCanaryPass",
-                "respKeyCanary7",
-                "respTupleCanary8",
-            ] {
-                assert!(!text.contains(secret), "{label} leaked `{secret}`:\n{text}");
-            }
-            assert!(
-                text.contains("https://app.example/cb?token=<redacted>&page=1"),
-                "{label} missing scrubbed query URL key:\n{text}"
-            );
-            assert!(
-                text.contains("https://<redacted>@app.example/items"),
-                "{label} missing scrubbed userinfo URL key:\n{text}"
-            );
-            assert!(
-                text.contains("benign-json-val"),
-                "{label} dropped benign value:\n{text}"
-            );
-            assert!(text.contains("req-keep-42"), "{label} dropped benign tuple:\n{text}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn signal_cli_parses_beacon_and_queue_flags() {
-        let default = Cli::try_parse_from([
-            "drover",
-            "signal",
-            "demo",
-            "--source",
-            "beacon",
-            "--key",
-            "sig-1",
-            "--text",
-            "High error rate",
-        ])
-        .ok()
-        .map(|c| c.cmd);
-        assert!(matches!(
-            &default,
-            Some(Cmd::Signal {
-                repo,
-                source,
-                key,
-                text,
-                issue: false,
-                queue: false,
-                severity: CliSignalSeverity::Warn,
-            }) if repo == "demo" && source == "beacon" && key == "sig-1" && text == "High error rate"
-        ));
-
-        let crash = Cli::try_parse_from([
-            "drover",
-            "signal",
-            "demo",
-            "--source",
-            "beacon",
-            "--key",
-            "crash-1",
-            "--text",
-            "Worker panic",
-            "--issue",
-            "--queue",
-            "--severity",
-            "crash",
-        ])
-        .ok()
-        .map(|c| c.cmd);
-        assert!(matches!(
-            &crash,
-            Some(Cmd::Signal {
-                issue: true,
-                queue: true,
-                severity: CliSignalSeverity::Crash,
-                ..
-            })
         ));
     }
 

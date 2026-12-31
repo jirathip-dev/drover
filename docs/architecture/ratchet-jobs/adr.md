@@ -3,7 +3,7 @@
 ## Summary
 
 Decision: five weekly built-in jobs (speed-app, speed-build, shrink, bug-tests, invariants), each with a number drover measures itself, A/B in the PR's check, and keeps per fleet in the event log; a job PR that worsens a number never merges, and one that improves nothing merges only as a slice or spike of a filed idea issue it names. Every run aims at the whole goal (100x, half the code, every bug, every invariant): it must name an idea that would reach it alone, biggest ideas are queued first, and a checked PR-body line enforces it. A repo file `.drover/ratchet/<job>.toml` (else drover's built-in recipe for the repo's language) says how to measure; with neither the job skips quietly. Gaps: every feature declares what it needs in one collected folder; a daily `setup` job files each gap once and closes it when fixed; tools add their own gaps through `<tool> setup --json`.
-Slices: S1 ratchet and recipe core, S2 gap registry and `setup` job, S3 Setup screen (design first), S4 speed-app, S5 speed-build, S6 shrink (absorbs prune), S7 bug-tests, S8 invariants, S9 speed-app's network leg (#3214: HAR capture in verify and explore, unsafe requests filed as repro bugs).
+Slices: S1 ratchet and recipe core, S2 gap registry and `setup` job, S3 Setup screen (design first), S4 speed-app, S5 speed-build, S6 shrink (absorbs prune), S7 bug-tests, S8 invariants, S9 speed-app's network leg (#3214: HAR capture in verify and explore, unsafe requests filed as repro bugs). S9 was built and removed again, because no repo used it (#472).
 Open questions: none. The owner accepted (q6844) that src lines gate only shrink's own PRs; a slip is restored by the next run.
 
 ## Question
@@ -94,7 +94,7 @@ The missing recipe also shows on the Setup screen as an *optional* gap, never au
 
 | Job | Number | Folds (none built twice) | Owner card |
 |---|---|---|---|
-| speed-app | each hot path: drive pass, idle-pass memory, status, serve p95; a web repo's network leg (requests, bytes, duplicate and slow calls, from HARs) | #2344, #2345 (bench recipe), #3211's number seeds it; #3214 (network job) is its network leg, S9 | none (unsafe requests: `--repro` bugs, no card) |
+| speed-app | each hot path: drive pass, idle-pass memory, status, serve p95; a web repo's network leg (requests, bytes, duplicate and slow calls, from HARs; removed with #472) | #2344, #2345 (bench recipe), #3211's number seeds it; #3214 (network job) is its network leg, S9 | none (unsafe requests: `--repro` bugs, no card) |
 | speed-build | build, gate and test wall time | #2343 | none |
 | shrink | src lines per language | `prune` job and `roles/prune.md` (pass 1, dead code), #2341 dupes + #2342 consolidate (pass 2, duplicates), simpler rewrites (pass 3) | feature removal proposal |
 | bug-tests | fixed bugs covered (kind: property, regression, seed) | `--repro` playbook (every new fix is already covered), #3011's proptest laws | none |
@@ -103,7 +103,7 @@ The missing recipe also shows on the Setup screen as an *optional* gap, never au
 Wave #2745 is replaced by S1 (its #2340 playbook key) and S4–S6; the orchestrator closes it as superseded when
 the slices are filed.
 
-**speed-app's network leg (#3214, S9).** No separate network job: network cost is app speed, so its numbers are
+**speed-app's network leg (#3214, S9; removed with #472).** No separate network job: network cost is app speed, so its numbers are
 speed-app metrics and its prompt is speed-app's (the aim-high list's "network" is this pass).
 - *Capture:* verify and explore save one HAR per screen they drive into the recipe's HAR folder (`.drover/verify.md`
   names it for verify; the `## Explore` block for explore). The ratchet's A/B does not depend on a lane: the
@@ -226,7 +226,7 @@ itself, so no cross-repo issue is hand-filed.
 - Host changes re-seed speed numbers rather than compare across hosts.
 - `prune` (job, role, `roles/usage/37-prune.md`) goes in S6: the shrink role's pass 1. `drover job <fleet> prune`
   becomes unknown; `[fleet.x.job.prune]` in a fleet.toml is a load error naming `shrink`.
-- Verify and explore gain a HAR folder and the scrub; a HAR is never kept unscrubbed. `network` is not a job name.
+- Verify and explore gain a HAR folder and the scrub; a HAR is never kept unscrubbed (removed with #472). `network` is not a job name.
 - New refusals: `RATCHET_WORSE`, `RATCHET_FLAT`, `RATCHET_LANE`. New events: `ratchet-seeded`, `ratchet-moved`,
   `ratchet-slipped`, `ratchet-filed`, `har-finding`, `job-skipped`, `setup-scanned`, `gap-closed`. New `[limits]` key:
   `ratchet_measure_max_minutes` (no Duration in code).
@@ -243,7 +243,7 @@ itself, so no cross-repo issue is hand-filed.
 | S6 | shrink | job, prompt (passes 1–3), built-in rust/ts recipes, `--kind removal` card, `prune` retired, #2341's dupes check | S1 |
 | S7 | bug-tests | job, prompt, `drover ratchet bugs`, built-ins, `--kind counterexample` | S1 |
 | S8 | invariants | job, prompt, built-in recipe, the law-list digest card | S1, S7 (counterexample kind) |
-| S9 | speed-app's network leg (#3214) | `har.rs` (parse, scrub, numbers, findings), the `[network]` recipe table, HAR folders in verify and explore, findings filed through `security::file`; #3214's four AC tests and its usage-doc lines | S4 |
+| S9 | speed-app's network leg (#3214), removed with #472 | `har.rs` (parse, scrub, numbers, findings), the `[network]` recipe table, HAR folders in verify and explore, findings filed through `security::file`; #3214's four AC tests and its usage-doc lines | S4 |
 
 After S1, S4–S7 touch different files and run in parallel with no `--serial` group; S8 waits only for S7, S9
 only for S4. #3214 is folded into S9 (the orchestrator retitles it or closes it as superseded by S9's issue).

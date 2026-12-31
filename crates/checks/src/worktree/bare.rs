@@ -1,6 +1,6 @@
 use super::ensure_lane_excludes;
 use crate::config::RepoConfig;
-use crate::git::{git_until, git_with_auth};
+use crate::git::{git_until, git_with_auth, is_redirect};
 use crate::lockfile::wait_within;
 use crate::process::{is_timeout, Clock, Stopped};
 use crate::worktree::Bounds;
@@ -14,12 +14,22 @@ const CONFIRM_LIMIT: Duration = Duration::from_mins(2);
 const CONFIG_WAIT: Duration = Duration::from_secs(1);
 
 pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result<PathBuf> {
+    fetched(work_dir, repo_name, cfg).map(|(bare, _)| bare)
+}
+
+pub(super) fn fresh_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result<PathBuf> {
+    let (bare, fetch) = fetched(work_dir, repo_name, cfg)?;
+    fetch.with_context(|| format!("{} could not be brought up to date", bare.display()))?;
+    Ok(bare)
+}
+
+fn fetched(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result<(PathBuf, Result<String>)> {
     let bare = work_dir.join(repo_name).join("repo.git");
+    let url = origin_url(cfg)?;
     if !bare.exists() {
         if let Some(parent) = bare.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let url = cfg.resolved_clone_url();
         let bare_s = bare.to_string_lossy().into_owned();
         git_with_auth(cfg, &["clone", "--bare", &url, &bare_s], None)?;
     }
@@ -28,9 +38,30 @@ pub fn ensure_bare(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result
     let kind = kind.with_context(|| format!("{at} is not a usable clone: remove it and Drover clones again"))?;
     ensure!(kind.trim() == "true", "{at} is not a bare clone");
     keep_tracking_refs(cfg, &bare).with_context(|| format!("{at} can not keep its `origin/*` refs"))?;
-    drop(in_bare(cfg, &bare, &["fetch", "--prune", "origin", FETCH_BRANCHES]));
+    keep_origin(cfg, &bare, &url)
+        .with_context(|| format!("{at} can not take the configured clone address as its origin"))?;
+    let fetch = in_bare(cfg, &bare, &["fetch", "--prune", "origin", FETCH_BRANCHES]);
+    if let Err(err) = &fetch {
+        ensure!(!is_redirect(&format!("{err:#}")), "{err:#}");
+    }
     ensure_lane_excludes(&bare);
-    Ok(bare)
+    Ok((bare, fetch))
+}
+
+fn origin_url(cfg: &RepoConfig) -> Result<String> {
+    let url = cfg.resolved_clone_url();
+    let path = Path::new(&url);
+    if path.is_relative() && path.exists() {
+        return Ok(std::path::absolute(path)?.to_string_lossy().into_owned());
+    }
+    Ok(url)
+}
+
+fn keep_origin(cfg: &RepoConfig, bare: &Path, url: &str) -> Result<()> {
+    const KEY: &str = "remote.origin.url";
+    let git = |args: &[&str]| in_bare(cfg, bare, &[&["config", "--local"], args].concat());
+    let ready = || git(&["--get-all", KEY]).is_ok_and(|set| set.trim_end_matches('\n') == url);
+    settle(&ready, &|| git(&["--replace-all", KEY, url]))
 }
 
 fn in_bare(cfg: &RepoConfig, bare: &Path, args: &[&str]) -> Result<String> {

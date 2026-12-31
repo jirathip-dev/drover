@@ -1,3 +1,5 @@
+mod bodies;
+mod host_error;
 mod waits;
 use super::form::tests::reviewed_at;
 use super::merging::{overdue, MERGE_LIMIT_SECS};
@@ -7,7 +9,7 @@ use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{HostPr, IssueStage};
-use crate::process::Limit;
+use crate::ratchet::check::Lab;
 use crate::records::batch::{Batch, Phase};
 use crate::scratch::ScratchDir;
 use crate::shed::FakeLaneRunner;
@@ -15,8 +17,9 @@ use crate::test_support::drive_demo;
 use crate::worktree::batch_tree::{BatchTree, CheckRun};
 use crate::worktree::manager::WorktreeManager;
 use anyhow::{anyhow, Result};
+use drover_ratchet::test_support::FakeLab;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst};
@@ -39,21 +42,21 @@ struct Tree {
     checks: AtomicUsize,
     base_takes_secs: AtomicI64,
     compared_with: Mutex<Vec<String>>,
+    lab: Mutex<Option<&'static [&'static str]>>,
 }
 
 impl WorktreeManager for Tree {
-    fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-        Ok(std::env::temp_dir())
-    }
+    drover_checks::folders!(self, _ => std::env::temp_dir());
     fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
         self.checks.fetch_add(1, SeqCst);
         Ok((true, String::new()))
     }
-    fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-        Ok(std::env::temp_dir())
-    }
     fn batch_tree(&self) -> Option<&dyn BatchTree> {
         Some(self)
+    }
+    fn ratchet_lab(&self, _: &RepoConfig, _: &Path, _: BTreeSet<u64>) -> Option<Box<dyn Lab>> {
+        let broken = (*self.lab.lock().ok()?)?;
+        Some(Box::new(FakeLab::guards(&[("bugs-covered", 1.0, 1.0)], broken)))
     }
 }
 
@@ -64,6 +67,9 @@ impl BatchTree for Tree {
     }
     fn checkout(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
         Ok(std::env::temp_dir())
+    }
+    fn premerge_checkout(&self, repo: &str, cfg: &RepoConfig, commit: &str) -> Result<PathBuf> {
+        self.checkout(repo, cfg, commit)
     }
     fn switch(&self, _: &RepoConfig, _: &Path, _: &str) -> Result<()> {
         Ok(())
@@ -77,7 +83,7 @@ impl BatchTree for Tree {
         _: &str,
         _: &BTreeMap<String, String>,
         _: Option<&File>,
-        _: Option<Limit>,
+        _: &crate::worktree::Bounds<'_>,
     ) -> Result<CheckRun> {
         self.checks.fetch_add(1, SeqCst);
         Ok(CheckRun {
@@ -114,6 +120,13 @@ struct Rig {
 
 impl Rig {
     fn asked(answer: impl FnOnce(&FakeHost) -> Result<()>) -> Result<Self> {
+        Self::asked_after(|_| Ok(()), answer)
+    }
+
+    fn asked_after(
+        setup: impl FnOnce(&mut Self) -> Result<()>,
+        answer: impl FnOnce(&FakeHost) -> Result<()>,
+    ) -> Result<Self> {
         let dir = ScratchDir::new("batch-merge")?;
         let host = FakeHost::new();
         let mut rig = Self {
@@ -124,6 +137,7 @@ impl Rig {
                 checks: AtomicUsize::new(0),
                 base_takes_secs: AtomicI64::new(0),
                 compared_with: Mutex::default(),
+                lab: Mutex::default(),
             },
             cfg: RepoConfig {
                 check_cmd: Some("gate".into()),
@@ -138,6 +152,7 @@ impl Rig {
         for issue in [1, 2] {
             rig.reviewed(issue)?;
         }
+        setup(&mut rig)?;
         rig.drive()?;
         assert_eq!(rig.members()?, [1, 2]);
         assert_eq!(rig.tree.checks.load(SeqCst), 1);

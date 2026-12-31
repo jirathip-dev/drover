@@ -44,17 +44,23 @@ pub(super) struct Receiver {
 
 impl Receiver {
     pub(super) fn start() -> Result<Self> {
+        Self::answering(&[])
+    }
+
+    fn answering(first: &'static [u16]) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}/{TOKEN}", listener.local_addr()?);
         let (tx, got) = mpsc::channel();
         std::thread::spawn(move || {
+            let mut codes = first.iter().copied().chain(std::iter::repeat(204));
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let Ok(received) = receive(&stream) else { continue };
                 if tx.send(received).is_err() {
                     return;
                 }
-                drop(stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"));
+                let code = codes.next().unwrap_or(204);
+                drop(write!(stream, "HTTP/1.1 {code} Said\r\nConnection: close\r\n\r\n"));
             }
         });
         Ok(Self { url, got })
@@ -90,12 +96,11 @@ fn receive(stream: &TcpStream) -> Result<Received> {
     Ok(received)
 }
 
-struct Files(PathBuf);
+struct Files(crate::scratch::ScratchDir);
 
 impl Files {
     fn new(name: &str) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("drover-webhook-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new(&format!("webhook-{name}"))?;
         Ok(Self(dir))
     }
 
@@ -103,12 +108,6 @@ impl Files {
         let path = self.0.join(name);
         std::fs::write(&path, text)?;
         Ok(path)
-    }
-}
-
-impl Drop for Files {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -149,9 +148,40 @@ fn drive_to_ask((svc, host, lanes): &Demo) -> Result<(u64, Vec<DriveReport>)> {
     Ok((issue.number, svc.drive_now(Some("demo"), "test")?))
 }
 
-fn skipped(svc: &DroverService) -> Result<Vec<String>> {
-    let events = svc.with_store(|s| s.list_events(None, None, &["webhook-skipped".into()], 10))?;
+fn recorded(svc: &DroverService, kind: &str) -> Result<Vec<String>> {
+    let events = svc.with_store(|s| s.list_events(None, None, &[kind.into()], 10))?;
     Ok(events.iter().map(|e| e.data.to_string()).collect())
+}
+
+#[test]
+fn a_failed_delivery_is_recorded_and_tried_again_a_few_times() -> Result<()> {
+    for (codes, failed, delivered) in [(&[500, 302][..], 2, 1), (&[503; 9], 4, 0)] {
+        let receiver = Receiver::answering(codes)?;
+        let hook = WebhookConfig {
+            url: receiver.url.clone(),
+            events: ask_events(),
+            ..WebhookConfig::default()
+        };
+        let (svc, ..) = demo(hook, one_round())?;
+        svc.create_ask("demo", Some(7), "owner", "Globex pays?", &[], "test")?;
+        let sent = receiver.all(&svc);
+        assert_eq!(sent.len(), failed + delivered);
+        assert!(sent.windows(2).all(|two| matches!(two, [a, b] if a.body == b.body)));
+        let told = recorded(&svc, "webhook-failed")?;
+        assert_eq!(
+            (told.len(), recorded(&svc, "webhook-delivered")?.len()),
+            (failed, delivered)
+        );
+        assert!(
+            told.last().is_some_and(|e| e.contains(&format!("HTTP {}", codes[0]))),
+            "{told:?}"
+        );
+        assert!(
+            !told.concat().contains(TOKEN) && !told.concat().contains("Globex"),
+            "{told:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -216,37 +246,6 @@ fn an_ask_raised_in_a_drive_sends_one_event_with_its_id_and_kind() -> Result<()>
 }
 
 #[test]
-fn a_held_public_finding_sends_its_ask_once() -> Result<()> {
-    let receiver = Receiver::start()?;
-    let hook = WebhookConfig {
-        url: receiver.url.clone(),
-        events: ask_events(),
-        ..WebhookConfig::default()
-    };
-    let public = RepoConfig {
-        provider: ProviderKind::Github,
-        ..one_round()
-    };
-    let (svc, ..) = demo(hook, public)?;
-    let finding = crate::har::HarFinding {
-        kind: crate::har::Unsafe::UnknownHost,
-        screen: "home".into(),
-        host: "a.example".into(),
-        path: "/x".into(),
-        entry: String::new(),
-    };
-    for _ in 0..2 {
-        crate::har::file_findings(&svc, "demo", &[(finding.clone(), None)], "test")?;
-    }
-    let ask = svc.list_asks(Some("demo"), true)?.pop().context("no ask")?;
-    assert_eq!(
-        receiver.only(&svc)?.json()?,
-        json!({"event": "ask.opened", "repo": "demo", "ask_id": ask.id, "ask_kind": ask.kind})
-    );
-    Ok(())
-}
-
-#[test]
 fn a_merge_event_names_the_issue_without_its_summary() -> Result<()> {
     let merged = crate::drive::Merged {
         issue: 7,
@@ -254,11 +253,14 @@ fn a_merge_event_names_the_issue_without_its_summary() -> Result<()> {
     };
     let event = crate::webhook::Event::merged("demo", &merged);
     let mut small = json!({"event": "pr.merged", "repo": "demo", "issue": 7});
-    assert_eq!(serde_json::from_str::<Value>(&event.body(false))?, small);
+    assert_eq!(serde_json::from_str::<Value>(&event.body(None))?, small);
     if let Some(map) = small.as_object_mut() {
         map.insert("data".into(), json!({"summary": merged.summary}));
     }
-    assert_eq!(serde_json::from_str::<Value>(&event.body(true))?, small);
+    assert_eq!(
+        serde_json::from_str::<Value>(&event.body(Some(&Config::default().outside_mask())))?,
+        small
+    );
     Ok(())
 }
 
@@ -305,7 +307,7 @@ fn an_unusable_file_sends_nothing_and_the_drive_goes_on() -> Result<()> {
             let (_, reports) = drive_to_ask(&demo)?;
             assert!(acted(&reports, "escalated ask"), "{reports:?}");
             assert!(receiver.all(&demo.0).is_empty(), "{key} {why}: sent anyway");
-            let told = skipped(&demo.0)?;
+            let told = recorded(&demo.0, "webhook-skipped")?;
             assert!(
                 matches!(told.as_slice(), [one] if one.contains(key) && one.contains(why)),
                 "{told:?}"

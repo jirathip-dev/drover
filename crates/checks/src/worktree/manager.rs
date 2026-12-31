@@ -1,14 +1,56 @@
 use super::batch_tree;
 use super::{
     branch_facts, ensure_job_worktree, prepare_issue, resolve::Prepared, run_check_command, update_branch,
-    update_prepared, Bounds, BranchFacts, Change, Checkout, UpdateOutcome,
+    update_prepared, Bounds, BranchFacts, Change, Checkout, NothingLeft, UpdateOutcome,
 };
 use crate::config::RepoConfig;
+use crate::disk::lane_paths;
+use crate::disk::old_copies::{self, OldCopies};
 use crate::model::LaneInfo;
 use crate::shed::LaneRunner;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// A live lane still uses the checkout, so whatever needs it waits until that lane ends.
+#[derive(Debug)]
+pub struct Deferred(pub String);
+
+impl Deferred {
+    pub fn in_use(lane: &str) -> Self {
+        Self(format!("checkout in use by {lane}"))
+    }
+
+    pub fn is_reason(waiting: &str) -> bool {
+        let put_off = waiting.starts_with("worktree ") && waiting.contains(" deferred while ");
+        waiting.starts_with("checkout in use by ") || put_off && waiting.ends_with(" is active")
+    }
+}
+
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Deferred {}
+
+/// An error met at one issue that concerns every issue of the repo.
+#[derive(Debug)]
+pub struct RepoWide(String);
+
+impl std::fmt::Display for RepoWide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RepoWide {}
+
+pub fn repo_wide<T>(done: Result<T>) -> Result<T> {
+    done.map_err(|err| RepoWide(format!("{err:#}")).into())
+}
 
 pub trait WorktreeManager: Send + Sync {
     fn prepare(&self, repo_name: &str, cfg: &RepoConfig, issue: u64, branch: &str) -> Result<PathBuf>;
@@ -51,12 +93,16 @@ pub trait WorktreeManager: Send + Sync {
         Ok(HashMap::new())
     }
 
-    fn heads_merge_cleanly(&self, _repo_name: &str, _earlier: &str, _later: &str) -> bool {
+    fn heads_merge_cleanly(&self, _repo_name: &str, _cfg: &RepoConfig, _earlier: &str, _later: &str) -> bool {
         false
     }
 
     fn conflicts_with_integration(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    fn nothing_left(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<Option<NothingLeft>> {
+        Ok(None)
     }
 
     fn changed_lines(&self, _repo_name: &str, _cfg: &RepoConfig, _head: &str) -> Result<Option<usize>> {
@@ -111,6 +157,10 @@ pub trait WorktreeManager: Send + Sync {
     }
 
     fn issue_worktree(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
+        None
+    }
+
+    fn clear_old_copies(&self, _repo_name: &str, _issue: u64, _lanes: &dyn LaneRunner) -> Option<OldCopies> {
         None
     }
 
@@ -172,9 +222,9 @@ impl WorktreeManager for GitWorktreeManager {
                 Change::Move => "move",
                 Change::Create => "creation",
             };
-            for lane in lanes.list_lanes(None)? {
+            for lane in repo_wide(lanes.list_lanes(None))? {
                 if lane_blocks_worktree_repair(&lane, repo_name, issue, wt) {
-                    anyhow::bail!("worktree {what} deferred while {} is active", lane.name);
+                    return Err(Deferred(format!("worktree {what} deferred while {} is active", lane.name)).into());
                 }
             }
             Ok(())
@@ -190,6 +240,12 @@ impl WorktreeManager for GitWorktreeManager {
         Some(self.work_dir.join(repo_name).join(format!("issue-{issue}")))
     }
 
+    fn clear_old_copies(&self, repo_name: &str, issue: u64, lanes: &dyn LaneRunner) -> Option<OldCopies> {
+        let wt = self.work_dir.join(repo_name).join(format!("issue-{issue}"));
+        let live = || Some(lane_paths(&self.work_dir, lanes.list_lanes(None).ok()?.iter()));
+        old_copies::clear(&self.work_dir, &wt, live, SystemTime::now())
+    }
+
     fn run_checks(&self, cwd: &Path, check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
         run_check_command(cwd, check_cmd, env)
     }
@@ -202,7 +258,7 @@ impl WorktreeManager for GitWorktreeManager {
         lease: Option<&std::fs::File>,
         bounds: &Bounds<'_>,
     ) -> Result<(bool, String)> {
-        crate::worktree::run_check_command_leased(cwd, check_cmd, env, lease, bounds)
+        super::gate_abort::run_check(cwd, check_cmd, env, lease, bounds)
     }
 
     fn confirm_base(&self, cfg: &RepoConfig, cwd: &Path, bounds: &Bounds<'_>) -> Result<()> {
@@ -222,12 +278,16 @@ impl WorktreeManager for GitWorktreeManager {
         branch_facts(&self.work_dir, repo_name, cfg, heads)
     }
 
-    fn heads_merge_cleanly(&self, repo_name: &str, earlier: &str, later: &str) -> bool {
-        crate::worktree::heads_merge_cleanly(&self.work_dir, repo_name, earlier, later)
+    fn heads_merge_cleanly(&self, repo_name: &str, cfg: &RepoConfig, earlier: &str, later: &str) -> bool {
+        crate::worktree::heads_merge_cleanly(&self.work_dir, repo_name, cfg, earlier, later)
     }
 
     fn conflicts_with_integration(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<bool> {
         crate::worktree::conflicts_with_integration(&self.work_dir, repo_name, cfg, head)
+    }
+
+    fn nothing_left(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<Option<NothingLeft>> {
+        super::landed::nothing_left(&self.work_dir, repo_name, cfg, head)
     }
 
     fn changed_lines(&self, repo_name: &str, cfg: &RepoConfig, head: &str) -> Result<Option<usize>> {
@@ -253,10 +313,11 @@ impl WorktreeManager for GitWorktreeManager {
             crate::ratchet::lab::GitLab::new(
                 cwd,
                 &cfg.integration,
-                cfg.ratchet_measure_max_minutes,
-                cfg.ratchet_check_max_minutes,
+                cfg.ratchet.ratchet_measure_max_minutes,
+                cfg.ratchet.ratchet_check_max_minutes,
             )
-            .with_fixed_bugs(fixed_bugs),
+            .with_fixed_bugs(fixed_bugs)
+            .for_repo(cfg),
         ))
     }
 
@@ -394,7 +455,12 @@ mod tests {
         assert_eq!(MinimalWorktree.remote_head("demo", &cfg, "b")?, None);
         assert_eq!(MinimalWorktree.checked_out_branch(&cfg, Path::new("/tmp"))?, None);
         assert_eq!(MinimalWorktree.changed_lines("demo", &cfg, "abc")?, None);
-        assert!(!MinimalWorktree.heads_merge_cleanly("demo", "abc", "def"));
+        assert_eq!(
+            MinimalWorktree.clear_old_copies("demo", 1, &FakeLaneRunner::new()),
+            None
+        );
+        assert!(!MinimalWorktree.heads_merge_cleanly("demo", &cfg, "abc", "def"));
+        assert_eq!(MinimalWorktree.nothing_left("demo", &cfg, "abc")?, None);
         assert!(!MinimalWorktree.conflicts_with_integration("demo", &cfg, "abc")?);
         let lane = MinimalWorktree.prepare_for_lane("demo", &cfg, 1, "b", &FakeLaneRunner::new())?;
         assert_eq!(lane, (PathBuf::from("/tmp"), None));

@@ -1,24 +1,24 @@
-/// The marker the HAR scrubber writes in place of a secret.
+/// The marker Drover writes in place of a secret.
 pub const REDACTED: &str = "<redacted>";
 
-/// The kind of another finding in the same batch, as far as disclosure goes.
+#[cfg(any(test, kani))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
-pub enum PeerKind {
+pub(crate) enum PeerKind {
     UnknownHost,
     MixedContent { same_path: bool },
     Other,
 }
 
-/// Another finding in the batch, relative to the finding being filed.
+#[cfg(any(test, kani))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
-pub struct PeerFinding {
-    /// Same screen and host as the finding being filed.
+pub(crate) struct PeerFinding {
     pub same_endpoint: bool,
     pub kind: PeerKind,
 }
 
+#[cfg(any(test, kani))]
 #[must_use]
 pub(crate) fn discloses(peer: PeerFinding) -> bool {
     peer.same_endpoint
@@ -29,20 +29,21 @@ pub(crate) fn discloses(peer: PeerFinding) -> bool {
         }
 }
 
+#[cfg(any(test, kani))]
 #[must_use]
 pub(crate) fn contains_redacted(path: &[u8]) -> bool {
     path.windows(REDACTED.len()).any(|w| w == REDACTED.as_bytes())
 }
 
-/// Whether a finding must be held off a public tracker: it is a security finding, its path was redacted, or its endpoint would disclose a co-occurring finding in `peers`.
+#[cfg(any(test, kani))]
 #[must_use]
-pub fn must_hold(security: bool, path: &[u8], peers: &[PeerFinding]) -> bool {
+pub(crate) fn must_hold(security: bool, path: &[u8], peers: &[PeerFinding]) -> bool {
     security || contains_redacted(path) || peers.iter().any(|p| discloses(*p))
 }
 
-/// Whether a finding may be filed to the tracker: always on a private tracker, only when not held on a public one.
+#[cfg(any(test, kani))]
 #[must_use]
-pub fn may_file(is_public: bool, held: bool) -> bool {
+pub(crate) fn may_file(is_public: bool, held: bool) -> bool {
     !(is_public && held)
 }
 

@@ -1,94 +1,19 @@
 use super::check::Lab;
-use super::measure::{self, NetworkAb, Runner};
-use super::recipe::{self, Metric, Network, Resolved, Tree};
-use crate::process::running::{Running, RECORD};
-use crate::process::{is_timeout, Stop};
-use anyhow::{anyhow, bail, Context, Result};
+use super::measure::{self, Runner};
+use super::recipe::{self, Metric, Resolved, Tree};
+use crate::config::RepoConfig;
+use crate::process::{is_host_fault, Stop};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod base;
+mod names;
+mod shell;
 
-#[derive(Default)]
-pub struct ShellRunner {
-    fixed_bugs: Option<BTreeSet<u64>>,
-    lease: Option<std::fs::File>,
-    pub(super) stop: Option<Stop>,
-}
-
-impl ShellRunner {
-    pub(crate) fn with_fixed_bugs(fixed_bugs: BTreeSet<u64>) -> Self {
-        Self {
-            fixed_bugs: Some(fixed_bugs),
-            ..Self::default()
-        }
-    }
-
-    #[must_use]
-    pub fn leased(mut self, lease: Option<std::fs::File>) -> Self {
-        self.lease = lease;
-        self
-    }
-}
-
-impl ShellRunner {
-    fn exec(&self, cwd: &Path, cmd: &str, budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
-        self.exec_within(cwd, cmd, Duration::from_secs(budget_secs.max(1)), env)
-    }
-
-    pub fn exec_within(&self, cwd: &Path, cmd: &str, budget: Duration, env: &[(&str, &str)]) -> Result<String> {
-        crate::process::go_on(self.stop.as_deref())?;
-        if env.is_empty() {
-            if let Some(scanner) = parse_builtin_scanner(cwd, cmd) {
-                let bugs = self.fixed_bugs.clone();
-                let scan = move || run_builtin_scanner(scanner, bugs.as_ref());
-                let ran = crate::process::call_until(budget, self.stop.as_deref(), scan);
-                return ran.map_err(|e| past_budget(e, cmd, budget));
-            }
-        }
-        let (stdin, script) = crate::heavy::commands::leased_shell(&format!("{RECORD}{cmd}"), self.lease.as_ref())?;
-        let running = Running::begin(cwd)?;
-        let mut command = Command::new("sh");
-        command.args(["-c", &script]).current_dir(cwd);
-        command.envs(env.iter().copied()).envs(running.record());
-        if let Some(ref bugs) = self.fixed_bugs {
-            command.env(super::bugs::FIXED_BUGS_ENV, super::bugs::format_fixed_bugs_list(bugs));
-        }
-        let ran = crate::process::run_group_stdout_until(&mut command, budget, stdin, self.stop.as_deref());
-        let out = ran.map_err(|e| {
-            if is_timeout(&e) {
-                past_budget(e, cmd, budget)
-            } else {
-                e.context(format!("running measure `{cmd}` in {}", cwd.display()))
-            }
-        })?;
-        running.started(&out)?;
-        if !out.status.success() {
-            bail!("measure `{cmd}` failed ({})", out.status);
-        }
-        String::from_utf8(out.stdout).with_context(|| format!("measure `{cmd}`: its output is not UTF-8"))
-    }
-}
-
-fn past_budget(e: anyhow::Error, cmd: &str, budget: Duration) -> anyhow::Error {
-    if is_timeout(&e) {
-        anyhow!("measure `{cmd}` ran past its budget of {}s", budget.as_secs())
-    } else {
-        e
-    }
-}
-
-impl Runner for ShellRunner {
-    fn run(&self, cwd: &Path, cmd: &str, budget_secs: u64) -> Result<String> {
-        self.exec(cwd, cmd, budget_secs, &[])
-    }
-
-    fn run_with_env(&self, cwd: &Path, cmd: &str, budget_secs: u64, env: &[(&str, &str)]) -> Result<String> {
-        self.exec(cwd, cmd, budget_secs, env)
-    }
-}
+pub use shell::ShellRunner;
 
 pub(super) use crate::git::out as git;
 use crate::git::{bytes as git_bytes, raw as git_raw};
@@ -321,14 +246,21 @@ impl GitLab {
 
     #[must_use]
     pub fn with_fixed_bugs(mut self, fixed_bugs: BTreeSet<u64>) -> Self {
-        self.runner.fixed_bugs = Some(fixed_bugs);
+        self.runner = self.runner.with_fixed_bugs(fixed_bugs);
+        self
+    }
+
+    /// Measures in the shell and environment of `cfg`'s check, and masks what must not be shown.
+    #[must_use]
+    pub fn for_repo(mut self, cfg: &RepoConfig) -> Self {
+        self.runner = self.runner.for_repo(cfg);
         self
     }
 }
 
 impl Lab for GitLab {
     fn hold_lease(&mut self, lease: std::fs::File) {
-        self.runner.lease = Some(lease);
+        self.runner.hold(lease);
     }
 
     fn finish_by(&mut self, end: Instant) {
@@ -337,6 +269,10 @@ impl Lab for GitLab {
 
     fn stop_when(&mut self, stop: Stop) {
         self.runner.stop = Some(stop);
+    }
+
+    fn mask(&self, text: &str) -> String {
+        self.runner.mask(text)
     }
 
     fn compare_with(&mut self, base: &str) -> Result<()> {
@@ -350,12 +286,11 @@ impl Lab for GitLab {
             return Ok(sha.clone());
         }
         let base = format!("origin/{}", self.integration);
-        if git(
+        if let Err(e) = git(
             &self.head,
             &["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")],
-        )
-        .is_err()
-        {
+        ) {
+            ensure!(!is_host_fault(&e), e);
             bail!(
                 "`{base}` is missing in {}: the PR's base can't be found until `git fetch origin {}` succeeds",
                 self.head.display(),
@@ -392,41 +327,34 @@ impl Lab for GitLab {
     }
 
     fn ab(&mut self, metric: &Metric) -> Result<(Vec<f64>, Vec<f64>)> {
-        let base = self.base_checkout()?;
-        let deadline = self.deadline;
-        let left_secs = move || deadline.saturating_duration_since(Instant::now()).as_secs();
-        let limits = measure::Limits {
-            max_secs: self.max_secs,
-            left_secs: &left_secs,
-        };
-        measure::interleaved(&self.runner, &base, &self.head, metric, &drover_exe(), limits)
+        self.both_sides(|runner, base, head, limits| {
+            measure::interleaved(runner, base, head, metric, &drover_exe(), limits)
+        })
+    }
+
+    fn names(&mut self, metric: &Metric) -> Result<Option<super::lower_counts::Names>> {
+        self.names_between(metric)
     }
 
     fn law_list_change(&mut self) -> Result<Option<super::invariants::LawListChange>> {
         let sha = self.base_sha()?;
         let base = law_gates_at(&self.head, &sha)?;
         let head = super::invariants::scan_law_gates_dir(&self.head)?;
-        Ok(super::invariants::diff_law_lists(&base, &head))
-    }
-
-    fn ab_network(&mut self, job: &str, net: &Network) -> Result<NetworkAb> {
-        let base = self.base_checkout()?;
-        let deadline = self.deadline;
-        let left_secs = move || deadline.saturating_duration_since(Instant::now()).as_secs();
-        let limits = measure::Limits {
-            max_secs: self.max_secs,
-            left_secs: &left_secs,
-        };
-        measure::interleaved_network(&self.runner, &base, &self.head, job, net, &drover_exe(), limits)
+        let change = super::invariants::diff_law_lists(&base, &head);
+        Ok(change.map(|change| change.shown(|text| self.mask(text))))
     }
 }
 
-pub fn law_change_between(dir: &Path, tip: &str, head: &str) -> Result<Option<super::invariants::LawListChange>> {
+pub fn law_change_between(
+    dir: &Path,
+    tip: &str,
+    head: &str,
+    cfg: &RepoConfig,
+) -> Result<Option<super::invariants::LawListChange>> {
     let base = git(dir, &["merge-base", tip, head])?;
-    Ok(super::invariants::diff_law_lists(
-        &law_gates_at(dir, &base)?,
-        &law_gates_at(dir, head)?,
-    ))
+    let change = super::invariants::diff_law_lists(&law_gates_at(dir, &base)?, &law_gates_at(dir, head)?);
+    let runner = ShellRunner::default().for_repo(cfg);
+    Ok(change.map(|change| change.shown(|text| runner.mask(text))))
 }
 
 fn law_gates_at(dir: &Path, sha: &str) -> Result<Vec<super::invariants::LawGate>> {

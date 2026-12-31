@@ -1,7 +1,7 @@
 use super::POLL;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
-use std::io::{ErrorKind, Read, Result};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Result, Write};
 use std::os::fd::AsFd;
 use std::sync::{mpsc, Arc, Weak};
 
@@ -20,6 +20,30 @@ impl Pipe {
         std::thread::spawn(move || drop(tx.send(read_while(&reader, pipe, keep))));
         Self { read, _wanted: wanted }
     }
+}
+
+pub(super) fn pass_on<R: Read + Send + 'static>(
+    from: Option<R>,
+    mut to: impl Write + Send + 'static,
+    (find, show): (&str, &str),
+) -> mpsc::Receiver<Result<()>> {
+    let (find, show) = (find.to_owned(), show.to_owned());
+    let (tx, done) = mpsc::channel();
+    let all = move || -> Result<()> {
+        let Some(from) = from else { return Ok(()) };
+        let (mut from, mut line) = (BufReader::new(from), Vec::new());
+        while from.read_until(b'\n', &mut line)? > 0 {
+            match std::str::from_utf8(&line) {
+                Ok(text) => to.write_all(text.replace(&find, &show).as_bytes())?,
+                Err(_) => to.write_all(&line)?,
+            }
+            to.flush()?;
+            line.clear();
+        }
+        Ok(())
+    };
+    std::thread::spawn(move || drop(tx.send(all())));
+    done
 }
 
 pub(super) fn read_while<R: Read + AsFd>(wanted: &Weak<()>, pipe: Option<R>, keep: Option<usize>) -> Result<Vec<u8>> {

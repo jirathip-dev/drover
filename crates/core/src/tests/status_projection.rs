@@ -3,13 +3,13 @@ use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
-use crate::model::{IssueStage, QueueEntry, SharedSlice, StatusSnapshot, WorkflowState};
+use crate::model::{IssueStage, QueueEntry, SharedSlice, StatusSnapshot};
 use crate::rethink::FOLLOW_THROUGH_PENDING;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
+use drover_store::test_support::queue_entry;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,37 +34,10 @@ fn make_config(repo_names: &[&str]) -> Config {
 
 fn make_entry(repo: &str, issue: u64, stage: IssueStage) -> QueueEntry {
     QueueEntry {
-        repo: repo.to_string(),
-        issue,
-        position: i64::try_from(issue).unwrap_or(0),
-        stage,
-        round: 0,
-        blocked_by: vec![],
-        lane: None,
-        pr_number: None,
-        pr_url: None,
-        pr_draft: false,
-        issue_url: None,
         title: Some(format!("Issue {repo}#{issue}")),
-        head_sha: None,
-        failed_heads: vec![],
-        last_verdict: None,
-        waiting: None,
         updated_at: 1_700_000_000,
-        workflow: WorkflowState::default(),
-        claimed_by: None,
-        claimed_until: None,
-        batch: None,
-        checks_alone: None,
-        check: None,
-        bundle: None,
+        ..queue_entry(repo, issue, i64::try_from(issue).unwrap_or(0), stage)
     }
-}
-
-fn unique_temp_db(label: &str) -> std::path::PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("drover-test-{label}-{}-{n}.db", std::process::id()))
 }
 
 fn projection_service(cfg: Config, store: Store) -> DroverService {
@@ -73,7 +46,7 @@ fn projection_service(cfg: Config, store: Store) -> DroverService {
 
 fn projection_service_on(cfg: Config, store: Store, host: &FakeHost) -> DroverService {
     let (lanes, trees) = (FakeLaneRunner::new(), DummyWorktree { checks_ok: true });
-    super::service_on(cfg, store, Arc::new(lanes), Arc::new(trees), host)
+    crate::tests::service_on(cfg, store, Arc::new(lanes), Arc::new(trees), host)
 }
 
 #[test]
@@ -136,7 +109,8 @@ fn status_projection_shares_slices_and_invalidates_on_db_writes() -> Result<()> 
 
 #[test]
 fn status_projection_invalidates_across_connections_on_file_backed_db() -> Result<()> {
-    let db_path = unique_temp_db("status-proj-wal");
+    let dir = crate::scratch::ScratchDir::new("status-proj-wal")?;
+    let db_path = dir.join("state.db");
     let cfg = make_config(&["alpha"]);
     let store = Store::open(&db_path)?;
     store.queue_upsert(&make_entry("alpha", 1, IssueStage::Queued))?;
@@ -159,9 +133,6 @@ fn status_projection_invalidates_across_connections_on_file_backed_db() -> Resul
     assert_eq!(s4.queue_items.len(), 3);
 
     drop(svc);
-    drop(std::fs::remove_file(&db_path));
-    drop(std::fs::remove_file(db_path.with_extension("db-wal")));
-    drop(std::fs::remove_file(db_path.with_extension("db-shm")));
     Ok(())
 }
 
@@ -399,7 +370,8 @@ fn write_through_ask_and_event_mutations_avoid_rebuilds_and_match_fresh() -> Res
 
 #[test]
 fn file_backed_write_through_and_external_writer_soundness() -> Result<()> {
-    let db_path = unique_temp_db("write-through-wal");
+    let dir = crate::scratch::ScratchDir::new("write-through-wal")?;
+    let db_path = dir.join("state.db");
     let host = FakeHost::new();
     let i1 = host.create_issue("First", "body", &[])?;
 
@@ -437,9 +409,6 @@ fn file_backed_write_through_and_external_writer_soundness() -> Result<()> {
     assert!(after_resume.recent_events.iter().any(|e| e.issue == Some(99)));
 
     drop(svc);
-    drop(std::fs::remove_file(&db_path));
-    drop(std::fs::remove_file(db_path.with_extension("db-wal")));
-    drop(std::fs::remove_file(db_path.with_extension("db-shm")));
     Ok(())
 }
 
@@ -499,6 +468,7 @@ fn noop_open_prs_cache_refresh_preserves_projection() -> Result<()> {
     store.queue_upsert(&make_entry("alpha", 1, IssueStage::Merged))?;
 
     let svc = projection_service_on(make_config(&["alpha"]), store, &host);
+    svc.drive_now(Some("alpha"), "bot")?;
 
     let s1 = svc.status()?;
     assert_eq!(svc.status_projection_rebuilds(), 1);
@@ -521,7 +491,8 @@ fn checked_at(head: &str, cfg: &Config, db: &std::path::Path, host: &FakeHost) -
 
 #[test]
 fn status_json_reflects_heavy_check_held_by_another_process() -> Result<()> {
-    let db_path = unique_temp_db("status-json-ci");
+    let dir = crate::scratch::ScratchDir::new("status-json-ci")?;
+    let db_path = dir.join("state.db");
     let host = FakeHost::new();
     let mut cfg = make_config(&["alpha"]);
     cfg.max_heavy_in_flight = Some(2);
@@ -572,9 +543,5 @@ fn status_json_reflects_heavy_check_held_by_another_process() -> Result<()> {
     assert!(host(&released) == host(&idle) && released.queue_items.iter().all(|e| e.check.is_none()));
 
     drop(svc);
-    for ext in ["ci.lock", "db-wal", "db-shm"] {
-        drop(std::fs::remove_file(db_path.with_extension(ext)));
-    }
-    drop(std::fs::remove_file(&db_path));
     Ok(())
 }

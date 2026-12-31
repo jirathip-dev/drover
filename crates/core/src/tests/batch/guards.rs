@@ -1,7 +1,8 @@
 use super::rig::{Rig, GATE};
 use super::Phase;
+use crate::db::Store;
 use crate::host::RepoHost;
-use crate::model::{AloneCode, BatchMark, BatchState, IssueStage, QueueEntry};
+use crate::model::{AloneCode, BatchMark, BatchState, IssueStage, LaneError, LaneStep, QueueEntry};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
@@ -110,7 +111,10 @@ fn a_pr_that_lowers_a_guarded_count_goes_alone_with_a_reason() -> Result<()> {
         (&json!("ratchet"), &json!(entry.pr_number), &json!(entry.head_sha))
     );
     let reason = event["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("RATCHET_WORSE: property-tests-rust 1 → 0"), "{reason}");
+    assert!(
+        reason.contains("only the owner can approve its lower counts: property-tests-rust 1 → 0"),
+        "{reason}"
+    );
     assert_eq!(rig.runs(), 0, "a check ran before the refused PR was left out");
     let alone = shown(&rig, lower)?.checks_alone;
     assert_eq!(
@@ -170,6 +174,22 @@ fn a_failed_measurement_sends_prs_alone_as_an_error() -> Result<()> {
         assert!(events.iter().all(|e| e["code"] == "error"), "{events:?}");
     }
     assert_eq!((rig.count("batch-planned")?, rig.merged_prs()?.len()), (1, 0));
+    Ok(())
+}
+
+#[test]
+fn bug_210_a_batch_keeps_the_note_that_only_the_base_can_not_be_measured() -> Result<()> {
+    let rig = guarded_rig("if test -e a.rs || test -e b.rs; then echo 1; else exit 3; fi")?;
+    let issues = [rig.reviewed("a.rs", "\n")?, rig.reviewed("b.rs", "\n")?];
+    rig.daemon_times(2)?;
+    rig.assert_landed(&issues)?;
+    let events = rig.events()?;
+    let passed = events.iter().find(|e| e.kind == "batch-checks-pass");
+    let notes = passed.map_or_default(|e| e.data["notes"].to_string());
+    assert!(
+        notes.contains("ratchet note, not a failure: bug-tests pairs"),
+        "{notes}"
+    );
     Ok(())
 }
 
@@ -273,14 +293,14 @@ fn the_status_shows_the_batch_check_of_a_manual_drive() -> Result<()> {
     let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
     let svc = std::sync::Arc::clone(rig.svc()?);
     let drive = std::thread::spawn(move || svc.drive_now(Some("demo"), "test"));
-    let busy = || -> Result<Option<crate::model::StatusSnapshot>> {
-        let now = rig.svc()?.status()?;
-        Ok(now.check_slots.iter().any(|s| s.active == 1).then_some(now))
-    };
-    let seen = crate::lockfile::wait_within(std::time::Duration::from_secs(30), busy);
-    std::fs::write(rig.cfg.work_dir.join("demo/go"), "go\n")?;
+    let go = rig.cfg.work_dir.join("demo/go");
+    let started = || Ok::<_, std::io::Error>((go.try_exists()? || drive.is_finished()).then_some(()));
+    crate::lockfile::wait_within(std::time::Duration::MAX, started)?;
+    let seen = rig.svc()?.status();
+    std::fs::write(&go, "go\n")?;
     drive.join().map_err(|_| anyhow!("the drive panicked"))??;
-    let seen = seen?.ok_or_else(|| anyhow!("the batch check never showed"))?;
+    let seen = seen?;
+    assert!(seen.check_slots.iter().any(|s| s.active == 1), "the check never showed");
     let checked = seen.queue_items.iter().filter(|e| e.check.is_some()).map(|e| e.issue);
     assert_eq!(checked.collect::<Vec<_>>(), issues);
     assert!(rig.svc()?.status()?.check_slots.iter().all(|s| s.active == 0));
@@ -367,7 +387,9 @@ fn a_failed_own_check_is_the_reason_shown() -> Result<()> {
             branch: String::new(),
             base: String::new(),
             body_digest: String::new(),
+            command_digest: None,
             retried_unchanged: false,
+            recheck_due: false,
             refused: vec![],
         });
     })?;
@@ -415,5 +437,74 @@ fn an_issue_taken_out_of_a_batched_bundle_never_lands_with_the_batch() -> Result
     assert_eq!(rig.entry(other)?.stage, IssueStage::Merged, "{actions:?}");
     let left = rig.svc()?.with_store(|s| s.bundle_members("demo", bundle))?;
     assert_eq!(left.iter().map(|m| m.issue).collect::<Vec<_>>(), [one]);
+    Ok(())
+}
+
+#[test]
+fn a_batch_waits_and_is_not_undone_while_the_names_file_cannot_be_used() -> Result<()> {
+    let mut rig = Rig::new(Some(4), GATE)?;
+    let file = rig.dir.join("names.txt");
+    std::fs::write(&file, "Hooli\n")?;
+    let mode = |mode| std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    mode(0o600)?;
+    let breaks = format!("[ -f fixed ] || chmod 644 '{}'", file.display());
+    let repo = rig.repo_mut()?;
+    repo.private_names_files = vec![file.clone()];
+    repo.check_cmd = Some(breaks);
+    rig.restart()?;
+    let issues = [rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?];
+    rig.drive_times(3)?;
+    assert_eq!(rig.count("batch-dissolved")?, 0);
+    assert!(rig.merged_prs()?.is_empty() && !rig.no_batch_left()?);
+    mode(0o600)?;
+    rig.drive_times(3)?;
+    rig.assert_landed(&issues)
+}
+
+#[test]
+fn a_member_that_does_part_of_its_issue_lands_and_leaves_it_open() -> Result<()> {
+    let rig = Rig::new(Some(4), GATE)?;
+    let (whole, part) = (rig.reviewed("a.txt", "a")?, rig.reviewed("b.txt", "b")?);
+    let pr = rig.member_pr(part)?.number;
+    rig.host.fake.edit_pr(pr, None, Some(&format!("Refs #{part}")))?;
+    rig.drive_times(3)?;
+    rig.assert_landed(&[whole])?;
+    assert_eq!(rig.entry(part)?.stage, IssueStage::Merged);
+    assert_eq!(rig.host.fake.get_issue(part)?.state, "open");
+    let (told, body) = rig.host.fake.with_state(|s| {
+        let told = |n: u64| {
+            s.comments
+                .iter()
+                .filter(|(i, c)| *i == n && c.contains("still to do"))
+                .count()
+        };
+        let batch = s.prs.values().find(|p| p.title.starts_with("batch: "));
+        ((told(whole), told(part)), batch.map(|p| p.body.clone()))
+    })?;
+    assert_eq!(told, (0, 1));
+    let closing = body.map(|b| crate::records::pr_match::closing_issues(&b));
+    assert_eq!(closing, Some(vec![whole]), "the host may close what the batch PR names");
+    assert!(rig.no_batch_left()?);
+    Ok(())
+}
+
+#[test]
+fn issue_360_a_paused_pr_joins_no_batch() -> Result<()> {
+    let rig = Rig::new(Some(4), GATE)?;
+    let clean = [rig.reviewed("one.txt", "\n")?, rig.reviewed("two.txt", "\n")?];
+    let paused = rig.reviewed("three.txt", "\n")?;
+    rig.svc()?.with_store(|s| {
+        let mut e = s.queue_get("demo", paused)?.ok_or_else(|| anyhow!("no entry"))?;
+        let failed = LaneError {
+            error: "no space left".into(),
+            tries: 1,
+            pause_secs: 300,
+            retry_at: Store::now_ts() + 300,
+        };
+        e.workflow.lane_errors.insert(LaneStep::Worktree, failed);
+        s.queue_upsert(&e)
+    })?;
+    rig.drive()?;
+    assert_eq!(members(&rig)?, clean, "{:?}", rig.kinds()?);
     Ok(())
 }

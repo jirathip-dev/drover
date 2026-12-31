@@ -187,7 +187,7 @@ pub fn outbound_pass(svc: &impl ServiceApi, local: &dyn Evidence, transport: &dy
         !cfg.paused && cfg.outbound_ci.as_ref().is_some_and(|r| r.enabled)
     })?;
     let mut failed = false;
-    for name in targets {
+    for name in targets.into_iter().take_while(|_| !svc.stopping()) {
         if svc.with_read_store(|s| s.outbound_deferred(&name, Store::now_ts()))? {
             continue;
         }

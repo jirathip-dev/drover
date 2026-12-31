@@ -1,6 +1,6 @@
 [package]
 name = "drover-ratchet"
-description = "Drover's ratchet jobs, setup scan, hotspots, HAR filing and lessons"
+description = "Drover's ratchet jobs, setup scan, hotspots, tracker text and lessons"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,6 +21,7 @@ anyhow.workspace = true
 drover-base.workspace = true
 drover-har.workspace = true
 drover-laws.workspace = true
+drover-leakscan.workspace = true
 drover-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

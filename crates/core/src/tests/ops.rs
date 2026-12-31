@@ -1,3 +1,5 @@
+mod private_names;
+
 use super::{acted, demo_service, finish};
 use crate::config::RepoConfig;
 use crate::host::RepoHost;
@@ -16,8 +18,7 @@ fn ready_to_merge() -> Result<(
     std::sync::Arc<crate::shed::FakeLaneRunner>,
 )> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Add widget", "Please add a widget", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Add widget", "Please add a widget")?;
     svc.drive_now(Some("demo"), "test")?;
     host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
@@ -270,8 +271,7 @@ fn queue_update_workflow_keeps_what_drive_wrote_after_an_earlier_read() -> Resul
 #[test]
 fn waiting_refuses_when_shed_cannot_list_lanes() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Widget", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Widget", "")?;
     svc.drive_now(Some("demo"), "test")?;
     lanes.with_state(|s| s.fail_list = true)?;
     let err = err_text(svc.waiting(Some("demo")));
@@ -455,5 +455,68 @@ fn triage_gather_makes_no_digest_for_protected_strays_and_reports_partial_work()
     })?;
     let err = err_text(svc.triage_gather("demo", "test"));
     assert!(err.contains(&format!("#{}: gathered", first.number)), "{err}");
+    Ok(())
+}
+
+#[test]
+fn triage_gather_leaves_a_renamed_repos_digest_and_numbered_tasks_alone() -> Result<()> {
+    let (svc, host, _lanes) = demo_service(RepoConfig::default())?;
+    let old = host.create_issue("follow-ups: oldname", "- [ ] [bug] a, 2026-01-01\n- [ ] [bug] b\n", &[])?;
+    let task = host.create_issue("Follow-up #12: do X", "", &[])?;
+    let rep = svc.triage_gather("demo", "test")?;
+    assert!(rep.changed.is_empty(), "{rep:?}");
+    assert_eq!(rep.left.len(), 1, "{rep:?}");
+    assert!(rep.left.iter().any(|l| l.contains("`follow-ups: oldname`")), "{rep:?}");
+
+    let stray = host.create_issue("follow-up: [bug] y", "", &[])?;
+    let before = host.list_all_issues()?.len();
+    let refusals = [
+        err_text(svc.triage_gather("demo", "test")),
+        err_text(svc.triage_age("demo", 30, "test")),
+        err_text(svc.triage_dedupe("demo", "[bug] a", "[bug] b", "test")),
+        err_text(svc.triage_promote("demo", "[bug] a", "test")),
+    ];
+    for err in refusals {
+        let named = err.contains(&format!("#{} `follow-ups: oldname`", old.number));
+        assert!(
+            named && err.contains("retitle its digest to `follow-ups: demo`"),
+            "{err}"
+        );
+    }
+    assert_eq!(
+        host.list_all_issues()?.len(),
+        before,
+        "no second digest, nothing promoted"
+    );
+    for n in [old.number, task.number, stray.number] {
+        assert_eq!(host.get_issue(n)?.state, "open", "#{n}");
+    }
+    assert_eq!(host.get_issue(old.number)?.body, old.body);
+
+    host.with_state(|s| {
+        if let Some(i) = s.issues.get_mut(&old.number) {
+            i.title = "follow-ups: demo".into();
+        }
+    })?;
+    svc.triage_gather("demo", "test")?;
+    let digest = host.get_issue(old.number)?;
+    assert!(digest.body.starts_with(old.body.trim_end()), "{}", digest.body);
+    assert!(digest.body.contains("- [ ] [bug] y (from #3), "), "{}", digest.body);
+    assert_eq!(host.get_issue(stray.number)?.state, "closed");
+    assert_eq!(host.get_issue(task.number)?.state, "open");
+    assert_eq!(svc.triage_age("demo", 30, "test")?.changed.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn triage_gather_leaves_a_stray_with_a_long_body() -> Result<()> {
+    let (svc, host, _lanes) = demo_service(RepoConfig::default())?;
+    let long = host.create_issue("follow-up: [bug] long", &"x".repeat(2049), &[])?;
+    let short = host.create_issue("Follow-Up: [bug] short", &"x".repeat(2048), &[])?;
+    let rep = svc.triage_gather("demo", "test")?;
+    assert_eq!(rep.changed.len(), 1, "{rep:?}");
+    assert!(rep.left.iter().any(|l| l.contains("2049 bytes")), "{rep:?}");
+    assert_eq!(host.get_issue(long.number)?.state, "open");
+    assert_eq!(host.get_issue(short.number)?.state, "closed");
     Ok(())
 }

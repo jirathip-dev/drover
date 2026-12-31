@@ -1,4 +1,5 @@
 use super::demo_service_with;
+use super::jobs_api::job_off;
 use crate::config::{Config, Playbook, RepoConfig, ScheduledJobConfig};
 use crate::db::Store;
 use crate::doctor::{self, Status};
@@ -10,12 +11,12 @@ use crate::needs::{Kind, Need, NeedSpec, When};
 use crate::service::DroverService;
 use crate::setup_runner::{ToolOutput, ToolRunner};
 use crate::setup_scan::{
-    self, parse_tool_output_checked, record_scan_result, run_setup_job, scan_needs, scan_with_runner,
-    snapshot_from_store, DeclaredTool, Gap, ScanResult, Scope, EVENT_GAP_CLOSED, EVENT_SCANNED,
-    GATEKEEPER_OLD_PIN_GAP_ID,
+    self, record_scan_result, run_setup_job, scan_needs, scan_with_runner, snapshot_from_store, Gap, ScanResult, Scope,
+    EVENT_GAP_CLOSED, EVENT_SCANNED, GATEKEEPER_OLD_PIN_GAP_ID,
 };
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
+use drover_ratchet::test_support::tool_test_config;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,21 +62,13 @@ impl ToolRunner for FakeToolRunner {
 }
 
 struct DirWorktree {
-    root: PathBuf,
+    root: crate::scratch::ScratchDir,
 }
 
 impl DirWorktree {
     fn new(name: &str) -> Result<Self> {
-        let root = std::env::temp_dir().join(format!("drv-setup-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        std::fs::create_dir_all(&root)?;
+        let root = crate::scratch::ScratchDir::new(&format!("setup-{name}"))?;
         Ok(Self { root })
-    }
-}
-
-impl Drop for DirWorktree {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.root));
     }
 }
 
@@ -86,9 +79,7 @@ impl WorktreeManager for DirWorktree {
         Ok(dir)
     }
 
-    fn run_checks(&self, _cwd: &Path, _cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
         let dir = self.root.join(format!("{repo_name}-job-{job}"));
@@ -246,118 +237,6 @@ fn scan_needs_evaluates_all_when_and_kind_variants() -> Result<()> {
             "recipe-missing",
         ]
     );
-    Ok(())
-}
-
-fn tool_test_config() -> Config {
-    let mut cfg = Config::default();
-    cfg.repo.insert(
-        "app".into(),
-        RepoConfig {
-            slug: "org/app".into(),
-            ..RepoConfig::default()
-        },
-    );
-    cfg.repo.insert(
-        "gatekeeper".into(),
-        RepoConfig {
-            slug: "org/gatekeeper".into(),
-            ..RepoConfig::default()
-        },
-    );
-    cfg
-}
-
-#[test]
-fn tool_setup_json_parses_real_schema_and_collapses_bad_lines() -> Result<()> {
-    let cfg = tool_test_config();
-    let gk = DeclaredTool {
-        name: "gatekeeper".into(),
-        bin: Some("gatekeeper".into()),
-        repo: None,
-    };
-    let out = ToolOutput {
-        exit_code: Some(0),
-        stdout: [
-            r#"{"gap":"rust/coverage","what":"rust has no line coverage set up","fix":"install cargo-llvm-cov","scope":"repo"}"#,
-            r#"{"gap":"stale-pin","id":"pin-v1","fix":"update pin","scope":"tool","repo":"org/gatekeeper"}"#,
-            "not json at all",
-            "{also broken",
-            r#"{"gap":"missing-fix","fix":"","scope":"repo"}"#,
-        ]
-        .join("\n"),
-        stderr: String::new(),
-    };
-    let (gaps, clean) = parse_tool_output_checked(&gk, &out, &cfg);
-    assert!(!clean, "malformed JSONL lines must mark the tool probe unverified");
-    assert_eq!(gaps.len(), 3, "two valid lines + one collapsed bad-json-line gap");
-    let g0 = gaps.first().ok_or_else(|| anyhow!("missing gap 0"))?;
-    let g1 = gaps.get(1).ok_or_else(|| anyhow!("missing gap 1"))?;
-    let g2 = gaps.get(2).ok_or_else(|| anyhow!("missing gap 2"))?;
-    assert_eq!(g0.id, "gatekeeper:rust/coverage");
-    assert_eq!(g0.gap, "rust/coverage: rust has no line coverage set up");
-    assert_eq!(g0.scope, Scope::Repo);
-    assert_eq!(g1.id, "gatekeeper:pin-v1");
-    assert_eq!(
-        g1.scope,
-        Scope::Tool {
-            tool: "gatekeeper".into(),
-            fleet: Some("gatekeeper".into())
-        }
-    );
-    assert_eq!(g2.id, "gatekeeper:bad-json-line");
-    assert_eq!(
-        g2.scope,
-        Scope::Tool {
-            tool: "gatekeeper".into(),
-            fleet: Some("gatekeeper".into())
-        }
-    );
-    Ok(())
-}
-
-#[test]
-fn tool_setup_json_handles_unknown_subcommand_and_clean_exit() -> Result<()> {
-    let cfg = tool_test_config();
-    let shed = DeclaredTool {
-        name: "shed".into(),
-        bin: None,
-        repo: None,
-    };
-    let shed_out = ToolOutput {
-        exit_code: Some(2),
-        stdout: String::new(),
-        stderr: "error: unrecognized subcommand 'setup'\n".into(),
-    };
-    let (shed_gaps, shed_clean) = parse_tool_output_checked(&shed, &shed_out, &cfg);
-    assert!(!shed_clean);
-    let sg0 = shed_gaps.first().ok_or_else(|| anyhow!("missing shed gap"))?;
-    assert_eq!(shed_gaps.len(), 1);
-    assert_eq!(sg0.id, "shed:no-setup-json");
-    assert_eq!(
-        sg0.scope,
-        Scope::Tool {
-            tool: "shed".into(),
-            fleet: None
-        }
-    );
-
-    let gk = DeclaredTool {
-        name: "gatekeeper".into(),
-        bin: Some("gatekeeper".into()),
-        repo: None,
-    };
-    let (clean, gk_clean) = parse_tool_output_checked(
-        &gk,
-        &ToolOutput {
-            exit_code: Some(0),
-            stdout: String::new(),
-            stderr: String::new(),
-        },
-        &cfg,
-    );
-    assert!(gk_clean);
-    assert_eq!(clean.len(), 0);
     Ok(())
 }
 
@@ -540,9 +419,7 @@ fn multi_caller_tool_gap_files_once_on_tool_fleet_and_closes_when_all_callers_cl
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("tool-fleet")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let app1_host = hosts.get("app1").ok_or_else(|| anyhow!("missing app1 host"))?;
     let (broken, clean) = gk_rule_runners();
 
@@ -572,12 +449,7 @@ fn multi_caller_tool_gap_files_once_on_tool_fleet_and_closes_when_all_callers_cl
     assert_eq!(gk_host.list_issues(true)?.len(), 0);
 
     let comments = issue_comments(gk_host, gk_num)?;
-    assert!(
-        comments
-            .iter()
-            .any(|c| c.contains("verified on app2 at ") && !c.starts_with("gap fixed at ")),
-        "expected caller-attributed closure comment, got {comments:?}"
-    );
+    assert_eq!(comments, ["gap fixed (no longer reported by any caller)"]);
     let closed_ev = svc
         .recent_events(Some("gatekeeper"), 20)?
         .into_iter()
@@ -592,32 +464,67 @@ fn multi_caller_tool_gap_files_once_on_tool_fleet_and_closes_when_all_callers_cl
 }
 
 #[test]
+fn bug_199_a_private_scanned_repo_is_not_named_on_the_tracker_of_a_tool() -> Result<()> {
+    let wt = Arc::new(DirWorktree::new("private-caller")?);
+    let private = RepoConfig {
+        private_names: vec!["Globex".into()],
+        ..RepoConfig::default()
+    };
+    let repos = vec![("globex-portal", private), ("gatekeeper", RepoConfig::default())];
+    let (svc, hosts) = multi_repo_service(repos, wt_arc(&wt))?;
+    let said = r#"{"gap":"globex-rule","what":"Globex has no rule","fix":"add globex.toml","scope":"tool"}"#;
+    std::fs::create_dir_all(wt.root.join(".agents"))?;
+    let tool = "tool = [{ name = 'globex-lint', repo = 'gatekeeper' }]";
+    std::fs::write(wt.root.join(".agents/tools.toml"), tool)?;
+    let [shed, gatekeeper] = ["shed", "gatekeeper"].map(|quiet| (quiet, Some(0), "", ""));
+    let runner = |out| FakeToolRunner::new(&[("globex-lint", Some(0), out, ""), shed, gatekeeper]);
+    let failing = runner("").with_error("globex-lint", "timed out");
+    let mut done = Vec::new();
+    for runner in [runner(said), runner(said), failing, runner("")] {
+        let rep = run_setup_job(&svc, "globex-portal", &wt.root, true, &runner, "test")?;
+        done.push((rep.filed, rep.closed));
+    }
+    let of_tool = |list: &[String]| list.iter().filter(|l| l.starts_with("gatekeeper#")).count();
+    let counts: Vec<_> = done.iter().map(|(f, c)| (of_tool(f), of_tool(c))).collect();
+    assert_eq!(counts, [(1, 0), (0, 0), (1, 0), (0, 2)]);
+
+    let host = hosts.get("gatekeeper").ok_or_else(|| anyhow!("no host"))?;
+    let shown = host.with_state(|s| format!("{:?} {:?}", s.issues, s.comments))?;
+    assert!(shown.contains("setup: gatekeeper ***-lint:***-rule"), "{shown}");
+    assert!(!shown.to_lowercase().contains("globex"), "{shown}");
+    let events = serde_json::to_string(&svc.recent_events(Some("gatekeeper"), 20)?)?;
+    assert!(events.contains(r#""scanned_repo":"globex-portal""#), "{events}");
+    Ok(())
+}
+
+fn with_lint_gap_job(cmd: String) -> RepoConfig {
+    let setup = ScheduledJobConfig {
+        enabled: false,
+        ..setup_scan::job_config(&RepoConfig::default())
+    };
+    let lint_gap = ScheduledJobConfig {
+        kind: "command".into(),
+        interval_secs: Some(60),
+        cmd: Some(cmd),
+        close_gone: Some(true),
+        ..ScheduledJobConfig::default()
+    };
+    RepoConfig {
+        job: BTreeMap::from([("setup".into(), setup), ("lint-gap".into(), lint_gap)]),
+        ..RepoConfig::default()
+    }
+}
+
+#[test]
 fn generic_close_gone_command_job_files_and_auto_closes_items() -> Result<()> {
     let wt = Arc::new(DirWorktree::new("cmd-close-gone")?);
     let marker = wt.root.join("trigger.txt");
     std::fs::write(&marker, "on")?;
 
-    let mut rcfg = RepoConfig::default();
-    rcfg.job.insert(
-        "setup".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..setup_scan::job_config(&RepoConfig::default())
-        },
-    );
-    rcfg.job.insert(
-        "lint-gap".into(),
-        ScheduledJobConfig {
-            kind: "command".into(),
-            interval_secs: Some(60),
-            cmd: Some(format!(
-                "if [ -f '{}' ]; then printf '{{\"item\":\"rust-fmt\",\"report\":\"run cargo fmt\"}}\\n'; fi",
-                marker.display()
-            )),
-            close_gone: Some(true),
-            ..ScheduledJobConfig::default()
-        },
-    );
+    let rcfg = with_lint_gap_job(format!(
+        "if [ -f '{}' ]; then printf '{{\"item\":\"rust-fmt\",\"report\":\"run cargo fmt\"}}\\n'; fi",
+        marker.display()
+    ));
 
     let (svc, host, _lanes) = demo_service_with(rcfg, wt_arc(&wt))?;
     let _ = svc.run_due_jobs(true, Some("demo"), "test")?;
@@ -702,36 +609,6 @@ fn empty_scan(repo: &str, gaps: Vec<Gap>) -> ScanResult {
     }
 }
 
-#[test]
-fn setup_job_is_overridable_key_by_key() {
-    let mut rcfg = RepoConfig::default();
-    let default_job = setup_scan::job_config(&rcfg);
-    assert!(default_job.enabled);
-    assert_eq!(default_job.interval(), 86_400);
-    assert!(default_job.close_gone());
-
-    rcfg.job.insert(
-        "setup".into(),
-        ScheduledJobConfig {
-            kind: "command".into(),
-            interval_secs: Some(3600),
-            ..ScheduledJobConfig::default()
-        },
-    );
-    let overridden = setup_scan::job_config(&rcfg);
-    assert_eq!(overridden.interval(), 3600);
-    assert!(overridden.close_gone());
-
-    rcfg.job.insert(
-        "setup".into(),
-        ScheduledJobConfig {
-            close_gone: Some(false),
-            ..overridden
-        },
-    );
-    assert!(!setup_scan::job_config(&rcfg).close_gone());
-}
-
 fn gk_outage_runners() -> Vec<(&'static str, FakeToolRunner)> {
     vec![
         (
@@ -753,6 +630,12 @@ fn gk_outage_runners() -> Vec<(&'static str, FakeToolRunner)> {
     ]
 }
 
+fn gk_host_of(hosts: &BTreeMap<String, FakeHost>) -> Result<&FakeHost> {
+    hosts
+        .get("gatekeeper")
+        .ok_or_else(|| anyhow!("missing gatekeeper host"))
+}
+
 fn first_open_number(host: &FakeHost) -> Result<u64> {
     Ok(host
         .list_issues(true)?
@@ -769,9 +652,7 @@ fn tool_failure_timeout_missing_and_bad_jsonl_do_not_close_real_open_gaps() -> R
         wt_arc(&wt),
     )?;
     let demo_host = hosts.get("demo").ok_or_else(|| anyhow!("missing demo host"))?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let cwd = wt.root.join("demo-job-setup");
     std::fs::create_dir_all(&cwd)?;
 
@@ -907,9 +788,7 @@ fn removed_repo_from_config_does_not_keep_tool_gap_active_forever() -> Result<()
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("removed-repo-tool-gap")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let (broken, clean) = gk_rule_runners();
 
     let _ = run_setup_job(&svc, "app1", &dir1, true, &broken, "test")?;
@@ -953,27 +832,10 @@ fn malformed_close_gone_command_output_returns_error_and_keeps_issues_open() -> 
     let mode = wt.root.join("mode.txt");
     std::fs::write(&mode, "good")?;
 
-    let mut rcfg = RepoConfig::default();
-    rcfg.job.insert(
-        "setup".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..setup_scan::job_config(&RepoConfig::default())
-        },
-    );
-    rcfg.job.insert(
-        "lint-gap".into(),
-        ScheduledJobConfig {
-            kind: "command".into(),
-            interval_secs: Some(60),
-            cmd: Some(format!(
-                "if [ \"$(cat '{}')\" = 'good' ]; then printf '{{\"item\":\"rust-fmt\",\"report\":\"run cargo fmt\"}}\\n'; else printf 'corrupt-line\\n'; fi",
-                mode.display()
-            )),
-            close_gone: Some(true),
-            ..ScheduledJobConfig::default()
-        },
-    );
+    let rcfg = with_lint_gap_job(format!(
+        "if [ \"$(cat '{}')\" = 'good' ]; then printf '{{\"item\":\"rust-fmt\",\"report\":\"run cargo fmt\"}}\\n'; else printf 'corrupt-line\\n'; fi",
+        mode.display()
+    ));
 
     let (svc, host, _lanes) = demo_service_with(rcfg, wt_arc(&wt))?;
     let _ = svc.run_due_jobs(true, Some("demo"), "test")?;
@@ -1024,13 +886,7 @@ fn broken_builtin_ratchet_recipe_shows_up_as_required_setup_gap() -> Result<()> 
         slug: "org/demo".into(),
         ..RepoConfig::default()
     };
-    rcfg_off.job.insert(
-        "speed-build".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..ScheduledJobConfig::default()
-        },
-    );
+    rcfg_off.job.insert("speed-build".into(), job_off());
     cfg_off.repo.insert("demo".into(), rcfg_off);
     let res_off = scan_with_runner(&cfg_off, "demo", &wt.root, &runner)?;
     assert!(
@@ -1126,13 +982,17 @@ fn app_and_gk_fixture(name: &str) -> Result<(Arc<DirWorktree>, DroverService, Fa
         wt_arc(&wt),
     )?;
     let app_host = hosts.get("app").ok_or_else(|| anyhow!("missing app host"))?.clone();
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?
-        .clone();
+    let gk_host = gk_host_of(&hosts)?.clone();
     let cwd = wt.root.join("app-job-setup");
     std::fs::create_dir_all(&cwd)?;
     Ok((wt, svc, app_host, gk_host, cwd))
+}
+
+fn file_old_pin(svc: &DroverService, app_host: &FakeHost, cwd: &Path, runner: &FakeToolRunner) -> Result<u64> {
+    write_gatekeeper_pin(cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
+    let filed = run_setup_job(svc, "app", cwd, true, runner, "scheduler")?.filed;
+    assert_eq!(filed.len(), 1);
+    first_open_number(app_host)
 }
 
 fn old_gk_unknown_subcmd_runner() -> FakeToolRunner {
@@ -1268,9 +1128,7 @@ fn old_gatekeeper_pin_on_one_repo_does_not_block_tool_closures_across_fleet() ->
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("old-pin-fleet-closure")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let (broken, clean) = gk_rule_runners();
 
     write_gatekeeper_pin(&dir1, "[pin]\nversion = \"1.15.0\"\n", true)?;
@@ -1355,9 +1213,7 @@ fn old_gatekeeper_pin_selectively_retires_pre_upgrade_no_setup_json_issue() -> R
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("retire-pre-upgrade-no-setup-json")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let app2_host = hosts.get("app2").ok_or_else(|| anyhow!("missing app2 host"))?;
     let (_, clean) = gk_rule_runners();
 
@@ -1406,14 +1262,7 @@ fn malformed_gatekeeper_config_and_failed_wrapper_preserve_pin_issue() -> Result
     let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("malformed-pin-preserve")?;
     let (_, clean_runner) = gk_rule_runners();
 
-    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
-    assert_eq!(
-        run_setup_job(&svc, "app", &cwd, true, &old_gk_unknown_subcmd_runner(), "scheduler")?
-            .filed
-            .len(),
-        1
-    );
-    let pin_num = first_open_number(&app_host)?;
+    let pin_num = file_old_pin(&svc, &app_host, &cwd, &old_gk_unknown_subcmd_runner())?;
 
     write_gatekeeper_pin(&cwd, "[pin\nbroken = [\n", true)?;
     let parse_fail = FakeToolRunner::new(&[
@@ -1525,9 +1374,7 @@ fn unrelated_wrapper_error_does_not_file_pin_gap_or_retire_tool_gap() -> Result<
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("wrapper-error-no-retire")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let app2_host = hosts.get("app2").ok_or_else(|| anyhow!("missing app2 host"))?;
 
     write_gatekeeper_pin(&dir2, "packs = []\n", true)?;
@@ -1606,12 +1453,7 @@ fn malformed_leading_zero_semver_preserves_pin_issue() -> Result<()> {
     let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("leading-zero-semver")?;
     let (_, clean) = gk_rule_runners();
 
-    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
-    assert_eq!(
-        run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?.filed.len(),
-        1
-    );
-    let pin_num = first_open_number(&app_host)?;
+    let pin_num = file_old_pin(&svc, &app_host, &cwd, &clean)?;
 
     let cfg = svc.config_snapshot()?;
     for bad_ver in ["1.015.0", "01.15.0", "1.15.00", "+1.15.0", "1.15.0-01", "1.15"] {
@@ -1687,12 +1529,7 @@ fn checkout_config_reads_reject_symlinks_and_oversized_files() -> Result<()> {
     let (_wt, svc, app_host, _gk_host, cwd) = app_and_gk_fixture("bounded-config-reads")?;
     let (_, clean) = gk_rule_runners();
 
-    write_gatekeeper_pin(&cwd, "[pin]\nversion = \"1.12.0\"\n", true)?;
-    assert_eq!(
-        run_setup_job(&svc, "app", &cwd, true, &clean, "scheduler")?.filed.len(),
-        1
-    );
-    let pin_num = first_open_number(&app_host)?;
+    let pin_num = file_old_pin(&svc, &app_host, &cwd, &clean)?;
 
     let cfg = svc.config_snapshot()?;
     let gk_cfg = cwd.join(".gatekeeper/config.toml");
@@ -1759,9 +1596,7 @@ fn punctuated_argument_diagnostics_do_not_match_setup_json_or_retire_tool_gap() 
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("punctuated-arg-diag")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let (_, clean) = gk_rule_runners();
 
     write_gatekeeper_pin(&dir2, "packs = []\n", true)?;
@@ -1920,9 +1755,7 @@ fn wrapper_helper_and_unattributed_diagnostics_do_not_retire_tool_gap() -> Resul
     let MultiCallerFixture {
         svc, hosts, dir1, dir2, ..
     } = multi_caller_gk_fixture("helper-diag-no-retire")?;
-    let gk_host = hosts
-        .get("gatekeeper")
-        .ok_or_else(|| anyhow!("missing gatekeeper host"))?;
+    let gk_host = gk_host_of(&hosts)?;
     let app2_host = hosts.get("app2").ok_or_else(|| anyhow!("missing app2 host"))?;
 
     write_gatekeeper_pin(&dir2, "packs = []\n", true)?;

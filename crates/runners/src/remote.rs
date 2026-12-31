@@ -1,6 +1,6 @@
 use crate::check_runner::Runner;
 use crate::config::{RepoConfig, PRIVATE_NAMES_ENV};
-use crate::model::RemotePass;
+use crate::model::{Failed, RemotePass};
 use crate::needs::{self, Need};
 use crate::process::{
     self,
@@ -9,8 +9,8 @@ use crate::process::{
 };
 use crate::ratchet::check::Lab;
 use crate::ratchet::invariants::LawListChange;
-use crate::ratchet::measure::NetworkAb;
-use crate::ratchet::recipe::{Metric, Network, Resolved};
+use crate::ratchet::lower_counts::Names;
+use crate::ratchet::recipe::{Metric, Resolved};
 use crate::worktree::{manager::WorktreeManager, Bounds};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -21,12 +21,15 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod failed;
+pub mod lane_command;
 mod outcome;
 mod outgoing;
 mod repeat;
 #[cfg(test)]
 mod tests;
 
+pub use failed::{failed_in, MOST_TESTS};
 use outcome::Seen;
 pub use repeat::{gate_passed, gates_to_repeat, Repeat};
 
@@ -41,7 +44,7 @@ const NO_OUTCOME: &str = "the runner left no outcome";
 const SCRIPT: &str = r#"set -u
 head=$1 base=$2 run=$3 check=$4 out=target/gatekeeper
 shift 4
-mkdir -p "$out" && rm -f "$out/report.json" "$out/drover-run.json" || exit 1
+mkdir -p "$out" && rm -f "$out/report.json" "$out/drover-run.json" "$out/drover-failed.txt" || exit 1
 if [ "$(git rev-parse HEAD)" != "$head" ] || ! git diff --quiet HEAD --; then
   echo "drover: this machine does not hold commit $head" >&2
   exit 1
@@ -66,12 +69,13 @@ else
   done
   [ -z "$all" ] || printf '%s]' "$all" >"$out/report.json"
 fi
+grep -HE -m 200 '^(failed|flaky): ' "$out"/*.log >"$out/drover-failed.txt" 2>/dev/null || :
 printf '{"run":"%s","head":"%s","exit":%s}\n' "$run" "$(git rev-parse HEAD)" "$code" >"$out/drover-run.json"
 exit "$code"
 "#;
 
 pub enum Finished {
-    Red(String, Vec<String>, Option<RemotePass>),
+    Red(String, Failed, Option<RemotePass>),
     Passed(RemotePass, String, Clock),
 }
 
@@ -128,6 +132,7 @@ struct Judged {
     passed: Vec<String>,
     after: Vec<String>,
     elsewhere: Vec<String>,
+    tests: BTreeMap<String, Vec<String>>,
 }
 
 impl Plan {
@@ -261,19 +266,20 @@ fn sharded_rows(doc: &Value) -> Result<Vec<((String, String), &Value)>> {
     Ok(all)
 }
 
+fn fact<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+    let facts = status.split(" why=").next()?;
+    let mut words = facts.split_whitespace();
+    words.find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
+}
+
 fn ran_on(status: &str) -> Result<(String, i64)> {
-    let (facts, why) = status.split_once(" why=").unwrap_or((status, ""));
-    let fact = |name: &str| {
-        facts
-            .split_whitespace()
-            .find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
-    };
-    let outcome = fact("outcome").context(NO_OUTCOME)?;
-    let said = if why.trim().is_empty() { outcome } else { why.trim() };
+    let why = status.split_once(" why=").map_or("", |(_, why)| why.trim());
+    let outcome = fact(status, "outcome").context(NO_OUTCOME)?;
+    let said = if why.is_empty() { outcome } else { why };
     ensure!(outcome == "ran", "{said}");
-    let machine = fact("machine").context("the runner named no machine")?;
+    let machine = fact(status, "machine").context("the runner named no machine")?;
     ensure!(machine != "local", "the runner used this host");
-    Ok((machine.into(), fact("exit").context("no exit code")?.parse()?))
+    Ok((machine.into(), fact(status, "exit").context("no exit code")?.parse()?))
 }
 
 pub fn remove(path: &Path) -> Result<()> {
@@ -294,6 +300,7 @@ impl Remote<'_> {
             limit: Some(self.clock.left()?),
             stop: Some(self.stop),
             hold: None,
+            keep: None,
         })
     }
 
@@ -303,7 +310,10 @@ impl Remote<'_> {
         ensure!(seen.head.is_none_or(|h| h == c.head), "the worktree left the PR head");
         ensure!(seen.dirty != Some(true), "the worktree has uncommitted changes");
         let sent = format!("{}\n{}", self.cfg.integration, c.body);
-        ensure!(self.cfg.scrub(&sent) == sent, "the PR body holds a private name");
+        ensure!(
+            self.cfg.scrub_outgoing(&sent)? == sent,
+            "the PR body holds a private name"
+        );
         Ok(())
     }
 
@@ -313,14 +323,14 @@ impl Remote<'_> {
         let mut here = Vec::new();
         if plan.gates.get(HYGIENE).is_some_and(|planned| planned.runs) {
             let (cwd, gate) = (self.request.cwd, one_gate(self.request.command, HYGIENE));
-            let env = self.cfg.lane_env();
+            let env = self.cfg.lane_env()?;
             self.worktrees.confirm_base(self.cfg, cwd, &self.bounds()?)?;
             let (ok, tail) = self
                 .worktrees
                 .run_checks_limited(cwd, &gate, &env, None, &self.bounds()?)?;
             if !ok {
                 let tail = format!("{tail}\n{HYGIENE} failed on this host, nothing was sent");
-                return Ok(Finished::Red(tail, vec![HYGIENE.into()], None));
+                return Ok(Finished::Red(tail, vec![HYGIENE.into()].into(), None));
             }
             here.push(HYGIENE.to_string());
         }
@@ -355,7 +365,7 @@ impl Remote<'_> {
         let left = judged.elsewhere.into_iter().chain(judged.after);
         let pass = RemotePass {
             runner: self.runner.name,
-            machine,
+            machine: self.cfg.scrub(&machine),
             head: self.request.head.into(),
             base: self.cfg.integration.clone(),
             body_digest: crate::check_runner::digest(self.request.body),
@@ -364,9 +374,9 @@ impl Remote<'_> {
             left: if red { Vec::new() } else { left.collect() },
         };
         Ok(if red {
-            Finished::Red(tail, judged.failed, Some(scrubbed(pass, self.cfg)))
+            Finished::Red(tail, Failed::new(judged.failed, judged.tests), Some(pass))
         } else {
-            Finished::Passed(scrubbed(pass, self.cfg), tail, self.clock)
+            Finished::Passed(pass, tail, self.clock)
         })
     }
 
@@ -385,9 +395,9 @@ impl Remote<'_> {
     fn once(&self, plan: &Plan, gates: &[String], dir: &Path) -> Result<(Judged, String, String)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let c = &self.request;
-        let [report, receipt, status] = [REPORT, RECEIPT, STATUS].map(|f| dir.join(f));
+        let [report, receipt, status, names] = [REPORT, RECEIPT, STATUS, failed::NAMES].map(|f| dir.join(f));
         std::fs::create_dir_all(dir.join(crate::needs::GATE_DIR))?;
-        for stale in [&report, &receipt, &status] {
+        for stale in [&report, &receipt, &status, &names] {
             remove(stale)?;
         }
         let run = format!(
@@ -408,7 +418,9 @@ impl Remote<'_> {
                 .arg(&status)
                 .arg("--dir")
                 .arg(dir)
-                .args(["--env", BODY_ENV, "--out", REPORT, "--out", RECEIPT, "--"])
+                .args(["--env", BODY_ENV])
+                .args(failed::outs(self.cfg))
+                .arg("--")
                 .args(["sh", "-c", SCRIPT, "drover-check", c.head, &self.cfg.integration, &run])
                 .arg(needs::gatekeeper_check_cmd())
                 .args(gates)
@@ -425,11 +437,14 @@ impl Remote<'_> {
             c.head
         );
         let report = read_json(&report, "Gatekeeper report")?;
-        let judged = if gates.is_empty() {
+        let mut judged = if gates.is_empty() {
             plan.judge(&report, exit)?.without_hygiene()
         } else {
             repeat::judge_each(plan, gates, &report, exit)?
         };
+        let names = std::fs::read(&names).unwrap_or_default();
+        judged.tests = failed::sent_back(self.cfg, &report, &String::from_utf8_lossy(&names));
+        judged.tests.retain(|gate, _| judged.failed.contains(gate));
         let tail = crate::worktree::output_tail(&out);
         let tail = tail.replace(&*dir.to_string_lossy(), &c.cwd.to_string_lossy());
         Ok((judged, machine, tail))
@@ -477,6 +492,9 @@ impl Lab for ReadingLab {
     fn host(&self) -> String {
         self.lab.host()
     }
+    fn mask(&self, text: &str) -> String {
+        self.lab.mask(text)
+    }
     fn resolve(&mut self, job: &str) -> Result<Resolved> {
         self.lab.resolve(job)
     }
@@ -487,9 +505,8 @@ impl Lab for ReadingLab {
         self.must_measure = true;
         bail!("measured by the local check worker")
     }
-    fn ab_network(&mut self, _job: &str, _net: &Network) -> Result<NetworkAb> {
-        self.must_measure = true;
-        bail!("measured by the local check worker")
+    fn names(&mut self, metric: &Metric) -> Result<Option<Names>> {
+        self.lab.names(metric)
     }
     fn law_list_change(&mut self) -> Result<Option<LawListChange>> {
         self.lab.law_list_change()

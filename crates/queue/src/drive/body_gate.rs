@@ -150,7 +150,7 @@ impl Gate {
             cfg.integration.replace('\'', ""),
             pr_body::EARLY_BODY
         );
-        let (ok, tail) = worktrees.run_checks_limited(cwd, &command, &cfg.lane_env(), None, &bounds)?;
+        let (ok, tail) = worktrees.run_checks_limited(cwd, &command, &cfg.lane_env()?, None, &bounds)?;
         let tail: String = cfg.scrub(tail.trim()).chars().take(OUTPUT_CHARS).collect();
         let report = remote::read_json(&report, "Gatekeeper report").map_err(|e| anyhow!("{e:#}: {tail}"))?;
         let outcome = remote::rows(&report)?
@@ -350,8 +350,7 @@ impl Early<'_> {
         output: &str,
         report: &mut DriveReport,
     ) -> Result<bool> {
-        let state = entry.workflow.body_gate_for(pr.number);
-        if state.requests >= MAX_REQUESTS {
+        if entry.workflow.body_gate_for(pr.number).requests >= MAX_REQUESTS {
             return Ok(false);
         }
         let text = format!(
@@ -361,7 +360,7 @@ impl Early<'_> {
             pr.head_sha,
             correction(gate, self.ctx.cfg)
         );
-        if let Err(err) = self.ctx.lanes.send_lane(&lane.name, &text) {
+        if let Err(err) = crate::cloud::tell(self.ctx.lanes, (self.ctx.cfg, self.ctx.cloud), entry, &lane.name, &text) {
             self.say(
                 entry,
                 report,
@@ -370,6 +369,7 @@ impl Early<'_> {
             return Ok(false);
         }
         let now = Store::now_ts();
+        let state = entry.workflow.body_gate_for(pr.number);
         state.requests = state.requests.saturating_add(1);
         state.asked = Some(BodyAsk {
             lane: lane.name.clone(),
@@ -543,6 +543,7 @@ impl Early<'_> {
             |e| {
                 e.head_sha = Some(pr.head_sha.clone());
                 e.waiting = Some(FIX_REASON.into());
+                e.workflow.review_rounds.fix = None;
                 let state = e.workflow.body_gate_for(pr.number);
                 state.requests = state.requests.saturating_add(1);
             },

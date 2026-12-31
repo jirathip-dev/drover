@@ -1,7 +1,8 @@
 mod form;
 mod land;
 mod merging;
-mod rounds;
+mod premerge;
+pub(super) mod rounds;
 
 use crate::records::batch::{numbers, short, Batch, Member, Phase, Step, BRANCH_PREFIX, MEMBER_WAIT, RUNNING};
 pub(crate) use crate::worktree::batch_tree::{BatchTree, CheckRun, DIR};
@@ -9,16 +10,17 @@ pub(crate) use form::Pool;
 pub(crate) use merging::MERGING;
 use merging::{clock, Seen};
 
-use super::checks::{gate_invocation, record_failure, Reservation, Work};
+use super::checks::{gate_invocation, Reservation, Work};
+use super::full_turn::{admit_batch, CAPACITY_WAIT};
 use super::slot::Slot;
 use super::{pr_body, DriveReport, DriveTurn, LaneCtx, PrSnapshot, RepoHost, WorktreeManager};
 use crate::check_runner::{Runner, WORKER_WAIT};
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
-use crate::model::{AloneCode, BatchMark, BatchPeer, BatchPlace, ChecksAlone, HostPr, IssueStage, QueueEntry};
-use crate::process::{is_timeout, Clock, TimedOut};
-use crate::ratchet::check::{run_guards, run_with_access, Lab, Pr};
+use crate::model::{AloneCode, BatchMark, BatchPeer, BatchPlace, ChecksAlone, Failed, HostPr, IssueStage, QueueEntry};
+use crate::process::{is_timeout, unless_stopped, Clock, TimedOut};
+use crate::ratchet::check::{run_with_access, Lab, Pr};
 use crate::repo_ctx::RepoConventions;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::json;
@@ -121,7 +123,7 @@ fn check_alone(
     record_left_out(store, repo, actor, m, why)
 }
 
-fn one_line(why: &str) -> String {
+pub(super) fn one_line(why: &str) -> String {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     why.chars().take(WHY_CHARS).collect()
 }
@@ -132,10 +134,10 @@ pub struct BatchCheck {
     pub(crate) lead: u64,
     pub(crate) head: String,
     base: String,
-    members: Vec<Member>,
+    pub(super) members: Vec<Member>,
     measured: bool,
     gate_body: Option<String>,
-    count: usize,
+    pub(super) count: usize,
     pub(crate) cwd: PathBuf,
     command: String,
     pub(crate) overflow: bool,
@@ -143,8 +145,8 @@ pub struct BatchCheck {
 }
 
 pub enum Verdict {
-    Green,
-    Red(String, Vec<String>),
+    Green(Vec<String>),
+    Red(String, Failed),
     HostError(String),
     LeftOut(Vec<(Member, ChecksAlone)>),
 }
@@ -152,7 +154,7 @@ pub enum Verdict {
 impl Verdict {
     fn word(&self) -> &'static str {
         match self {
-            Self::Green => "passed",
+            Self::Green(_) => "passed",
             Self::Red(..) => "failed",
             Self::HostError(_) => "hit a host error",
             Self::LeftOut(_) => "left PRs out",
@@ -197,8 +199,12 @@ impl BatchCheck {
         worktrees: &dyn WorktreeManager,
         actor: &str,
         wait: std::time::Duration,
+        stop: &dyn Fn() -> bool,
     ) -> Result<Option<Verdict>> {
-        match (self.run_within(cfg, store, worktrees, actor, wait), self.runner.limit()) {
+        match (
+            self.run_within(cfg, store, worktrees, actor, wait, stop),
+            self.runner.limit(),
+        ) {
             (Err(err), Some(limit)) if is_timeout(&err) => Ok(Some(Verdict::HostError(TimedOut(limit).to_string()))),
             (ran, _) => ran,
         }
@@ -211,20 +217,14 @@ impl BatchCheck {
         worktrees: &dyn WorktreeManager,
         actor: &str,
         wait: std::time::Duration,
+        stop: &dyn Fn() -> bool,
     ) -> Result<Option<Verdict>> {
         let tree = worktrees
             .batch_tree()
             .ok_or_else(|| anyhow!("no scratch worktree support"))?;
-        let mut env = cfg.lane_env();
-        let permit = match &cfg.command_pool {
-            Some(pool) => match pool.check(self.lead, wait)? {
-                Some(permit) => {
-                    permit.mark(&mut env);
-                    Some(permit)
-                }
-                None => return Ok(None),
-            },
-            None => None,
+        let mut env = cfg.lane_env()?;
+        let Some((_turn, permit)) = admit_batch(cfg, self.lead, wait, stop, &mut env)? else {
+            return Ok(None);
         };
         let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
         let mut guards = Guards {
@@ -250,7 +250,7 @@ impl BatchCheck {
     pub fn defer_capacity(&self, store: StoreAccess<'_>) -> Result<()> {
         store.with(|s| {
             s.in_immediate_tx(|s| match s.batch_get(&self.repo, &self.id)? {
-                Some(batch) if batch.active() => show(s, &batch, crate::heavy::commands::WAIT),
+                Some(batch) if batch.active() => show(s, &batch, CAPACITY_WAIT),
                 _ => Ok(()),
             })
         })
@@ -273,7 +273,10 @@ impl BatchCheck {
                         self.leave_out(s, &batch, &out, actor)?;
                         return Ok(true);
                     }
-                    Verdict::Green => {
+                    Verdict::Green(notes) => {
+                        if let Some(fields) = data.as_object_mut().filter(|_| !notes.is_empty()) {
+                            fields.insert("notes".into(), json!(notes));
+                        }
                         batch.good = self.count;
                         batch.measured = true;
                         settled_check(&mut batch, s)?;
@@ -284,9 +287,9 @@ impl BatchCheck {
                         batch.measured = true;
                         batch.log.clone_from(&tail);
                         if let Some(fields) = data.as_object_mut() {
-                            fields.insert("failed_gates".into(), json!(failed));
+                            fields.insert("failed_gates".into(), json!(failed.gates));
                         }
-                        batch.failed_gates = failed;
+                        batch.failed = failed;
                         settled_check(&mut batch, s)?;
                         ("batch-checks-fail", "tail", json!(tail))
                     }
@@ -390,27 +393,12 @@ impl Guards<'_> {
                 body: &m.body,
             };
             let outcome = run_with_access(self.store, &pr, self.lab()?.as_deref_mut(), self.actor)?;
-            self.in_time()?;
+            self.in_time().and_then(|()| outcome.host_worked())?;
             left_out.extend(outcome.checks_alone().map(|why| (m.clone(), self.scrubbed(&why))));
         }
         self.tree.switch(self.cfg, &check.cwd, &check.head)?;
         check.write_body()?;
         Ok(left_out)
-    }
-
-    fn combined(&self) -> Result<Verdict> {
-        let Some(mut lab) = self.lab()? else {
-            return Ok(Verdict::Green);
-        };
-        let outcome = run_guards(lab.as_mut(), &self.check.base, &self.check.head)?;
-        self.in_time()?;
-        if !outcome.refusals.is_empty() {
-            return Ok(Verdict::Red(self.cfg.scrub(&outcome.report()), Vec::new()));
-        }
-        Ok(outcome.checks_alone().map_or(Verdict::Green, |why| {
-            let why = self.scrubbed(&why);
-            Verdict::LeftOut(self.check.members.iter().map(|m| (m.clone(), why.clone())).collect())
-        }))
     }
 }
 
@@ -600,11 +588,12 @@ impl BatchCtx<'_> {
         let claim = |s: &Arc<Slot>| s.claim(Reservation::batch(&check, self.cfg()), check.runner.settings.slots());
         let _held = match turn.slots.as_ref().map(claim).transpose() {
             Ok(held) => held,
-            Err(err) => return self.host_trouble(batch, &err).map(|()| false),
+            Err(err) => return self.host_trouble(batch, &unless_stopped(err)?).map(|()| false),
         };
         let store = self.lane.store;
         store.with(|s| self.event(s, None, "batch-checks-started", &check.event()))?;
-        match check.run(self.cfg(), store, self.worktrees, self.actor, std::time::Duration::ZERO) {
+        let wait = std::time::Duration::ZERO;
+        match check.run(self.cfg(), store, self.worktrees, self.actor, wait, &|| false) {
             Ok(Some(verdict)) => {
                 let kind = verdict.word();
                 let left_out = matches!(verdict, Verdict::LeftOut(_));
@@ -695,31 +684,21 @@ impl BatchCtx<'_> {
                 self.cfg().integration
             )
         };
-        let findings = format!(
-            "The combined check of batch {} failed once this PR was added {context}:\n```\n{}\n```",
-            batch.id,
-            batch.log.trim()
-        );
+        let failed = premerge::Failed {
+            findings: format!(
+                "The combined check of batch {} failed once this PR was added {context}:\n```\n{}\n```",
+                batch.id,
+                batch.log.trim()
+            ),
+            tail: batch.log.clone(),
+            check: batch.failed.clone(),
+        };
         batch.bad = None;
         batch.phase = Phase::Landing;
         let id = batch.id.clone();
         self.tx(|s| {
             release(s, self.repo(), &rest)?;
-            save_member(s, self.repo(), culprit.issue, |e| {
-                if e.head_sha.as_deref() != Some(culprit.head.as_str()) {
-                    return;
-                }
-                e.workflow.batch_mark = Some(BatchMark::culprit(&culprit.head, &id));
-                e.waiting = Some(format!("checks failed in batch {id}"));
-                record_failure(e, culprit.pr, &culprit.head, &findings, &batch.failed_gates);
-            })?;
-            self.event(
-                s,
-                Some(culprit.issue),
-                "batch-culprit",
-                &json!({"batch": id, "pr": culprit.pr, "head_sha": culprit.head, "after": batch.members.iter()
-                    .map(|m| m.issue).collect::<Vec<_>>(), "tail": batch.log}),
-            )?;
+            self.send_back(s, &id, &culprit, &batch.members, &failed)?;
             if batch.members.is_empty() {
                 s.batch_delete(self.repo(), &id)
             } else {

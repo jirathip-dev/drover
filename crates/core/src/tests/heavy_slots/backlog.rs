@@ -97,7 +97,8 @@ fn accumulated_credit_does_not_override_recovery_or_overlap() -> Result<()> {
     fleet.svc.with_store_ro(|s| s.queue_upsert(&entry))??;
     let first = seed_heavy_pr(&fleet, "app", PrSeed::failing(20, 3, &["a.rs"]))?;
     let second = seed_heavy_pr(&fleet, "app", PrSeed::failing(30, 3, &["b.rs"]))?;
-    let overlap = seed_heavy_pr(&fleet, "app", PrSeed::ready(40, 0, &["a.rs"]))?;
+    let ahead = seed_heavy_pr(&fleet, "app", PrSeed::ready(35, 0, &["c.rs"]))?;
+    let overlap = seed_heavy_pr(&fleet, "app", PrSeed::ready(40, 0, &["c.rs"]))?;
     for n in [first, second] {
         let mut repair = fleet.entry("app", n)?;
         repair.failed_heads = vec!["1".repeat(40), "2".repeat(40)];
@@ -109,10 +110,43 @@ fn accumulated_credit_does_not_override_recovery_or_overlap() -> Result<()> {
     assert_eq!(fleet.events("spawn-fix")?, 2);
     assert_eq!(fleet.events("spawn-review")?, 0);
     fleet.svc.drive_now(Some("app"), "test")?;
-    assert_eq!(fleet.events("spawn-review")?, 0);
+    assert_eq!(fleet.events("spawn-review")?, 1);
     assert!(fleet
         .entry("app", overlap)?
         .waiting
-        .is_some_and(|w| w.starts_with(&format!("held behind #{first} "))));
+        .is_some_and(|w| w.starts_with(&format!("held behind #{ahead} "))));
+    Ok(())
+}
+
+#[test]
+fn issue_148_no_heavy_lane_starts_while_shed_cannot_list_the_lanes() -> Result<()> {
+    let fleet = Fleet::new(2)?;
+    fleet.lanes.with_state(|s| s.fail_list = true)?;
+    fleet.drive()?;
+    let started: Vec<String> = fleet.lanes.with_state(|s| s.lanes.keys().cloned().collect())?;
+    assert_eq!(started, ["drv-web-1-impl"]);
+    Ok(())
+}
+
+#[test]
+fn issue_507_the_plan_for_build_slots_also_lets_a_pr_pass_one_in_a_fix_lane() -> Result<()> {
+    let fleet = Fleet::build_custom(2, Some(0), 12, Some("cargo test"), |r| {
+        r.finish_prs_first = true;
+        r.fast_path_max_bypasses = 2;
+    })?;
+    park_initial_issues(&fleet, &["app", "big", "web"])?;
+    let in_repair = seed_heavy_pr(&fleet, "app", PrSeed::failing(20, 3, &["a.rs"]))?;
+    let behind = seed_heavy_pr(&fleet, "app", PrSeed::ready(40, 0, &["a.rs"]))?;
+    let blocked = seed_heavy_pr(&fleet, "app", PrSeed::ready(50, 0, &["a.rs"]).blocked(vec![in_repair]))?;
+    fleet.drive()?;
+    assert_eq!(fleet.entry("app", in_repair)?.stage, IssueStage::Fix);
+    let to_check = seed_heavy_pr(&fleet, "app", PrSeed::ready(30, 0, &["b.rs"]))?;
+    let done = fleet.drive()?;
+    let place = |of: &str| done.iter().position(|a| a.starts_with(of));
+    let review = place(&format!("app#{behind}: spawned review"));
+    let check = place(&format!("app#{to_check}: PR #"));
+    assert!(review.is_some() && review < check, "{done:?}");
+    let waiting = fleet.entry("app", blocked)?.waiting;
+    assert_eq!(waiting, Some(format!("blocked by #{in_repair}")));
     Ok(())
 }

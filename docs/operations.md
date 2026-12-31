@@ -14,16 +14,41 @@ fails. Read-only.
 | ``account `<name>` `` | a configured `account` / `default_account` is missing from shed or signed out |
 | `anvil <api>` | an Anvil repo's `api_url` `/api/v1/health` is not `{"ok": true}` |
 | `gatekeeper <repo>` | the repo has `.gatekeeper/config.toml` on its integration branch but no `.gatekeeper/run` wrapper and no `gatekeeper` on PATH, so its gate never runs (a configured `check_cmd` wins; no gatekeeper and no `check_cmd` is a warning) |
+| `required_checks <repo>` | warns when a `github` or `azure` repo has no `required_checks`, because none of its PRs can merge. See [required checks](configuration.md#required-checks-on-github-and-azure) |
 | `backup …` | `[backup]` is set and one of these is true: `litestream` is missing, the config was never installed, the configured databases cannot be streamed together, no Litestream or more than one runs with it, the newest upload of a database is more than `max_lag_secs` older than its newest write, or its sync errors have repeated for that long. When only a Litestream with other or unknown settings runs, the row is a warning, because Drover cannot see its uploads. See [the backup stream](configuration.md#the-backup-stream) |
+| `mirror <repo> <branch> <host>` | the mirror keeps failing: three failed pushes in a row, or one the leak scan refused. One or two failed pushes, or pushes nobody can confirm, are a warning. Without a failed push there is one `mirrors` row |
 | `worktrees <repo>` | warns on issue worktrees no queued or in-flight issue owns, and names the dirty ones `clean` will keep |
 
 ## `drover waiting [--repo r]`
 
 One line per queued or in-flight issue: `<repo> #<n> <who>: <why> (<stage>, <age>) → <next command>`. `who` is
 `owner`, `drive`, `ci`, `reviewer` or `lane`. The first that applies wins: repo paused, parked, open owner ask,
-unmerged blocker (naming an unqueued one), a live review or work lane, a land hold, conflict, checks pending, checks
-failing, then for issues not started yet the recovery-cut cap, the full in-flight cap, or "next in the queue".
+unmerged blocker (naming an unqueued one), a live review or work lane, a land hold, a held PR that needs a setting or an
+answer from the owner, conflict, checks pending, checks failing, then for issues not started yet the full in-flight cap,
+`auto_recovery` with the issues that keep failing, or "next in the queue". When the cap and `auto_recovery` both hold an
+issue, the line names both.
 It refuses to answer when shed can't list lanes, since it then can't tell a live lane from a gone one.
+
+### A lane or check that cannot start
+
+An error while Drover prepares the checkout or starts the lane of one issue holds only that issue. The rest of the repo
+goes on in the same pass. The issue's reason starts with `preparing the checkout failed` or `starting a lane failed` and
+names the try and the pause before the next one: 30 seconds, then 1, 2 and at most 5 minutes. The first failure writes a
+`drive-error` event with the issue number, the `step` (`worktree` or `lane`) and the `error`. More failures of the same
+step in a row write no event, also when the text differs: `drover waiting` shows the newest text. A success ends the row.
+
+During the pause the issue starts no lane, no check and no update of its PR, and joins no batch. A PR that is ready
+still lands. The repo's `drive-error` alert stays on while an issue is paused. A parked or claimed issue, or one that
+waits for your answer, does not keep it on.
+
+`worktree … deferred while <lane> is active` and `checkout in use by <lane>` are normal waits, with no event and no
+pause: a lane still uses that checkout. It goes on when the lane ends or is closed.
+
+An error of the whole repo still ends its pass, with a `drive-error` that has no issue number: the host does not
+answer, Shed cannot list lanes, the first clone fails, or the state database cannot be read or written.
+
+If Shed gives no clear answer to a start, the lane may be running. Its place in `max_in_flight` and its build slot count
+as taken for the rest of that pass. The next pass counts from Shed's list.
 
 ## Local checks during a daemon drive
 
@@ -41,12 +66,39 @@ the drive lock. Before removing a checkout it checks live lanes and the current 
 A busy drive defers the removal. The worker's checkout and measurement base stay protected, and
 `clean --yes` asks you to retry after the run. An unlocked file left by a stopped daemon is harmless. Do not remove the lock file.
 
-While a check runs, the daemon looks at the PR on its host about once a minute. If the PR has another head, or was closed
-or merged, the check ends early: its command gets `TERM` and up to 10 seconds to clean up, then `KILL`. A
-`checks-stale` event names both commits as `head_sha` and `new_head_sha`, with the PR's state in `pr_state`. It uses no
-fix round, the old commit is not tried again, and the new one is checked next. A push that only merges the base counts
-as a new commit too. When the host cannot be reached, or only the PR text changed, the check goes on. Batch checks and
-the checks of a manual `drover drive` are not stopped this way.
+While a check runs, the daemon looks at the PR on its host about once a minute. If the PR has another head or another
+text, or was closed or merged, the check ends early: its command gets `TERM` and up to 10 seconds to clean up, then
+`KILL`. A `checks-stale` event names both commits as `head_sha` and `new_head_sha`, with the PR's state in `pr_state`,
+and gives the `reason`. It uses no fix round. An old commit is not tried again, and the next check takes the PR as it
+is then. A push that only merges the base counts as a new commit too. When the host cannot be reached, the check goes
+on. Batch checks and the checks of a manual `drover drive` are not stopped this way.
+
+The `reason` is `new head`, `text changed`, `PR closed`, `PR changed` (draft, branch or base), `queue entry changed`,
+`settings changed` or `checkout changed`. The issue then shows `the check no longer counts` with that reason, and while the
+repo is paused that it waits for the end of the pause. Drover looks once more at the PR, the queue and the
+checkout before it repeats a failed check, and does not repeat one whose result can no longer count. When the host
+cannot be reached, a change in the queue or the checkout is enough; `new_head_sha` and `pr_state` are then `null`.
+
+Two things leave the result of a running check alone:
+
+- **A claim.** The result is saved, the claim stays, and Drover goes on from the result when the claim ends. This also holds
+  for the part of a check that ran on another machine.
+- **A pause of the repo.** The result is saved, and Drover goes on from it when the pause ends.
+
+A saved result counts only for the PR, branch, base, text and `check_cmd` it was made with. If one of them is different
+when Drover wants to go on from it, the check runs again. This holds until the merge, also when the review came first or
+has passed since. Other repo settings are compared when a check ends, but not again later. A batch check that ends during
+a pause is still thrown away.
+
+A check that runs again after a failure stays due until it ends with a result. A claim, a stop or an error in between does
+not bring the old failure back, and what another machine already passed is kept.
+
+Hand an issue back with `drover queue unclaim` while its check still runs. `drover queue add --from-pr` queues it anew: the
+running check then ends with `checks-stale`, or with `checks-unsaved` in a manual `drover drive`. It posts no status, and a
+fresh one starts.
+
+If something else about the issue changed, its check ends with `checks-stale` too. If that happens in the last moment, while
+the result is being saved, a `checks-unsaved` event names the `reason`.
 
 Before posting a status the worker looks at the checkout: its commit, branch and uncommitted changes. This runs outside
 the drive lock, ends when the PR changes and may take 5 minutes, after which the check counts as an error and is tried
@@ -58,9 +110,54 @@ failure still goes through the normal fix and review process. On `checks-error`,
 an infrastructure error. One cause is a missing `origin/<integration>` in Drover's clone: a check fetches it once before
 it runs, before it sends the commit to another machine and before its ratchet part, within the runner's time limit. When
 that does not bring it back in time, it gives `checks-error` instead of a failed check or a skipped runner. The
-reservation is released and the next periodic pass can retry. Graceful shutdown drains the current worker and stops a running
-[`resolve_cmd`](configuration.md#conflicts-in-generated-files). After a hard stop, check for surviving build processes
-before restarting.
+reservation is released and the next periodic pass can retry. Graceful shutdown stops a running
+[`resolve_cmd`](configuration.md#conflicts-in-generated-files).
+
+### A restart during a check
+
+The check of a single pull request on this host does not need Drover to finish. Its output and exit code go to files in the
+Git folder of its checkout. When Drover stops, also by a crash or `launchctl kickstart -k`, the check goes on. The next
+`drover serve` looks at it at its first drive:
+
+- **The pull request is unchanged.** Drover takes the check back, waits for it if it still runs, and uses its result. A
+  `checks-taken-back` event says so, and no second check starts. A time limit begins again.
+- **The pull request has another commit, text or base, was closed, or its `check_cmd` or `env` changed.** The check gets `TERM`
+  and up to 30 seconds to clean up, then `KILL`. The new commit is checked after that.
+- **The check ended without an exit code**, for example because the machine shut down. It starts over.
+
+Not taken back are a repeat of failed gates, a ratchet measurement, a batch check, and a check on another machine. They
+are ended the same way and start over. If only the ratchet measurement was cut off, the result of the check before it still
+counts. On Linux, systemd by default ends everything in the unit, also after a crash, so checks start over there.
+
+### A check that the host breaks
+
+A disk or an open-file table that is full says nothing about the PR. When the check on this host ends for that reason,
+Drover records `checks-error`, posts no status, and starts no fix lane. This counts as a host error:
+
+- Gatekeeper itself stops with exit code 2 and its own `gatekeeper: ...` line names the problem. The same words in the
+  output of a gate do not count, because a test can print them.
+- Gatekeeper stops with exit code 2 without that line, and the disk has no room for it.
+- The ratchet part cannot read a file or start a command, or its git command names the problem.
+
+If a gate had failed before that, or the ratchet part refuses the PR for something it did measure, the check has failed as
+usual. A ratchet measure of your own that fails in its shell command is a failed measurement, whatever it prints.
+
+The check runs again after 1 minute, then after 2, 4 and 8. After five host errors in a row at one commit Drover asks you:
+free up the host, then answer `Run the check again`. A batch has [its own count](configuration.md#batches-of-reviewed-pull-requests).
+
+## When the server ends
+
+On `SIGTERM` or Ctrl-C, `drover serve` does this:
+
+- It takes no new connections, and `GET /api/v1/stream` ends, so that clients connect again to the next server.
+- No new drive, timer job, check or lane starts. A drive that is running stops before its next repo, issue or lane, and a
+  job or mirror pass before its next repo. What they left is picked up by the next server. This records no `drive-error`
+  and sends no push.
+- Other open connections get three seconds to finish.
+- The check of a single pull request on this machine goes on without Drover, and the next server
+  [takes it back](#a-restart-during-a-check). Other checks end and start over.
+- A step that has already begun, such as a merge or the start of a lane, is not cut off. The API does not answer during
+  that time.
 
 ## `drover amend <repo> <issue> "<line>" [--replace]`
 
@@ -68,6 +165,16 @@ Only for a queued or in-flight issue. The line is added (or with `--replace`, se
 `- **Amendment (YYYY-MM-DD)**: <line>` under the issue body's `## Amendments`, saved as the entry's owner notes
 (an `## Owner amendments` section in every later impl and fix prompt), and sent to the issue's live lane, if it
 has one, as a new prompt. A failed send is reported; the note is saved either way.
+
+If Shed does not list its lanes, that is reported as a failed send too.
+
+On a public tracker a line with a private name is refused, and nothing is saved or sent. See [private names in what Drover
+sends](configuration.md#private-names-in-what-drover-sends).
+
+In a repo of `[cloud] repos`, no running lane gets a note with a secret, a private name or masked text (`***`), also not a
+lane on this host ([why](architecture/cloud-lanes.md)). `drover amend` then says that the running lane did not get it and
+what kind of finding it was. The note stays with the issue, and later impl and fix prompts have it. The answer and the `amended` event
+show `***` in place of a private name, and only `***` if the text holds a secret.
 
 ## `drover land pause|resume [repo] [--reason …]`, `drover land status`
 
@@ -93,8 +200,67 @@ A merge that fails leaves its reason in `drover waiting` and one `merge-refused`
   merged, and it is asked for once more before another merge is sent. If the PR conflicts by then, it is updated
   instead.
 
+- **`premerge_cmd` gave no result**: tried again after 1 minute, then 2. See
+  [the quick check](configuration.md#a-quick-check-right-before-a-merge). When it fails, the PR goes to a fix round
+  instead, with one `premerge-failed` event.
+
 After three failed tries for a PR, Drover asks the owner once, naming the PR and the reason. "Retry the merge" starts
-with three new tries. An update made by Drover keeps the count; any other new commit starts it again.
+with three new tries. An update made by Drover keeps the count; any other new commit starts it again. A
+[rule](configuration.md#answers-drover-may-give-itself) can allow one more try before you are asked.
+
+### An impl lane that ends without a PR
+
+An impl lane that finds that no PR is needed, or that none is possible now, ends its last message with one line:
+
+| Line | Meaning |
+|---|---|
+| `NO PR: blocked - <reason>` | Something the work needs is missing |
+| `NO PR: already done - <reason>` | The change is there already |
+| `NO PR: not a code problem - <reason>` | The cause is outside the repo |
+
+Drover then starts no other lane. It asks the owner at once, with the lane's last message in the question. Commits that are
+in the checkout stay there: Drover does not push them and opens no PR, unless the issue has an open PR. It never closes
+the issue by itself: if nothing is left to do, park the issue and close it on the host.
+
+A lane that ends without a PR and without such a line, for example after a crash, is tried again, after up to 5 minutes and
+at most `max_rounds` times. The last question holds what the last lane said. In both cases the next impl lane is told the
+last message of the one before.
+
+The `lane-ended` event has the reported kind in `no_pr` and the end of the last message in `tail`. Private names are masked
+there, in the question and in the next prompt, and secrets are taken out.
+
+### A PR whose work is already on staging
+
+Before Drover updates, checks, reviews, fixes or merges a PR, it looks whether merging the PR would still change the
+integration branch. If not, for example because the work was squashed in with another PR, Drover stops and asks the owner
+once. The question names the commit that brought the work, if Drover finds one. An Anvil refusal with "no changes to
+squash" leads to the same question after that one try. The answers are:
+
+- **Close the PR and the issue as done**.
+- **Close only the PR and queue the issue again**: the next impl lane starts on a new branch from the integration
+  branch, never on the old one, also when the host deleted that branch. If local work keeps the checkout on the old
+  branch, or the new branch already holds other commits, no lane starts and `drover waiting` says where to look.
+- **Keep the PR and park the issue**: nothing is closed.
+
+A PR can also end up empty because its work was lost or reverted, so Drover never closes anything without an answer.
+Right before it closes something, it looks up the PR and compares it with the integration branch again. Drover drops the
+answer, closes nothing more, and the PR goes on as usual from the next tick in these cases:
+
+- The PR has a new commit, another target or another linked issue, or the issue has another PR now.
+- A merge would change something again, for example after a revert.
+- You chose to close the issue as done, and the integration branch has moved since the question. Then Drover cannot be
+  sure that the work is still there: it may have been reverted, also after somebody moved or edited it. If a merge would
+  still change nothing, Drover asks again about the new state, and says so when it sees that a part of the work is
+  missing. So answer soon after the question.
+
+All of this also holds for a PR that is already closed, by hand or by Drover, for example when closing the issue failed
+the first time. If only the integration branch moved, Drover asks again at once, and the issue and its bundled issues
+stay open until you answer. A lookup, comparison or close that fails is tried again on the next tick.
+
+A draft PR and a PR with a live lane are left alone. An empty PR whose checkout has unpublished work, such as uncommitted
+edits, is held: it is not checked, reviewed or merged, and `drover waiting` says why. If such work appears after the
+answer, the PR and the issue stay open until the work is published or moved. The comparison needs a successful fetch. If
+it fails before the question, the PR goes on as usual.
 
 Drover ignores curl configuration and refuses redirects. It saves the reviewed PR, branch, commit and
 target before sending a merge. If the response is lost, the next drive can confirm that exact merge
@@ -247,7 +413,8 @@ MCP (`drover_queue_add` with `spike`) start one too. Design: [architecture/spike
   of the note is found, drover posts that part and the ask says the findings were cut off. Drover adds the branch and
   its final sha. A note over the host's comment limit is posted as several numbered comments. If posting fails, the ask
   says so and names the command that shows the note.
-- The ask shows the start of the answer and the recommendation, and links to the issue for the full note.
+- The ask shows the start of the answer and the recommendation, and links to the issue for the full note. A note that
+  has to stay off the tracker is read with `drover held <id>` ([held texts](public-contracts.md#held-texts)).
 - PNG files the lane saved in `docs/design/spike-<N>/` are attached to the ask. Each file name is the caption, such as
   `five problems, dark.png`. Drover copies them into its database when the lane ends, so they outlive the worktree, and
   deletes the copies once the ask is settled. Symlinks are skipped. Images over 16 MiB, or past 64 MiB in total, are
@@ -255,8 +422,9 @@ MCP (`drover_queue_add` with `spike`) start one too. Design: [architecture/spike
 - **Promote** files every item fresh, not queued: an `architect`-labelled ADR issue first when `ADR needed: yes`, then
   the proposed issues. Items may be grouped under subheadings, and bullets indented under an item go into its issue
   body. An issue from a group names the group in its body. An item that starts with an attached repo's name or slug (`- drover: <title> :: <spec>`) is
-  filed in that repo. Any other name in front is kept in the title, and the promote comment says the issue was filed in
-  the spike's repo. Each new issue names the branch for reference only. The spike issue is closed and the branch kept
+  filed in that repo, and the ask lists it. A public tracker never gets the name of a private spike repo: such a
+  proposal, and one with a secret, is filed in the spike's repo (#385). Any other name in front is kept in the title, and
+  the promote comment says the issue was filed in the spike's repo. Each new issue names the branch for reference only. The spike issue is closed and the branch kept
   until `drover clean` prunes it after `--wip-days`.
 - **Drop** deletes the branch and closes the issue.
 - A PR whose head is a `wip/spike-*` branch is never reviewed or merged.
@@ -273,15 +441,18 @@ Issue verbs refuse, naming why, any issue with a live lane, an open PR, an open 
   have `## Amendments`) into a closed `<details>`.
 - `label <repo> <issue> <labels…>`: adds labels.
 
-Digest verbs edit the repo's open `follow-ups: <repo>` issue (the one `rethink` reads):
+Digest verbs edit the repo's open `follow-ups: <repo>` issue (the one `rethink` reads). If only a `follow-ups: …` issue
+under another name is open, such as after the repo was renamed, they stop and name it. Retitle it to
+`follow-ups: <repo>` to go on with it:
 
 - `dedupe <repo> --line <keep> --dup <gone>`: drops the duplicate line; each must match exactly one open line.
 - `age <repo> [--days 30]`: drops open lines whose trailing `, YYYY-MM-DD` is older, counting them in `Dropped: N`.
 - `promote <repo> --line <text>`: files a line tagged `[bug]`, `[safety]`, `[robustness]`, `[correctness]`,
   `[security]`, `[reliability]` or `[crash]` as its own issue, ticks it `(promoted: #N)` and queues it; at most 2
   per repo per day.
-- `gather <repo>`: folds every open issue titled `follow-up …` into the digest (made if missing) as a dated line,
-  closing it; protected ones are listed and left.
+- `gather <repo>`: folds every open issue titled `follow-up: …` into the digest (made if missing) as a dated line,
+  closing it. Protected ones, ones with a body over 2 KiB and digests under another name are listed and left. Other
+  titles, such as `Follow-up #12: …`, are not touched.
 
 ### Bundles
 
@@ -296,6 +467,8 @@ issues. They are then built on one branch, with one check and one review for the
   Without it they close at once. Either way, an issue the PR body names, by number or link, without a closing word such
   as `Fixes`, or lists under `Not fixed`, is not done: after the merge it goes back to the queue, reopened if it closed
   with its bundle. A closing word covers a list joined by commas or `and`, up to the end of the sentence.
+  If the body says `Refs` or `Part of` for the bundle issue itself and has no closing word for it, only the issues named
+  after a closing word are done, by the [same rule](workflow.md#around-the-main-path) as for a single PR.
 - **Refused**, with nothing changed: a closed issue, one the other triage verbs would not touch, one that has been
   started or is in another bundle, and one that needs its own run. That last group is any issue with an `architect` or
   `design` stage, a rethink or ratchet issue, and one whose title or label has a `bundle_never` word. No bundle is filed

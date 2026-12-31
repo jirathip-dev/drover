@@ -3,6 +3,9 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// What Drover writes in place of a private name.
+pub const MASK: &str = "***";
+
 /// `[cloud]`: which repos' lanes may run on a throwaway cloud VM that Shed makes, syncs and deletes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]

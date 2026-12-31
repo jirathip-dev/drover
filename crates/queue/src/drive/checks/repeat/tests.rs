@@ -13,7 +13,7 @@ use crate::process::{is_timeout, Clock};
 use crate::scratch::ScratchDir;
 use crate::test_support::sample_entry;
 use crate::worktree::manager::{GitWorktreeManager, WorktreeManager};
-use crate::worktree::Bounds;
+use crate::worktree::{BaseMissing, Bounds};
 use anyhow::{bail, ensure, Context, Result};
 use drover_checks::test_support::git;
 use serde_json::{json, Value};
@@ -26,6 +26,7 @@ use std::time::Duration;
 
 mod chained;
 mod handoff;
+mod host_error;
 mod planning;
 mod private;
 mod waiting;
@@ -58,7 +59,10 @@ if [ "$1" = list ]; then
   exit 0
 fi
 only='' last='' code=0
+mkdir -p target/gatekeeper
 row() {
+  name=$(echo "$gate" | tr / -)
+  [ ! -f "$ctl/$name.says" ] || tee "target/gatekeeper/$name.log" <"$ctl/$name.says"
   case "$1" in
     pass) seen='{"passed":{"slow":false}}' ;;
     red) seen='{"failed":{"exit":1}}' code=1; echo "$gate is red" ;;
@@ -69,8 +73,9 @@ row() {
     fake) seen='{"passed":false}' ;;
     cut) code=1; return 1 ;;
     lost) return 1 ;;
+    full) echo "gatekeeper: $gate.log: No space left on device (os error 28)" >&2; exit 2 ;;
   esac
-  seen="{\"id\":\"$gate\",\"outcome\":$seen}"
+  seen="{\"id\":\"$gate\",\"outcome\":$seen,\"log\":\"target/gatekeeper/$name.log\"}"
 }
 for word in "$@"; do
   [ "$last" != --gate ] || only=$word
@@ -90,20 +95,22 @@ for gate in core/hygiene core/pin rust/test swift/test; do
   [ "$gate" != "$sharded" ] || ! row "${says#*+}" || more=$seen
 done
 [ -z "$only" ] || [ "$only" = "$sharded" ] || sharded=''
-mkdir -p target/gatekeeper
 jobs >target/gatekeeper/report.json
 exit "$code"
 "#;
 
 const RUNNERS: &str = r#"#!/bin/sh
 while [ "$1" != -- ]; do
-  case "$1" in --status) status=$2 ;; --dir) dir=$2 ;; esac
+  case "$1" in --status) status=$2 ;; --dir) dir=$2 ;; --out) outs="${outs:-} $2 " ;; esac
   shift
 done
 shift
 cd "$dir" || exit 1
 MACHINE=boat "$@"
 code=$?
+for f in target/gatekeeper/*; do
+  case "$outs" in *" $f "*) ;; *) rm -rf "$f" ;; esac
+done
 echo "outcome=ran machine=boat exit=$code" >"$status"
 exit "$code"
 "#;
@@ -176,6 +183,11 @@ impl Rig {
         Ok(std::fs::write(self.dir.join("broken"), how)?)
     }
 
+    pub(in crate::drive) fn logs(&self, gate: &str, log: &str) -> Result<()> {
+        let says = format!("{}.says", gate.replace('/', "-"));
+        Ok(std::fs::write(self.dir.join(says), log)?)
+    }
+
     fn shard(&self, gate: &str) -> Result<()> {
         Ok(std::fs::write(self.dir.join("sharded"), gate)?)
     }
@@ -225,6 +237,7 @@ impl Rig {
             overflow: false,
             retry: false,
             runner: self.runner(name),
+            kept: crate::drive::checks::note::Kept::default(),
         };
         check.reserve(store, &expected)?;
         let watch = Watch {
@@ -241,7 +254,7 @@ impl Rig {
                 self.remote_pass.replace(entry.workflow.remote_pass);
                 return Ok(Err(why.to_string()));
             }
-            Ran::NoCapacity => bail!("no capacity"),
+            Ran::NoCapacity(why) => bail!("no capacity: {why}"),
         };
         let (mut opened, mut report) = (Vec::new(), DriveReport::default());
         check.publish(
@@ -486,7 +499,7 @@ fn planning_a_repeat_ends_with_the_time_limit_of_that_repeat() -> Result<()> {
         run: &|command, left| {
             runs.set(runs.get() + u32::from(!command.contains(" list ")));
             rig.trees
-                .run_checks_limited(&rig.cwd, command, &rig.cfg.lane_env(), None, &Bounds::within(left))
+                .run_checks_limited(&rig.cwd, command, &rig.cfg.lane_env()?, None, &Bounds::within(left))
         },
         note: &|_| {
             notes.set(notes.get() + 1);
@@ -525,6 +538,10 @@ fn issue_440_a_local_repeat_does_not_share_the_first_time_limit() -> Result<()> 
     Ok(())
 }
 
+fn too_slow(err: &anyhow::Error) -> bool {
+    is_timeout(err) || err.is::<BaseMissing>()
+}
+
 fn slow_first_run(secs: u64) -> Result<bool> {
     let rig = Rig::new(&[("rust/test", "red pass")])?;
     let runner = rig.runner(RunnerName::Runners);
@@ -560,7 +577,7 @@ fn slow_first_run(secs: u64) -> Result<bool> {
             Ok(true)
         }
         Ok(Finished::Red(tail, ..)) => bail!("still red: {tail}"),
-        Err(err) if is_timeout(&err) && !rig.log().is_ok_and(|log| log.iter().any(|l| l == "boat rust/test")) => {
+        Err(err) if too_slow(&err) && !rig.log().is_ok_and(|log| log.iter().any(|l| l == "boat rust/test")) => {
             Ok(false)
         }
         Err(err) => Err(err),

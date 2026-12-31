@@ -6,6 +6,8 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod remote;
+
 const BIN: &str = env!("CARGO_BIN_EXE_drover");
 
 struct Fixture(PathBuf);
@@ -57,6 +59,24 @@ heavy=true
         let mut cmd = self.command();
         cmd.args(["run", "--repo", repo, "--wait-secs", "0", "--"]);
         cmd
+    }
+    fn shim(&self, tool: &str) -> Result<Command> {
+        let bin = self.0.join("state.heavy/bin");
+        fs::create_dir_all(&bin)?;
+        if !bin.join(tool).exists() {
+            symlink(BIN, bin.join(tool))?;
+        }
+        let mut cmd = Command::new(bin.join(tool));
+        cmd.env_remove("DROVER_HEAVY_LEASE")
+            .env(
+                "PATH",
+                std::env::join_paths([&bin, &self.0, Path::new("/usr/bin"), Path::new("/bin")])?,
+            )
+            .env("DROVER_HEAVY_CONFIG", self.0.join("config.toml"))
+            .env("DROVER_HEAVY_REPO", "app")
+            .env("DROVER_HEAVY_ROLE", "fix")
+            .env("DROVER_HEAVY_ISSUE", "23");
+        Ok(cmd)
     }
     fn status(&self) -> Result<serde_json::Value> {
         let out = self.command().arg("status").output()?;
@@ -110,10 +130,6 @@ fn executable(p: &Path, body: &str) -> Result<()> {
 #[test]
 fn shim_covers_a_real_process_tree_and_keeps_exit_codes_and_arguments() -> Result<()> {
     let f = Fixture::make("shim")?;
-    let bin = f.0.join("state.heavy/bin");
-    fs::create_dir_all(&bin)?;
-    symlink(BIN, bin.join("cargo"))?;
-    symlink(BIN, bin.join("rustc"))?;
     executable(
         &f.0.join("cargo"),
         "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit 0; fi\nexec rustc \"$@\"\n",
@@ -122,15 +138,8 @@ fn shim_covers_a_real_process_tree_and_keeps_exit_codes_and_arguments() -> Resul
         &f.0.join("rustc"),
         "#!/bin/sh\n[ \"$DROVER_HEAVY_LEASE\" ] || exit 2\nprintf '%s\\n' \"$@\"\nexit 37\n",
     )?;
-    let shim = || -> Result<Command> {
-        let mut cmd = Command::new(bin.join("cargo"));
-        cmd.env("PATH", std::env::join_paths([&bin, &f.0])?)
-            .env("DROVER_HEAVY_CONFIG", f.0.join("config.toml"))
-            .env("DROVER_HEAVY_REPO", "app")
-            .env("DROVER_HEAVY_ROLE", "fix")
-            .env("DROVER_HEAVY_ISSUE", "23");
-        Ok(cmd)
-    };
+    f.shim("rustc")?;
+    let shim = || f.shim("cargo");
     let out = shim()?.args(["test", "one arg", "$literal"]).output()?;
     assert_eq!(out.status.code(), Some(37), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.stdout, b"test\none arg\n$literal\n");
@@ -180,7 +189,7 @@ fn a_killed_runner_leaves_its_running_build_holding_the_slot() -> Result<()> {
         "[repo.app]\n",
         &format!(
             "work_dir=\"{dir}/work\"\n[repo.app]\nclone_url=\"{dir}/repo\"\nintegration=\"staging\"\n\
-             local_nightly=true\n\
+             local_nightly=true\nenv={{TMPDIR=\"{dir}\"}}\n\
              nightly_cmd=\"exec 0</dev/null; echo $$ > {fifo}; exec /bin/sleep 60 </dev/null\"\n",
             dir = f.0.display(),
             fifo = fifo.display(),

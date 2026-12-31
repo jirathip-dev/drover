@@ -14,7 +14,7 @@ fn bare_overlap_probe_checks_each_exact_head_without_touching_a_checkout_or_refs
     let later = push_change(&seed, "second", "staging", "shared", &contents.replace("ten", "second"))?;
     let moved = push_change(&seed, "second", "", "shared", &contents.replace("one", "collision"))?;
     let wt = crate::worktree::manager::GitWorktreeManager { work_dir: work.clone() };
-    assert!(!wt.heads_merge_cleanly("demo", &earlier, &later));
+    assert!(!wt.heads_merge_cleanly("demo", &cfg, &earlier, &later));
     let bare = crate::worktree::ensure_bare(&work, "demo", &cfg)?;
     let refs = git(&bare, &["show-ref"])?;
     let head = git(&seed, &["rev-parse", "HEAD"])?;
@@ -22,9 +22,9 @@ fn bare_overlap_probe_checks_each_exact_head_without_touching_a_checkout_or_refs
     git(&seed, &["add", "shared"])?;
     std::fs::write(seed.join("shared"), "unstaged edit")?;
     let index = git(&seed, &["write-tree"])?;
-    assert!(wt.heads_merge_cleanly("demo", &earlier, &later));
+    assert!(wt.heads_merge_cleanly("demo", &cfg, &earlier, &later));
     for unknown_or_conflict in [&moved[..], &sha('f'), "second", "HEAD", "--help"] {
-        assert!(!wt.heads_merge_cleanly("demo", &earlier, unknown_or_conflict));
+        assert!(!wt.heads_merge_cleanly("demo", &cfg, &earlier, unknown_or_conflict));
     }
     assert_eq!(git(&bare, &["show-ref"])?, refs);
     assert!(!bare.join("index").exists());
@@ -49,11 +49,75 @@ fn a_conflict_is_seen_when_a_later_directory_merges_cleanly() -> Result<()> {
     crate::worktree::ensure_bare(&work, "demo", &cfg)?;
     let wm = crate::worktree::manager::GitWorktreeManager { work_dir: work };
 
-    assert!(!wm.heads_merge_cleanly("demo", &earlier, &later));
-    assert!(!wm.heads_merge_cleanly("demo", &later, &earlier));
+    assert!(!wm.heads_merge_cleanly("demo", &cfg, &earlier, &later));
+    assert!(!wm.heads_merge_cleanly("demo", &cfg, &later, &earlier));
     assert!(wm.conflicts_with_integration("demo", &cfg, &later)?);
-    assert!(wm.heads_merge_cleanly("demo", &earlier, &clean));
+    assert!(wm.heads_merge_cleanly("demo", &cfg, &earlier, &clean));
     assert!(!wm.conflicts_with_integration("demo", &cfg, &clean)?);
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn issue_508_only_a_conflict_in_rebuilt_files_alone_does_not_count() -> Result<()> {
+    let (tmp, seed, work, mut cfg) = init_git_fixture("rebuilt-files")?;
+    push_change(&seed, "staging", "", "gen/a b.txt", "base\n")?;
+    let base = push_change(&seed, "staging", "", "code.txt", "base\n")?;
+    let list = push_change(&seed, "first", &base, "gen/a b.txt", "ours\n")?;
+    let both = push_change(&seed, "first", "", "code.txt", "ours\n")?;
+    let later = push_change(&seed, "second", &base, "gen/a b.txt", "theirs\n")?;
+    let later_both = push_change(&seed, "second", "", "code.txt", "theirs\n")?;
+    crate::worktree::ensure_bare(&work, "demo", &cfg)?;
+    let wm = crate::worktree::manager::GitWorktreeManager { work_dir: work };
+
+    assert!(!wm.heads_merge_cleanly("demo", &cfg, &list, &later));
+    cfg.resolve_cmd = Some("true".into());
+    assert!(!wm.heads_merge_cleanly("demo", &cfg, &list, &later));
+    cfg.rebuild.resolve_files = strings(&["gen/a b.txt"]);
+    assert!(wm.heads_merge_cleanly("demo", &cfg, &list, &later));
+    assert!(!wm.heads_merge_cleanly("demo", &cfg, &both, &later_both));
+    assert!(!wm.heads_merge_cleanly("demo", &cfg, &list, &sha('f')));
+    cfg.rebuild.resolve_files = strings(&["gen"]);
+    assert!(!wm.heads_merge_cleanly("demo", &cfg, &list, &later));
+    drop(std::fs::remove_dir_all(&tmp));
+    Ok(())
+}
+
+#[test]
+fn issue_486_changelog_entries_of_two_branches_merge_and_other_conflicts_stay() -> Result<()> {
+    use crate::worktree::{ensure_issue_worktree, update_branch};
+    let (tmp, seed, work, cfg) = init_git_fixture("changelog-union")?;
+    let changelog = |entries: &str| format!("# Changelog\n\n## [Unreleased]\n\n### Added\n\n{entries}- Old (#1).\n");
+    let (one, two) = ("- First,\n  on two lines (#2).\n", "- Second (#3).\n");
+    let attributes = include_str!("../../../../../.gitattributes");
+    push_change(&seed, "staging", "", ".gitattributes", attributes)?;
+    push_change(&seed, "staging", "", "a.txt", "base\n")?;
+    let base = push_change(&seed, "staging", "", "CHANGELOG.md", &changelog(""))?;
+    let entry = push_change(&seed, "drover/issue-3", &base, "CHANGELOG.md", &changelog(two))?;
+    let clash = push_change(&seed, "drover/issue-4", &entry, "a.txt", "ours\n")?;
+    push_change(&seed, "staging", &base, "a.txt", "theirs\n")?;
+    let landed = push_change(&seed, "staging", "", "CHANGELOG.md", &changelog(one))?;
+    let wm = crate::worktree::manager::GitWorktreeManager { work_dir: work.clone() };
+
+    assert!(!wm.conflicts_with_integration("demo", &cfg, &entry)?);
+    assert!(wm.conflicts_with_integration("demo", &cfg, &clash)?);
+    assert!(wm.heads_merge_cleanly("demo", &cfg, &landed, &entry));
+    assert!(!wm.heads_merge_cleanly("demo", &cfg, &landed, &clash));
+
+    let wt = ensure_issue_worktree(&work, "demo", &cfg, 3, "drover/issue-3")?.worktree;
+    let updated = update_branch(&cfg, &wt, "drover/issue-3", &entry)?;
+    assert!(matches!(updated, UpdateOutcome::Updated { .. }), "{updated:?}");
+    let merged = std::fs::read_to_string(wt.join("CHANGELOG.md"))?;
+    assert_eq!(merged, changelog(&format!("{two}{one}")));
+
+    let wt = ensure_issue_worktree(&work, "demo", &cfg, 4, "drover/issue-4")?.worktree;
+    assert_eq!(
+        update_branch(&cfg, &wt, "drover/issue-4", &clash)?,
+        UpdateOutcome::Conflict {
+            files: strings(&["a.txt"]),
+            refused: None,
+        }
+    );
     drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
@@ -345,6 +409,28 @@ fn git_worktree_manager_reads_the_real_checkout_and_compares_heads_with_integrat
     assert_eq!(wm.law_list_change("demo", &cfg, &head)?, None);
     let added = wm.law_list_change("demo", &cfg, &law)?.map(|change| change.added);
     assert_eq!(added, Some(strings(&["L1"])));
+    let private = crate::config::RepoConfig {
+        private_names: strings(&["L1"]),
+        ..cfg.clone()
+    };
+    let shown = wm.law_list_change("demo", &private, &law)?.map(|change| change.diff);
+    assert_eq!(
+        shown,
+        Some(private.scrub("+ L1")),
+        "the owner's question holds no private name"
+    );
+    let secret = crate::config::RepoConfig {
+        env: [("LINK".to_string(), "about-L1".to_string())].into(),
+        ..cfg.clone()
+    };
+    let link = format!("{gates}/link.toml");
+    let named = push_change(&seed, "law-link", &base, &link, "about = \"see about-L1\"\n[law]\n")?;
+    let shown = wm.law_list_change("demo", &secret, &named)?.map(|change| change.diff);
+    assert_eq!(
+        shown.as_deref(),
+        Some("+ see ***"),
+        "and no value of the repo's environment"
+    );
 
     assert!(wm.batch_tree().is_some());
     let limit = crate::worktree::Bounds::within(Some(std::time::Duration::from_secs(60)));

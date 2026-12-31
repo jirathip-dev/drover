@@ -1,23 +1,30 @@
 use crate::ask_images::{self, Collected};
-use crate::config::RepoConfig;
-use crate::db::Store;
+use crate::db::{ExpectedPrState, Store};
 use crate::drive::{close_issue_best_effort, owner_notes_section, DriveReport, LaneCtx, SpawnRequest, WorktreeManager};
 use crate::git_push::{scan_and_push_branch, PrStep, PushOutcome};
 use crate::host::RepoHost;
 use crate::model::{IssueStage, LaneInfo, QueueEntry, SpikeState};
-use crate::shed::LaneRunner;
-use anyhow::{anyhow, Result};
+use crate::shed::{LaneRunner, ALL_LINES};
+use crate::tracker_text::{without_secrets, Origin};
+use anyhow::Result;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+
+mod filing;
+mod mask;
+
+mod wrapup;
+pub(crate) use wrapup::wrapup_text;
 
 pub use drover_laws::flow_guard::SPIKE_BRANCH_PREFIX;
+pub use filing::Fleet;
+use filing::{drovers_part, findings_action, targets_part, Home, Written, FINDINGS};
 pub(crate) const SPIKE_ROLE: &str = "spike";
 pub(crate) const FINDINGS_HEADING: &str = "## Spike findings";
 pub(crate) const ADR_LABEL: &str = "architect";
-const FALLBACK_LINES: usize = 10_000;
 const NOTE_TEMPLATE_END: &str = "- <issue title> :: <one-line spec>\nADR needed: yes|no";
 const SLUG_MAX_CHARS: usize = 40;
+const SECRET_PART: &str = "(left out: it holds something that looks like a secret)";
 const ASK_ANSWER_MAX_CHARS: usize = 1000;
 const ASK_RECOMMENDATION_MAX_CHARS: usize = 600;
 
@@ -99,14 +106,6 @@ repo, as in `- other-repo: <issue title> :: <one-line spec>`:\n\n\
 }
 
 #[must_use]
-pub(crate) fn wrapup_text(branch: &str, drover_pushes: bool) -> String {
-    let verb = if drover_pushes { "Commit" } else { "Push" };
-    format!(
-        "Time is up for this spike. {verb} what you have to `{branch}` now, then write the `{FINDINGS_HEADING}` note \
-as your final message and stop."
-    )
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Note {
     Whole(String),
@@ -271,16 +270,10 @@ impl LaneFindings {
     }
 }
 
-pub(crate) fn read_findings(lanes: &dyn LaneRunner, lane: &str, cfg: &RepoConfig) -> Result<LaneFindings> {
-    let messages: Vec<String> = lanes
-        .lane_messages(lane)
-        .unwrap_or_default()
-        .iter()
-        .map(|m| cfg.scrub(m))
-        .collect();
+pub(crate) fn read_findings(lanes: &dyn LaneRunner, lane: &str) -> Result<LaneFindings> {
+    let messages = lanes.lane_messages(lane).unwrap_or_default();
     if messages.is_empty() {
-        let text = lanes.read_lane(lane, FALLBACK_LINES)?;
-        return Ok(LaneFindings::from_text(&cfg.scrub(&text)));
+        return Ok(LaneFindings::from_text(&lanes.read_lane(lane, ALL_LINES)?));
     }
     Ok(LaneFindings::from_messages(&messages))
 }
@@ -401,12 +394,7 @@ fn fallback_findings(question: &str, why: &str, last_output: Option<&str>) -> St
             "Look at the prototype branch before you decide.",
         )
     };
-    let tail = tail_chars(last_output.unwrap_or_default(), 1500);
-    let tail = if tail.is_empty() {
-        "(no output)".to_string()
-    } else {
-        tail
-    };
+    let tail = last_output.filter(|t| !t.is_empty()).unwrap_or("(no output)");
     format!(
         "{FINDINGS_HEADING}\n\n_drover wrote this note, not the spike lane ({why})._\n\n\
 ### Question\n{q}\n\n\
@@ -488,15 +476,22 @@ pub(crate) fn ask_question(entry: &QueueEntry, spike: &SpikeState) -> String {
         "{}#{} spike finished{attached}{state}.",
         entry.repo, entry.issue
     )];
-    for (title, name, max) in [
+    let excerpts = [
         ("Answer", "answer", ASK_ANSWER_MAX_CHARS),
         ("Recommendation", "recommendation", ASK_RECOMMENDATION_MAX_CHARS),
-    ] {
+    ];
+    for (title, name, max) in excerpts.into_iter().filter(|_| spike.held.is_none()) {
         if let Some(text) = section(note, name) {
-            parts.push(format!("**{title}:** {}", excerpt(&text, max)));
+            let shown = without_secrets(&text).map_or_else(|| SECRET_PART.into(), |safe| excerpt(&safe.text, max));
+            parts.push(format!("**{title}:** {shown}"));
         }
     }
+    parts.extend(targets_part(spike));
     parts.push(match &entry.issue_url {
+        _ if spike.held.is_some() => format!(
+            "Drover did not post the full findings note on the issue. Read it on Drover's machine with `drover held {}`.",
+            spike.held.unwrap_or_default()
+        ),
         _ if spike.unposted => format!(
             "Drover could not post the full findings note on the issue. Read it with `drover --json queue ls --repo {}`.",
             entry.repo
@@ -697,104 +692,6 @@ pub(crate) fn promote_plan(note: &str, spike_title: &str) -> Vec<Planned> {
         .collect()
 }
 
-#[derive(Clone, Copy)]
-pub struct Fleet<'a> {
-    pub repos: Option<&'a BTreeMap<String, RepoConfig>>,
-    pub open: &'a dyn Fn(&str) -> Result<Arc<dyn RepoHost>>,
-}
-
-impl Default for Fleet<'_> {
-    fn default() -> Self {
-        Self {
-            repos: None,
-            open: &|repo| Err(anyhow!("no host for `{repo}`: this drive knows one repo")),
-        }
-    }
-}
-
-struct Placed<'a> {
-    title: &'a str,
-    other: Option<(&'a str, &'a RepoConfig)>,
-    unattached: Option<&'a str>,
-}
-
-fn named_repo(title: &str) -> Option<(&str, &str)> {
-    let (name, rest) = title.split_once(':')?;
-    let mark = |c: char| c == '`' || c == '*' || c.is_whitespace();
-    let (name, rest) = (name.trim_matches(mark), rest.trim_start_matches(mark));
-    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
-    (!name.is_empty() && name.chars().all(plain) && !rest.is_empty()).then_some((name, rest))
-}
-
-fn place<'a>(planned: &'a Planned, home: &str, home_cfg: &RepoConfig, fleet: Fleet<'a>) -> Placed<'a> {
-    let here = |title, unattached| Placed {
-        title,
-        other: None,
-        unattached,
-    };
-    let title = planned.proposed().title.as_str();
-    let named = match planned {
-        Planned::Adr(_) => None,
-        Planned::Lane(_) => named_repo(title),
-    };
-    let Some((name, rest)) = named else {
-        return here(title, None);
-    };
-    let is = |repo: &str, cfg: &RepoConfig| name.eq_ignore_ascii_case(repo) || name.eq_ignore_ascii_case(&cfg.slug);
-    if is(home, home_cfg) {
-        return here(rest, None);
-    }
-    let other = fleet
-        .repos
-        .and_then(|repos| repos.iter().find(|(repo, cfg)| is(repo, cfg)));
-    match other {
-        Some((repo, cfg)) => Placed {
-            title: rest,
-            other: Some((repo, cfg)),
-            unattached: None,
-        },
-        None => here(title, Some(name)),
-    }
-}
-
-#[must_use]
-fn promoted_body(proposed: &Proposed, spike_ref: &str, prototype: &str, integration: &str) -> String {
-    let spec = match proposed.spec.trim() {
-        "" => "See the spike's findings note.",
-        spec => spec,
-    };
-    let group = proposed
-        .group
-        .as_ref()
-        .map_or_default(|g| format!("\n\nListed under \"{g}\" in the spike's findings."));
-    format!(
-        "{spec}{group}\n\nSeeded by spike {spike_ref}. The prototype branch {prototype} is for reference only: start \
-fresh from `{integration}`; the spike's code is never merged."
-    )
-}
-
-fn promoted_comment(filed: &[String], unattached: &[(String, &str)], branch: &str) -> String {
-    let mut comment = String::from("**Spike promoted.**");
-    if filed.is_empty() {
-        comment.push_str(" The findings proposed no issues, so none were filed.");
-    } else {
-        comment.push_str(&format!(
-            " Filed fresh, not queued (queue the ones you want): {}.",
-            filed.join(", ")
-        ));
-    }
-    if !unattached.is_empty() {
-        comment.push_str("\n\nFiled here, because the name in front is not a repo attached to drover:");
-        for (issue, name) in unattached {
-            comment.push_str(&format!("\n- {issue} (`{name}`)"));
-        }
-    }
-    comment.push_str(&format!(
-        "\n\n`{branch}` is kept for reference only; it is never merged, and `drover clean` prunes it after `wip_days`."
-    ));
-    comment
-}
-
 fn tail_chars(text: &str, max: usize) -> String {
     let trimmed = text.trim();
     let skip = trimmed.chars().count().saturating_sub(max);
@@ -833,9 +730,10 @@ impl SpikeCtx<'_, '_> {
             return Ok(false);
         };
         let repo = self.lane.repo_name;
-        let cwd = self
-            .lane
-            .prepare(self.worktrees, entry.issue, &spike.branch, self.actor)?;
+        let (lane, expected) = (self.lane, ExpectedPrState::from_entry(entry));
+        let Some(cwd) = lane.prepare_or_hold(self.worktrees, entry, &expected, &spike.branch, self.actor)? else {
+            return Ok(false);
+        };
         let issue_obj = self.host.get_issue(entry.issue).ok();
         let title = issue_obj
             .as_ref()
@@ -843,15 +741,11 @@ impl SpikeCtx<'_, '_> {
             .or_else(|| entry.title.clone())
             .unwrap_or_else(|| format!("Issue #{}", entry.issue));
         let body = issue_obj.as_ref().map_or_default(|i| i.body.clone());
-        let sections = format!(
-            "{}{}",
-            self.lane.conventions(SPIKE_ROLE, &cwd),
-            owner_notes_section(entry)
-        );
+        let sections = lane.conventions(SPIKE_ROLE, &cwd) + &owner_notes_section(entry);
         let req = SpawnRequest {
             expected_stage,
             target_stage: IssueStage::Spike,
-            expected_pr: crate::db::ExpectedPrState::from_entry(entry),
+            expected_pr: expected,
             role: SPIKE_ROLE,
             prompt: prompt(entry, &title, &body, &spike, self.lane.cfg.drover_pushes(), &sections),
             cwd,
@@ -896,12 +790,12 @@ impl SpikeCtx<'_, '_> {
             Ok(PushOutcome::LeakBlocked { report, published }) => {
                 let place = if published { "already on the host" } else { "not pushed" };
                 Some(format!(
-                    "The leak scan found {} in the prototype ({place}).",
+                    "The prototype ({place}) did not pass the leak scan. The leak scan found {}.",
                     report.summary()
                 ))
             }
             Ok(_) => None,
-            Err(err) => Some(cfg.scrub(&format!("Drover could not push the prototype: {err:#}"))),
+            Err(err) => Some(format!("Drover could not push the prototype: {err:#}")),
         }
     }
 
@@ -916,14 +810,14 @@ impl SpikeCtx<'_, '_> {
         Ok(found)
     }
 
-    fn written_note(&self, issue: u64, found: Option<LaneFindings>, why: &str) -> (String, &'static str, bool) {
+    fn written_note(&self, issue: u64, found: Option<LaneFindings>, why: &str, home: &Home<'_>) -> Written {
         let (note, tail) = found.map_or((None, None), |f| (f.note, Some(f.tail)));
         match note {
-            Some(Note::Whole(note)) => (note, "lane", false),
-            Some(Note::CutOff(left)) => (cut_off_findings(&left), "lane", true),
+            Some(Note::Whole(note)) => Written::by_lane(note, false),
+            Some(Note::CutOff(left)) => Written::by_lane(cut_off_findings(&left), true),
             None => {
                 let question = self.host.get_issue(issue).map_or_default(|i| i.body);
-                (fallback_findings(&question, why, tail.as_deref()), "drover", false)
+                Written::by_drover(&question, why, tail.as_deref(), home)
             }
         }
     }
@@ -941,23 +835,39 @@ impl SpikeCtx<'_, '_> {
         let (repo, cfg) = (self.lane.repo_name, self.lane.cfg);
         let problem = self.push_prototype(entry.issue, &branch);
         let head = self.worktrees.remote_head(repo, cfg, &branch).ok().flatten();
-        let (note, by, cut_off) = self.written_note(entry.issue, found, why);
+        let output = found.as_ref().map_or_default(|f| f.tail.clone());
+        let home = self.home(entry.issue, &branch, head.as_deref(), &output)?;
+        let Written {
+            note,
+            whole,
+            by,
+            cut_off,
+        } = self.written_note(entry.issue, found, why, &home);
         let Collected { images, left_out } = self.keep_images(entry.issue)?;
-        let mut parts = vec![note, prototype_line(&cfg.web_base(), &branch, head.as_deref())];
-        if !left_out.is_empty() {
-            parts.push(format!(
-                "**Images not attached to the ask (too large or unreadable):** `{}`",
-                left_out.join("`, `")
-            ));
-        }
-        parts.extend(problem);
-        let note = parts.join("\n\n");
-        let posted = self.host.comment_issue_in_parts(entry.issue, &note);
+        let origin = Origin {
+            repo,
+            issue: Some(entry.issue),
+            what: FINDINGS,
+            actor: self.actor,
+        };
+        let said = origin.post(self.lane.store, &whole, home.checked(&whole, &note))?;
+        let prototype = prototype_line(&cfg.web_base(), &branch, head.as_deref());
+        let own = drovers_part(prototype, &left_out, problem);
+        let shown = home.own_words(&own);
+        let posted = self
+            .host
+            .comment_issue_in_parts(entry.issue, &format!("{}\n\n{shown}", said.text));
+        let note = self.without_secrets_or_names(&format!("{note}\n\n{own}"));
+        let kept = self.kept_for_promote(entry.issue, &whole, said.kept)?;
+        let targets = self.targets(entry, home, if kept.is_some() { &whole } else { &note });
         if let Some(sp) = entry.workflow.spike.as_mut() {
             sp.findings = Some(note);
             sp.head.clone_from(&head);
             sp.cut_off = cut_off;
             sp.unposted = posted.is_err();
+            sp.held = said.held.and(said.kept);
+            sp.kept = kept;
+            sp.targets = targets;
             sp.images = images.into_iter().map(|i| i.name).collect();
         }
         entry.yield_to_claim();
@@ -970,16 +880,8 @@ impl SpikeCtx<'_, '_> {
             &json!({"head": head, "written_by": by, "cut_off": cut_off, "why": (by == "drover").then_some(why),
                     "comment_error": posted.as_ref().err().map(|e| format!("{e:#}"))}),
         )?;
-        report.actions.push(match posted {
-            Ok(()) => {
-                let cut = if cut_off { ", but they were cut off" } else { "" };
-                format!("{repo}#{}: spike findings posted (written by {by}){cut}", entry.issue)
-            }
-            Err(e) => format!(
-                "{repo}#{}: spike findings kept, but posting them on the issue failed: {e:#}",
-                entry.issue
-            ),
-        });
+        let done = findings_action(&posted, said.held.is_some(), by, cut_off);
+        report.actions.push(format!("{repo}#{}: {done}", entry.issue));
         Ok(())
     }
 
@@ -1003,8 +905,8 @@ impl SpikeCtx<'_, '_> {
             }
             let elapsed = u64::try_from(now.saturating_sub(started)).unwrap_or(0);
             if elapsed >= spike.timebox_secs.saturating_add(cfg.spike_grace_secs) {
-                let found = read_findings(lanes, &lane_name, cfg).ok();
-                drop(lanes.close_lane(&lane_name));
+                let found = self.findings_of(entry, &lane_name)?;
+                drop(self.lane.close_recorded(entry.issue, &lane_name, self.actor));
                 self.lane.store.with(|s| s.lane_watch_forget(&lane_name))?;
                 self.event(
                     entry.issue,
@@ -1017,110 +919,26 @@ impl SpikeCtx<'_, '_> {
                 ));
                 self.finish(entry, found, "the time box and its grace period ran out", report)?;
             } else if elapsed >= spike.timebox_secs && spike.wrapup_at.is_none() {
-                let sent = lanes.send_lane(&lane_name, &wrapup_text(&spike.branch, cfg.drover_pushes()));
+                let text = wrapup_text(&spike.branch, cfg.drover_pushes());
+                let error = crate::cloud::tell(lanes, (cfg, self.lane.cloud), entry, &lane_name, &text).err();
+                let how = wrapup::said(&lane_name, error.as_ref());
                 if let Some(sp) = entry.workflow.spike.as_mut() {
                     sp.wrapup_at = Some(now);
                 }
-                entry.waiting = Some("spike time box is up; wrapping up".into());
+                entry.waiting = Some("spike time box is up".into());
                 self.save(entry)?;
                 self.event(
                     entry.issue,
                     "spike-timebox",
                     &json!({"lane": lane_name, "action": "wrap-up", "elapsed_secs": elapsed,
-                            "error": sent.err().map(|e| format!("{e:#}"))}),
+                            "error": error.map(|e| format!("{e:#}"))}),
                 )?;
-                report.actions.push(format!(
-                    "{repo}#{}: spike time box is up, told lane {lane_name} to wrap up",
-                    entry.issue
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn promote(&self, entry: &mut QueueEntry, report: &mut DriveReport) -> Result<()> {
-        let Some(spike) = entry.workflow.spike.clone() else {
-            return Ok(());
-        };
-        let (repo, cfg) = (self.lane.repo_name, self.lane.cfg);
-        let spike_title = entry.title.clone().unwrap_or_else(|| format!("spike #{}", entry.issue));
-        let plan = promote_plan(spike.findings.as_deref().unwrap_or(""), &spike_title);
-        let at = spike.head.as_deref().map_or_default(|h| format!(" (at `{h}`)"));
-        let done = spike.filed.len().saturating_add(spike.filed_elsewhere.len());
-        for planned in plan.iter().skip(done) {
-            if let Err(e) = self.file(entry, planned, &format!("`{}`{at}", spike.branch)) {
-                entry.waiting = Some(format!(
-                    "promote: filing `{}` failed, retrying next tick: {e:#}",
-                    planned.proposed().title
-                ));
-                self.save(entry)?;
                 report
                     .actions
-                    .push(format!("{repo}#{}: spike promote paused: {e:#}", entry.issue));
-                return Ok(());
+                    .push(format!("{repo}#{}: spike time box is up, {how}", entry.issue));
             }
         }
-        let (here, elsewhere) = entry
-            .workflow
-            .spike
-            .as_ref()
-            .map_or_default(|s| (s.filed.clone(), s.filed_elsewhere.clone()));
-        let (mut own, mut others) = (here.iter(), elsewhere.iter());
-        let (mut filed, mut unattached) = (Vec::new(), Vec::new());
-        for planned in &plan {
-            let placed = place(planned, repo, cfg, self.fleet);
-            let issue = if placed.other.is_some() {
-                others.next().cloned()
-            } else {
-                own.next().map(|n| format!("#{n}"))
-            };
-            if let Some(issue) = issue {
-                unattached.extend(placed.unattached.map(|name| (issue.clone(), name)));
-                filed.push(issue);
-            }
-        }
-        let comment = promoted_comment(&filed, &unattached, &spike.branch);
-        drop(self.host.comment_issue(entry.issue, &comment));
-        self.close(entry, "spike promoted", report)?;
-        self.event(
-            entry.issue,
-            "spike-promoted",
-            &json!({"filed": here, "filed_elsewhere": elsewhere, "branch": spike.branch}),
-        )?;
-        report.actions.push(format!(
-            "{repo}#{}: spike promoted, filed {} issue(s)",
-            entry.issue,
-            filed.len()
-        ));
         Ok(())
-    }
-
-    fn file(&self, entry: &mut QueueEntry, planned: &Planned, prototype: &str) -> Result<()> {
-        let (repo, cfg) = (self.lane.repo_name, self.lane.cfg);
-        let (proposed, labels) = (planned.proposed(), planned.labels());
-        let placed = place(planned, repo, cfg, self.fleet);
-        let spike_issue = entry.issue;
-        let filed = if let Some((other, other_cfg)) = placed.other {
-            let body = promoted_body(
-                proposed,
-                &format!("{repo}#{spike_issue}"),
-                &format!("{prototype} in {repo}"),
-                &other_cfg.integration,
-            );
-            let host = (self.fleet.open)(other)?;
-            let issue = host.create_issue(&other_cfg.scrub(placed.title), &other_cfg.scrub(&body), &labels)?;
-            Err(format!("{other}#{}", issue.number))
-        } else {
-            let body = promoted_body(proposed, &format!("#{spike_issue}"), prototype, &cfg.integration);
-            Ok(self.host.create_issue(placed.title, &body, &labels)?.number)
-        };
-        if let Some(sp) = entry.workflow.spike.as_mut() {
-            match filed {
-                Ok(number) => sp.filed.push(number),
-                Err(elsewhere) => sp.filed_elsewhere.push(elsewhere),
-            }
-        }
-        self.save(entry)
     }
 
     fn close(&self, entry: &mut QueueEntry, why: &str, report: &mut DriveReport) -> Result<()> {
@@ -1133,11 +951,12 @@ impl SpikeCtx<'_, '_> {
     }
 
     pub(crate) fn drop_spike(&self, entry: &mut QueueEntry, report: &mut DriveReport) -> Result<()> {
-        let Some(branch) = entry.workflow.spike.as_ref().map(|s| s.branch.clone()) else {
+        let Some(spike) = entry.workflow.spike.clone() else {
             return Ok(());
         };
+        let branch = &spike.branch;
         let (repo, cfg) = (self.lane.repo_name, self.lane.cfg);
-        if let Err(e) = self.worktrees.delete_branch(repo, cfg, &branch) {
+        if let Err(e) = self.worktrees.delete_branch(repo, cfg, branch) {
             entry.waiting = Some(format!("drop: deleting `{branch}` failed, retrying next tick: {e:#}"));
             self.save(entry)?;
             report
@@ -1145,10 +964,10 @@ impl SpikeCtx<'_, '_> {
                 .push(format!("{repo}#{}: spike drop paused: {e:#}", entry.issue));
             return Ok(());
         }
-        drop(
-            self.host
-                .comment_issue(entry.issue, &format!("**Spike dropped.** Deleted `{branch}`.")),
-        );
+        let said = self.said(&spike)?;
+        let home = self.home(entry.issue, branch, None, &said)?;
+        let comment = home.own_words(&format!("**Spike dropped.** Deleted `{branch}`."));
+        drop(self.host.comment_issue(entry.issue, &comment));
         self.close(entry, "spike dropped", report)?;
         self.event(entry.issue, "spike-dropped", &json!({"branch": branch}))?;
         report
@@ -1160,6 +979,7 @@ impl SpikeCtx<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use super::filing::{named_repo, promoted_body};
     use super::*;
 
     #[test]
@@ -1518,7 +1338,12 @@ wrapped\n   - detail c\n\nLater:\n  - Three :: s\n - Four\nADR needed: no";
 - Other :: s";
         let bodies: Vec<(String, String)> = proposed_issues(note)
             .into_iter()
-            .map(|p| (p.title.clone(), promoted_body(&p, "#1", "`b`", "staging")))
+            .map(|p| {
+                (
+                    p.title.clone(),
+                    promoted_body(&p, Some(&("#1".into(), "`b`".into())), "staging"),
+                )
+            })
             .collect();
         let named = "Listed under \"Add retry to the client\" in the spike's findings.";
         let got: Vec<(&str, bool)> = bodies.iter().map(|(t, b)| (t.as_str(), b.contains(named))).collect();

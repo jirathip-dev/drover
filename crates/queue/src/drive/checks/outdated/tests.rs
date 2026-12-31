@@ -10,6 +10,7 @@ use crate::test_support::sample_entry;
 use crate::worktree::manager::{GitWorktreeManager, WorktreeManager};
 use crate::worktree::{Bounds, Checkout};
 use anyhow::{Context, Result};
+use drover_store::test_support::test_git;
 use serde_json::json;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -23,22 +24,27 @@ type Change = fn(&FakeHost, u64) -> Result<()>;
 const LOOK: Duration = Duration::from_millis(20);
 
 struct Rig {
-    dir: PathBuf,
+    dir: crate::scratch::ScratchDir,
     host: FakeHost,
     pr: HostPr,
 }
 
 impl Rig {
     fn new(tag: &str) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("drover-outdated-{tag}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new(&format!("outdated-{tag}"))?;
         let host = FakeHost::new();
         let pr = host.create_pr("PR", "Fixes #7", "drover/issue-7", "staging")?;
-        let rig = Self { dir, host, pr };
+        let mut rig = Self { dir, host, pr };
         git(&rig, &["init", "-q", "-b", "drover/issue-7"])?;
         git(&rig, &["commit", "-q", "--allow-empty", "-m", "base"])?;
         git(&rig, &["update-ref", "refs/remotes/origin/staging", "HEAD"])?;
+        std::fs::write(
+            rig.dir.join(".git/info/exclude"),
+            "ready\nonce\nruns\ngo\ncleaned\nfinished\n",
+        )?;
+        let head = git(&rig, &["rev-parse", "HEAD"])?;
+        edit(&rig.host, rig.pr.number, |pr| pr.head_sha.clone_from(&head))?;
+        rig.pr.head_sha = head;
         Ok(rig)
     }
 
@@ -48,13 +54,14 @@ impl Rig {
             pr: self.pr.number,
             head: self.pr.head_sha.clone(),
             branch: self.pr.head_branch.clone(),
-            cwd: self.dir.clone(),
+            cwd: self.dir.to_path_buf(),
             body: self.pr.body.clone(),
             refused: Vec::new(),
             command: command.into(),
             overflow: false,
             retry: false,
             runner: crate::check_runner::Runner::default(),
+            kept: crate::drive::checks::note::Kept::default(),
         }
     }
 
@@ -64,14 +71,26 @@ impl Rig {
     }
 
     fn run_check(&self, check: &Check, cfg: &RepoConfig, store: &Store, ready: &Path, during: Change) -> Result<Ran> {
-        let head = HeadWatch::start(Arc::new(self.host.clone()), check, LOOK)?;
+        self.run_looking(LOOK, check, (cfg, store), ready, during)
+    }
+
+    fn run_looking(
+        &self,
+        every: Duration,
+        check: &Check,
+        (cfg, store): (&RepoConfig, &Store),
+        ready: &Path,
+        during: Change,
+    ) -> Result<Ran> {
+        store.queue_upsert(&check.entry)?;
+        let head = HeadWatch::start(Arc::new(self.host.clone()), check, every)?;
         let watch = Watch {
             slot: None,
             stop: &|| false,
             outdated: Some(&head),
         };
         let trees = GitWorktreeManager {
-            work_dir: self.dir.clone(),
+            work_dir: self.dir.to_path_buf(),
         };
         std::thread::scope(|scope| {
             let change = scope.spawn(move || {
@@ -91,12 +110,6 @@ impl Rig {
     }
 }
 
-impl Drop for Rig {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.dir));
-    }
-}
-
 const UNTIL_TERM: &str =
     "sh -c 'trap \"echo >cleaned; exit 130\" TERM; echo >ready; while :; do sleep 0.1; done' && echo";
 const A_WHILE: &str = "echo >ready; sleep 1; echo >finished";
@@ -107,23 +120,33 @@ fn edit(host: &FakeHost, number: u64, change: impl FnOnce(&mut HostPr)) -> Resul
 }
 
 #[test]
-fn a_new_head_a_close_or_a_merge_ends_the_command_with_term() -> Result<()> {
-    let changes: [(&str, Change); 3] = [
-        ("head", |host, n| edit(host, n, |pr| pr.head_sha = "b".repeat(40))),
-        ("closed", |host, n| edit(host, n, |pr| pr.state = "closed".into())),
-        ("merged", |host, n| edit(host, n, |pr| pr.state = "merged".into())),
+fn a_new_head_or_text_a_close_or_a_merge_ends_the_command_with_term() -> Result<()> {
+    let changes: [(&str, &str, Change); 4] = [
+        ("head", "new head", |host, n| {
+            edit(host, n, |pr| pr.head_sha = "b".repeat(40))
+        }),
+        ("closed", "PR closed", |host, n| {
+            edit(host, n, |pr| pr.state = "closed".into())
+        }),
+        ("merged", "PR closed", |host, n| {
+            edit(host, n, |pr| pr.state = "merged".into())
+        }),
+        ("text", "text changed", |host, n| {
+            edit(host, n, |pr| pr.body.push_str(", reworded"))
+        }),
     ];
-    for (tag, change) in changes {
+    for (tag, reason, change) in changes {
         let rig = Rig::new(tag)?;
-        let Ran::Held(Held::Outdated(now)) = rig.run(UNTIL_TERM, change)? else {
+        let Ran::Held(Held::Outdated(why)) = rig.run(UNTIL_TERM, change)? else {
             anyhow::bail!("{tag}: the check went on");
         };
         assert!(rig.has("cleaned"), "{tag}: no TERM");
         let seen = rig.host.get_pr(rig.pr.number)?;
         let stale = json!({
             "pr": rig.pr.number, "head_sha": rig.pr.head_sha, "new_head_sha": seen.head_sha, "pr_state": seen.state,
+            "reason": reason,
         });
-        assert_eq!(rig.check("").stale(&now), stale, "{tag}");
+        assert_eq!(rig.check("").stale(&why), stale, "{tag}");
     }
     Ok(())
 }
@@ -149,12 +172,117 @@ fn issue_440_a_new_head_ends_a_repeat_and_the_planning_of_one() -> Result<()> {
 }
 
 #[test]
-fn a_failing_host_another_pr_or_a_new_body_lets_the_check_finish() -> Result<()> {
-    let changes: [(&str, Change); 4] = [
+fn issue_512_an_outdated_check_that_a_signal_ends_is_not_repeated() -> Result<()> {
+    let killed = "echo x >>runs; echo >ready; while [ ! -e go ]; do sleep 0.02; done; kill -TERM $$";
+    let go: Change = |host, n| edit(host, n, |pr| pr.title = "go".into());
+    let reworded: Change = |host, n| edit(host, n, |pr| pr.body.push_str(", reworded"));
+    for (tag, change, runs) in [("same", go, 2), ("reworded", reworded, 1)] {
+        let rig = Rig::new(&format!("signal-{tag}"))?;
+        let (cfg, store) = (RepoConfig::default(), Store::open_memory()?);
+        let (ready, check) = (rig.dir.join("ready"), rig.check(killed));
+        let ran = std::thread::scope(|scope| {
+            let freed = scope.spawn(|| {
+                let host = &rig.host;
+                let seen = || {
+                    let now = host.get_pr(rig.pr.number)?;
+                    Ok::<_, anyhow::Error>((now.title == "go" || now.body != rig.pr.body).then_some(()))
+                };
+                crate::lockfile::wait_within(Duration::from_secs(30), seen)?.context("no change")?;
+                std::fs::write(rig.dir.join("go"), "").map_err(anyhow::Error::from)
+            });
+            let ran = rig.run_looking(NEVER, &check, (&cfg, &store), &ready, change);
+            freed.join().map_err(|_| anyhow::anyhow!("the change panicked"))??;
+            ran
+        })?;
+        let outdated = matches!(&ran, Ran::Held(Held::Outdated(why)) if why.reason == "text changed");
+        assert_eq!(outdated, runs == 1, "{tag}");
+        assert_eq!(
+            std::fs::read_to_string(rig.dir.join("runs"))?.lines().count(),
+            runs,
+            "{tag}"
+        );
+        let repeats = store.recent_events(None, 50)?;
+        assert_eq!(
+            repeats.iter().filter(|e| e.kind == "checks-repeat").count(),
+            runs - 1,
+            "{tag}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_512_a_text_that_only_the_cache_still_has_does_not_end_the_check() -> Result<()> {
+    let rig = Rig::new("old-text")?;
+    let cached: Change = |host, n| {
+        let mut old = host.get_pr(n)?;
+        old.body = "the text before Drover changed it".into();
+        host.with_state(|s| s.cached_prs.insert(n, old)).map(drop)
+    };
+    assert!(matches!(rig.run(A_WHILE, cached)?, Ran::Done(_)));
+    Ok(())
+}
+
+#[test]
+fn issue_512_a_text_that_the_cache_does_not_have_yet_ends_the_check() -> Result<()> {
+    let rig = Rig::new("hidden-text")?;
+    let hidden: Change = |host, n| {
+        let old = host.get_pr(n)?;
+        host.with_state(|s| {
+            s.cached_prs.insert(n, old);
+            s.prs.get_mut(&n).map(|pr| pr.body.push_str(", reworded"))
+        })?
+        .context("no PR")
+    };
+    let ran = rig.run("echo >ready; sleep 10; echo >finished", hidden)?;
+    assert!(matches!(ran, Ran::Held(Held::Outdated(why)) if why.reason == "text changed"));
+    assert!(!rig.has("finished"));
+    Ok(())
+}
+
+#[test]
+fn issue_512_a_failed_check_with_a_changed_checkout_or_queue_is_not_repeated_also_with_the_host_down() -> Result<()> {
+    for (tag, down, left, asked, reason) in [
+        ("up-same", false, "ready", false, None),
+        ("up-checkout", false, "formatted", false, Some("checkout changed")),
+        ("down-same", true, "ready", false, None),
+        ("down-checkout", true, "formatted", false, Some("checkout changed")),
+        ("down-queue", true, "ready", true, Some("queue entry changed")),
+    ] {
+        let rig = Rig::new(tag)?;
+        if down {
+            rig.host.with_state(|s| s.fail_get_pr.insert(rig.pr.number))?;
+        }
+        let (cfg, store) = (RepoConfig::default(), Store::open_memory()?);
+        let check = rig.check(&format!("echo x >>runs; echo >ready; echo >{left}; exit 1"));
+        if asked {
+            store.create_ask(
+                &check.entry.repo,
+                Some(7),
+                "escalate",
+                "Go on?",
+                &["yes".into()],
+                "drover",
+            )?;
+        }
+        let ran = rig.run_check(&check, &cfg, &store, &rig.dir.join("ready"), |_, _| Ok(()))?;
+        let stale = match &ran {
+            Ran::Held(Held::Outdated(why)) => Some(check.stale(why)),
+            _ => None,
+        };
+        let (head, open) = (!down).then_some((&check.head, "open")).unzip();
+        let expected = reason.map(|reason| json!({"pr": check.pr, "head_sha": check.head, "new_head_sha": head, "pr_state": open, "reason": reason}));
+        assert_eq!(stale, expected, "{tag}");
+        let runs = std::fs::read_to_string(rig.dir.join("runs"))?.lines().count();
+        assert_eq!(runs, if reason.is_some() { 1 } else { 2 }, "{tag}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failing_host_another_pr_or_a_new_title_lets_the_check_finish() -> Result<()> {
+    let changes: [(&str, Change); 3] = [
         ("host", |host, n| host.with_state(|s| s.fail_get_pr.insert(n)).map(drop)),
-        ("body", |host, n| {
-            edit(host, n, |pr| pr.body = "Fixes #7, reworded".into())
-        }),
         ("title", |host, n| edit(host, n, |pr| pr.title = "Reworded".into())),
         ("number", |host, n| {
             edit(host, n, |pr| (pr.number, pr.head_sha) = (n + 1, "b".repeat(40)))
@@ -169,8 +297,7 @@ fn a_failing_host_another_pr_or_a_new_body_lets_the_check_finish() -> Result<()>
 }
 
 fn git(rig: &Rig, args: &[&str]) -> Result<String> {
-    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-    crate::git::out(&rig.dir, &[who.as_slice(), args].concat())
+    test_git(&rig.dir, args)
 }
 
 #[test]
@@ -184,7 +311,7 @@ fn a_verdict_needs_the_checked_commit_and_branch_without_edits_within_the_limit(
     let mut check = rig.check("");
     check.head = git(&rig, &["rev-parse", "HEAD"])?;
     let trees = GitWorktreeManager {
-        work_dir: rig.dir.clone(),
+        work_dir: rig.dir.to_path_buf(),
     };
     let look = |check: &Check, limit: u64| {
         let newer = HeadWatch::start(Arc::new(rig.host.clone()), check, Duration::from_hours(1))?;
@@ -270,12 +397,12 @@ impl Finished {
         every: Duration,
         after_look: impl Fn(usize) -> Result<()> + Send + Sync,
         live: impl FnOnce(&HeadWatch) -> Result<()>,
-    ) -> Result<(Option<String>, usize)> {
+    ) -> Result<(Option<&'static str>, usize)> {
         let host: Arc<dyn RepoHost> = Arc::new(self.rig.host.clone());
         let newer = HeadWatch::start(Arc::clone(&host), &self.check, every)?;
         let trees = Trees {
             git: GitWorktreeManager {
-                work_dir: self.rig.dir.clone(),
+                work_dir: self.rig.dir.to_path_buf(),
             },
             looks: AtomicUsize::new(0),
             after_look,
@@ -284,7 +411,7 @@ impl Finished {
         let live = || live(&newer).map(|()| (true, host));
         let stale = match self.check.settle(&cfg, store, &trees, &newer, Some(&self.lock), live)? {
             Settled::Fits(..) => None,
-            Settled::Stale(now) => Some(now.head_sha),
+            Settled::Stale(why) => Some(why.reason),
         };
         Ok((stale, trees.looks.into_inner()))
     }
@@ -304,7 +431,7 @@ fn an_edit_while_the_result_waits_for_the_drive_lock_gets_no_verdict() -> Result
         let done = Finished::new(tag)?;
         let newer = HeadWatch::start(Arc::new(done.rig.host.clone()), &done.check, NEVER)?;
         let trees = GitWorktreeManager {
-            work_dir: done.rig.dir.clone(),
+            work_dir: done.rig.dir.to_path_buf(),
         };
         let held = crate::lockfile::acquire(&done.lock, crate::lockfile::Mode::Exclusive)?;
         let (held, looks) = (Cell::new(Some(held)), Cell::new(0));
@@ -325,7 +452,7 @@ fn an_edit_while_the_result_waits_for_the_drive_lock_gets_no_verdict() -> Result
     let done = Finished::new("edit")?;
     std::fs::write(done.rig.dir.join("edit"), "x")?;
     let ended = done.settle(NEVER, |_| Ok(()), |_| Ok(()))?;
-    assert_eq!(ended, (Some(done.check.head.clone()), 1));
+    assert_eq!(ended, (Some("checkout changed"), 1));
     Ok(())
 }
 
@@ -336,7 +463,7 @@ fn a_change_seen_while_the_result_waits_for_the_drive_lock_ends_the_wait() -> Re
     let no_lookup = |_: &HeadWatch| anyhow::bail!("the host was asked after the change was seen");
     let rig = &done.rig;
     let ended = done.settle(LOOK, |_| rig.push(), no_lookup)?;
-    assert_eq!(ended, (Some("b".repeat(40)), 1));
+    assert_eq!(ended, (Some("new head"), 1));
     drop(held);
     Ok(())
 }
@@ -351,7 +478,7 @@ fn a_change_already_seen_counts_more_than_a_host_that_fails_after_it() -> Result
         anyhow::bail!("host unavailable")
     };
     let ended = done.settle(LOOK, |_| Ok(()), down)?;
-    assert_eq!(ended, (Some("b".repeat(40)), 1));
+    assert_eq!(ended, (Some("new head"), 1));
     let alone = Finished::new("down")?.settle(NEVER, |_| Ok(()), |_| anyhow::bail!("host unavailable"));
     assert!(alone.is_err(), "a failing host gave a verdict");
     Ok(())
@@ -367,6 +494,43 @@ fn a_cached_pr_does_not_hide_a_push_from_the_last_comparison() -> Result<()> {
     done.rig.host.with_state(|s| s.cached_prs.insert(number, before))?;
     done.rig.push()?;
     assert_eq!(done.rig.host.get_pr(number)?.head_sha, done.check.head);
-    assert_eq!(settle()?, (Some("b".repeat(40)), 1));
+    assert_eq!(settle()?, (Some("new head"), 1));
+    Ok(())
+}
+
+#[test]
+fn issue_529_a_result_that_can_not_be_saved_leaves_an_event_with_the_reason() -> Result<()> {
+    let rig = Rig::new("unsaved")?;
+    let (cfg, store) = (RepoConfig::default(), Store::open_memory()?);
+    let mut check = rig.check("echo >ready");
+    check.entry.pr_number = Some(rig.pr.number);
+    store.queue_upsert(&check.entry)?;
+    let Ran::Done(result) = rig.run_check(&check, &cfg, &store, &rig.dir.join("ready"), |_, _| Ok(()))? else {
+        anyhow::bail!("no result");
+    };
+    let mut parked = check.entry.clone();
+    parked.stage = IssueStage::Parked;
+    store.queue_upsert(&parked)?;
+    let expected = crate::db::ExpectedPrState::from_entry(&check.entry);
+    let mut report = crate::drive::DriveReport::default();
+    let access = StoreAccess::Direct(&store);
+    check.publish(
+        *result,
+        &cfg,
+        access,
+        &rig.host,
+        &expected,
+        "test",
+        &mut Vec::new(),
+        &mut report,
+    )?;
+    let told = |kind: &str| -> Result<Vec<_>> {
+        let all = store.recent_events(None, 50)?.into_iter();
+        Ok(all.filter(|e| e.kind == kind).map(|e| e.data).collect())
+    };
+    let unsaved = json!({"pr": rig.pr.number, "head_sha": rig.pr.head_sha, "reason": "issue is parked"});
+    assert_eq!(told("checks-unsaved")?, [unsaved]);
+    assert_eq!(told("checks-pass")?.len(), 0);
+    assert!(report.actions.iter().any(|a| a.contains("not saved")), "{report:?}");
     Ok(())
 }

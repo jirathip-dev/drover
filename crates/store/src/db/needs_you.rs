@@ -1,4 +1,5 @@
-use super::Store;
+use super::{row_str, Store};
+use crate::records::mirror::{mirror_address, PushReason};
 use crate::records::needs_you::{LaneProgress, NeedItem, PushFailure};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
@@ -117,17 +118,21 @@ impl Store {
 
     pub fn mirror_failures(&self, repo: &str, remote: &str, branch: &str) -> Result<Vec<PushFailure>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT ts, coalesce(json_extract(data, '$.error'), '') FROM events
+            "SELECT ts, data, json_extract(data, '$.landed'), seq, json_extract(data, '$.sha')
+             FROM events
              WHERE repo = ?1 AND kind = 'mirror-failed'
-               AND json_extract(data, '$.remote_url') = ?2 AND json_extract(data, '$.branch') = ?3
+               AND json_extract(data, '$.remote_url') IN (?2, ?4) AND json_extract(data, '$.branch') = ?3
                AND seq > coalesce((SELECT max(seq) FROM events WHERE repo = ?1 AND kind = 'mirror-pushed'
-                    AND json_extract(data, '$.remote_url') = ?2 AND json_extract(data, '$.branch') = ?3), 0)
+                    AND json_extract(data, '$.remote_url') IN (?2, ?4) AND json_extract(data, '$.branch') = ?3), 0)
              ORDER BY seq ASC",
         )?;
-        let rows = stmt.query_map(params![repo, remote, branch], |r| {
+        let rows = stmt.query_map(params![repo, remote, branch, mirror_address(remote)], |r| {
             Ok(PushFailure {
                 at: r.get(0)?,
-                error: r.get(1)?,
+                reason: PushReason::of_event(&serde_json::from_str(row_str(r, 1)?).unwrap_or_default()),
+                landed: r.get(2)?,
+                seq: r.get(3)?,
+                sha: r.get(4)?,
             })
         })?;
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)

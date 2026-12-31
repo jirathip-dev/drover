@@ -1,6 +1,8 @@
+use crate::config::RepoConfig;
 use crate::model::{AskRecord, HostIssue};
 use crate::service::DroverService;
 use anyhow::{bail, Result};
+use drover_ratchet::tracker_text::{clean, without_secrets, Origin};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -11,6 +13,9 @@ pub(crate) const SIGNAL_KEEP_UNQUEUED_OPTION: &str = "Keep unqueued for triage";
 pub(crate) const SIGNAL_CLOSE_AS_NOISE_OPTION: &str = "Close as noise";
 
 const MAX_TITLE_CHARS: usize = 120;
+const MASKED_SOURCE: &str = "***";
+
+type Name = (String, String);
 
 /// Severity of an inbound signal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,18 +57,21 @@ pub struct SignalReport {
     pub source: String,
     pub key: String,
     pub severity: SignalSeverity,
-    pub issue: u64,
-    pub issue_url: String,
+    /// The issue the signal is on, or nothing when Drover held it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_url: Option<String>,
     /// True when an open issue with `drover-signal: <source>/<key>` already existed and received a comment.
     pub deduped: bool,
     /// True when the issue was enqueued at the front of `<repo>`'s queue.
     pub queued: bool,
     /// True when `<repo>` is paused (so auto-queue was skipped).
     pub paused: bool,
-    /// Owner ask opened for triage, when the issue was left unqueued.
+    /// Owner ask opened for triage, when the issue was left unqueued or the signal was held back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_id: Option<String>,
-    /// Single-line reference printed to stdout (`queued #<N>` or `issue #<N>`), stored by Beacon as `fired.reference`.
+    /// Single-line reference printed to stdout (`queued #<N>`, `issue #<N>` or `held <ask>`), stored by Beacon as `fired.reference`.
     pub reference: String,
 }
 
@@ -117,11 +125,10 @@ fn issue_title(text: &str) -> String {
     format!("{prefix}…")
 }
 
-fn issue_body(source: &str, key: &str, severity: SignalSeverity, text: &str) -> String {
+fn issue_body(source: &str, key: &str, marker: &str, severity: SignalSeverity, text: &str) -> String {
     format!(
-        "{text}\n\n---\n- **Source**: `{source}`\n- **Key**: `{key}`\n- **Severity**: `{}`\n\n{}\n",
+        "{text}\n\n---\n- **Source**: `{source}`\n- **Key**: `{key}`\n- **Severity**: `{}`\n\n{marker}\n",
         severity.as_str(),
-        signal_marker(source, key),
     )
 }
 
@@ -174,26 +181,126 @@ fn validate_inputs(req: &SignalRequest) -> Result<(&str, &str, &str, &str)> {
     Ok((repo, source, key, text))
 }
 
+fn shown_name(cfg: &RepoConfig, name: &str) -> String {
+    without_secrets(name).map_or_else(|| "hidden".into(), |safe| cfg.scrub(&safe.text))
+}
+
 impl DroverService {
     /// Handle an inbound signal (`drover signal`): deduplicate against open issues, then either auto-queue at the front (crashes / `--queue` on an unpaused repo) or open an owner ask.
     pub fn signal(&self, req: &SignalRequest, actor: &str) -> Result<SignalReport> {
-        let (repo, source, key, text) = validate_inputs(req)?;
-        let paused = self.read_cfg()?.repo(repo)?.paused;
+        let (repo, raw_source, raw_key, raw_text) = validate_inputs(req)?;
+        let cfg = self.read_cfg()?;
+        let rcfg = cfg.repo(repo)?;
+        let paused = rcfg.paused;
+        let (source, masked_key) = (&*shown_name(rcfg, raw_source), &*shown_name(rcfg, raw_key));
+        let (key, marker, known) = &self.known_as(repo, (raw_source, raw_key), (source, masked_key))?;
+        let names = format!("{raw_source}\n{raw_key}");
+        let has_safe_names = without_secrets(&names).is_some_and(|safe| !safe.redacted);
+        let whole = if has_safe_names {
+            raw_text.to_string()
+        } else {
+            format!("{names}\n\n{raw_text}")
+        };
         let host = self.host(repo)?;
         let open_issues = host.list_all_open_issues()?;
-        if let Some(existing) = open_issues
+        let existing = open_issues
             .iter()
-            .filter(|i| i.state == "open" && body_matches_signal(&i.body, source, key))
-            .min_by_key(|i| i.number)
-        {
-            return self.record_deduped_signal(repo, source, key, text, req.severity, paused, existing, actor);
+            .filter(|i| i.state == "open" && known.iter().any(|(s, k)| body_matches_signal(&i.body, s, k)))
+            .min_by_key(|i| i.number);
+
+        let origin = Origin {
+            repo,
+            issue: existing.map(|i| i.number),
+            what: &format!("signal `{source}` (`{key}`)"),
+            actor,
+        };
+        let posted = origin.post(self.store_access(), &whole, clean(rcfg, &whole))?;
+        let mut opened = Vec::new();
+        let ask_id = origin.ask(self.store_access(), &posted, &mut opened)?;
+        for ask in &opened {
+            self.announce_ask(ask);
         }
 
-        let title = issue_title(text);
-        let body = issue_body(source, key, req.severity, text);
+        if let Some(existing) = existing {
+            return self.record_deduped_signal(
+                repo,
+                source,
+                key,
+                &posted.text,
+                req.severity,
+                paused,
+                existing,
+                ask_id,
+                actor,
+            );
+        }
+        if let Some(ask_id) = ask_id {
+            return self.record_held_signal(repo, source, key, req.severity, paused, ask_id, actor);
+        }
+        let title = issue_title(&clean(rcfg, raw_text).map_or_else(|_| String::new(), |safe| safe.text));
+        let body = issue_body(source, key, marker, req.severity, &posted.text);
         let labels = signal_labels(req.severity);
         let filed = host.create_issue(&title, &body, &labels)?;
         self.route_new_signal(repo, source, key, req, &filed, &title, paused, actor)
+    }
+
+    fn known_as(&self, repo: &str, raw: (&str, &str), shown: (&str, &str)) -> Result<(String, String, Vec<Name>)> {
+        let owned = |(source, key): (&str, &str)| (source.to_string(), key.to_string());
+        let raw_marker = signal_marker(raw.0, raw.1);
+        let masked = (raw != shown).then(|| signal_marker(shown.0, shown.1));
+        let number = self.with_store(|s| s.masked_name(repo, &raw_marker, masked.as_deref()))?;
+        let Some((id, is_first)) = number else {
+            return Ok((raw.1.into(), raw_marker, vec![owned(raw)]));
+        };
+        let id = id.to_string();
+        let mut known = vec![owned(raw), owned((MASKED_SOURCE, &id))];
+        if masked.is_none() {
+            return Ok((raw.1.into(), raw_marker, known));
+        }
+        known.extend(is_first.then(|| owned(shown)));
+        Ok((format!("{} ({id})", shown.1), signal_marker(MASKED_SOURCE, &id), known))
+    }
+
+    fn record_held_signal(
+        &self,
+        repo: &str,
+        source: &str,
+        key: &str,
+        severity: SignalSeverity,
+        paused: bool,
+        ask_id: String,
+        actor: &str,
+    ) -> Result<SignalReport> {
+        let reference = format!("held {ask_id}");
+        self.append_event(
+            repo,
+            None,
+            SIGNAL_EVENT_KIND,
+            actor,
+            &json!({
+                "source": source,
+                "key": key,
+                "severity": severity.as_str(),
+                "deduped": false,
+                "queued": false,
+                "paused": paused,
+                "ask_id": ask_id,
+                "reference": reference,
+            }),
+        )?;
+        Ok(SignalReport {
+            repo: repo.to_string(),
+            source: source.to_string(),
+            key: key.to_string(),
+            severity,
+            issue: None,
+            issue_url: None,
+            deduped: false,
+            queued: false,
+            paused,
+            ask_id: Some(ask_id),
+            reference,
+        })
     }
 
     fn record_deduped_signal(
@@ -205,6 +312,7 @@ impl DroverService {
         severity: SignalSeverity,
         paused: bool,
         existing: &HostIssue,
+        ask_id: Option<String>,
         actor: &str,
     ) -> Result<SignalReport> {
         let host = self.host(repo)?;
@@ -222,6 +330,7 @@ impl DroverService {
                 "deduped": true,
                 "queued": false,
                 "paused": paused,
+                "ask_id": ask_id,
                 "reference": reference,
             }),
         )?;
@@ -230,12 +339,12 @@ impl DroverService {
             source: source.to_string(),
             key: key.to_string(),
             severity,
-            issue: existing.number,
-            issue_url: existing.url.clone(),
+            issue: Some(existing.number),
+            issue_url: Some(existing.url.clone()),
             deduped: true,
             queued: false,
             paused,
-            ask_id: None,
+            ask_id,
             reference,
         })
     }
@@ -295,8 +404,8 @@ impl DroverService {
             source: source.to_string(),
             key: key.to_string(),
             severity: req.severity,
-            issue: filed.number,
-            issue_url: filed.url.clone(),
+            issue: Some(filed.number),
+            issue_url: Some(filed.url.clone()),
             deduped: false,
             queued,
             paused,
@@ -359,8 +468,9 @@ mod tests {
 
     #[test]
     fn marker_matches_exact_key_without_prefix_collisions() {
-        let body = issue_body("beacon", "sig-1", SignalSeverity::Warn, "High latency");
-        assert!(body.contains(&signal_marker("beacon", "sig-1")));
+        let marker = signal_marker("beacon", "sig-1");
+        let body = issue_body("beacon", "sig-1", &marker, SignalSeverity::Warn, "High latency");
+        assert!(body.contains(&marker));
         assert!(body_matches_signal(&body, "beacon", "sig-1"));
         assert!(!body_matches_signal(&body, "beacon", "sig-10"));
         assert!(!body_matches_signal(&body, "beacon", "sig-"));

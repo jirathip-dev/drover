@@ -15,7 +15,7 @@ use crate::shed::{FakeLaneRunner, LaneRunner};
 use crate::worktree::BranchFacts;
 use anyhow::{anyhow, Result};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -38,17 +38,9 @@ impl HeavyWorktree {
 }
 
 impl WorktreeManager for HeavyWorktree {
-    fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(format!("/tmp/drv-heavy-test-issue-{issue}")))
-    }
+    crate::folders!(self, place => PathBuf::from(format!("/tmp/drv-heavy-test-{place}")));
 
-    fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
-
-    fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(format!("/tmp/drv-heavy-test-job-{job}")))
-    }
+    crate::checks_pass!();
 
     fn branch_facts(
         &self,
@@ -673,10 +665,7 @@ fn small_non_overlapping_ready_prs_advance_ahead_of_multi_round_fix_and_respect_
     finish(&fleet.lanes, &format!("drv-app-{small_ready}-review"), "VERDICT: PASS")?;
     fleet.drive()?;
     assert_eq!(fleet.entry("app", small_ready)?.stage, IssueStage::Merged);
-    assert_eq!(
-        fleet.entry("app", overlapping)?.waiting.as_deref(),
-        Some(format!("held behind #{big_fix} (both PRs change src/a.rs); review waits until it lands").as_str())
-    );
+    assert_eq!(fleet.entry("app", overlapping)?.stage, IssueStage::Review);
     assert_eq!(fleet.entry("app", big_fix)?.stage, IssueStage::Fix);
     Ok(())
 }

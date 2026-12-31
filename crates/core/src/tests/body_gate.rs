@@ -37,9 +37,7 @@ struct Tree {
 }
 
 impl WorktreeManager for Tree {
-    fn prepare(&self, _repo: &str, _cfg: &RepoConfig, _issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
-    }
+    crate::folders!(self, _ => self.dir.to_path_buf());
 
     fn run_checks(&self, cwd: &Path, cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
         let poisoned = |_| anyhow!("poisoned");
@@ -54,10 +52,6 @@ impl WorktreeManager for Tree {
 
     fn issue_worktree(&self, _repo: &str, _cfg: &RepoConfig, _issue: u64) -> Option<PathBuf> {
         Some(self.dir.to_path_buf())
-    }
-
-    fn prepare_job(&self, _repo: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
     }
 }
 
@@ -99,16 +93,8 @@ impl Rig {
             repo: BTreeMap::from([("demo".to_string(), repo)]),
             ..Config::default()
         };
-        let shared = host.clone();
-        let svc = DroverService::with_components(
-            cfg,
-            Store::open_memory()?,
-            lanes.clone(),
-            tree.clone(),
-            Arc::new(move |_| Ok(Box::new(shared.clone()))),
-        );
-        let issue = host.create_issue("Widget", "body", &[])?;
-        svc.queue_add("demo", issue.number, "test")?;
+        let svc = crate::tests::service_on(cfg, Store::open_memory()?, lanes.clone(), tree.clone(), &host);
+        crate::tests::queued(&svc, &host, "Widget", "body")?;
         let rig = Self { svc, host, tree, lanes };
         assert!(acted(&rig.drive()?, "spawned impl lane"));
         Ok(rig)
@@ -251,6 +237,7 @@ fn the_impl_prompt_states_the_body_rules_only_where_the_gate_exists() -> Result<
             assert_eq!(Rig::new("prompt-off", provider, Some(config))?.prompt()?, plain);
         }
         assert!(!plain.contains("For humans") && plain.contains("Fixes #1"), "{plain}");
+        assert!(plain.contains("write `Refs #1`"), "{plain}");
     }
     Ok(())
 }
@@ -319,6 +306,26 @@ fn requests_stop_at_the_limit_and_the_owner_can_start_them_again() -> Result<()>
     rig.svc.answer_ask(&ask.id, RETRY_BODY_OPTION, "owner")?;
     rig.drive()?;
     assert_eq!((rig.events("spawn-fix")?, rig.entry()?.round), (1, round));
+    Ok(())
+}
+
+#[test]
+fn a_request_with_a_private_name_does_not_go_to_a_lane_of_a_cloud_repo_and_is_not_told_as_sent() -> Result<()> {
+    for enabled in [true, false] {
+        let rig = Rig::gated("private-request")?;
+        let mut cfg = (*rig.svc.read_cfg()?).clone();
+        cfg.cloud.enabled = enabled;
+        cfg.cloud.repos = vec!["demo".into()];
+        cfg.repo
+            .values_mut()
+            .for_each(|r| r.private_names = vec!["your turn ended".into()]);
+        rig.svc.replace_config(cfg)?;
+        rig.turn_ends(IMPL, 1)?;
+        let driven = rig.drive()?;
+        assert_eq!(acted(&driven, "could not ask lane"), enabled, "{driven:?}");
+        let arrived = usize::from(!enabled);
+        assert_eq!((rig.sent()?, rig.events("pr-body-asked")?), (arrived, arrived));
+    }
     Ok(())
 }
 

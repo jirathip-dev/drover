@@ -1,28 +1,37 @@
 mod background;
 pub(crate) mod cloud_close;
 pub(crate) mod lane_tmp;
+mod left;
+mod open_call;
+mod refused;
+pub mod start;
 pub(crate) mod turn;
 
 use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, QuotaWindow};
 use anyhow::{anyhow, Context, Result};
 use background::{background_child, background_held, Processes};
-pub use cloud_close::Closed;
+use cloud_close::on_cloud;
+pub use cloud_close::{Closed, MayRun, Seen, StillOpen};
+pub use drover_base::jobs::default_lane_name;
+use drover_base::jobs::LANE_NAME_PREFIX;
+use lane_tmp::Claim;
+pub use lane_tmp::{EarlyLaneTmp, PrunedLaneTmp};
+pub use left::{close_recorded, spawn_recorded, Left};
+pub use refused::{ensure_lane_name, NotOurLane};
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
-    CloudPlace, CloudRun, CloudWorkspace, ErrorCode, Event, EventKind, EventsParams, LsParams, Policy, ReadParams,
-    RunParams, TerminalInfo,
+    ErrorCode, Event, EventKind, EventsParams, LsParams, Policy, ReadParams, RunParams, TerminalInfo,
 };
 use shed_client::{Calls, Shed, Streamed};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use turn::{transcript, turn_error};
-pub use turn::{Transcript, Unfinished};
+pub use turn::{Transcript, Unfinished, ALL_LINES};
 
 pub const OWNER_LABEL_KEY: &str = "owner";
 pub(crate) const OWNER_LABEL_VAL: &str = "drover";
-const LANE_NAME_PREFIX: &str = "drv-";
 const MANAGED_LANE_ENV: &str = "DROVER_MANAGED_LANE";
 const CLOUD_WAIT: Duration = Duration::from_mins(3);
 const VM_LIMIT: &str = " cloud machine(s) in use, limit is ";
@@ -51,18 +60,16 @@ pub struct HeldWorktree {
     pub why: String,
 }
 
-#[derive(Debug, Default)]
-pub struct PrunedLaneTmp {
-    pub removed: Vec<String>,
-    pub held: Vec<HeldWorktree>,
-}
-
 pub trait LaneRunner: Send + Sync {
     fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>>;
     fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo>;
 
     fn spawn_cloud_lane(&self, _spec: &SpawnSpec, _upstream: &str) -> Result<LaneInfo> {
         Err(anyhow!("this lane runner has no cloud"))
+    }
+
+    fn start_lane(&self, spec: &SpawnSpec, upstream: Option<&str>, _closed: &mut Vec<Left>) -> Result<LaneInfo> {
+        upstream.map_or_else(|| self.spawn_lane(spec), |from| self.spawn_cloud_lane(spec, from))
     }
 
     fn read_lane(&self, name: &str, lines: usize) -> Result<String>;
@@ -77,17 +84,21 @@ pub trait LaneRunner: Send + Sync {
 
     fn close_lane(&self, name: &str) -> Result<Closed>;
 
-    fn stop_lane(&self, name: &str) -> Result<()> {
-        self.close_lane(name).map(|_| ())
+    fn cloud_seen(&self, _name: &str) -> Result<Option<Seen>> {
+        Ok(None)
+    }
+
+    fn stop_lane(&self, name: &str) -> Result<Left> {
+        self.close_lane(name).map(|closed| closed.left)
     }
 
     fn kill_lane(&self, name: &str) -> Result<Closed> {
         self.close_lane(name)
     }
 
-    fn send_lane(&self, name: &str, text: &str) -> Result<()>;
+    fn send_lane(&self, name: &str, text: &crate::cloud::Cleared<'_>) -> Result<()>;
 
-    fn prune_lane_tmp(&self) -> Result<PrunedLaneTmp> {
+    fn prune_lane_tmp(&self, _low: &dyn Fn(&Path) -> bool) -> Result<PrunedLaneTmp> {
         Ok(PrunedLaneTmp::default())
     }
 
@@ -223,35 +234,12 @@ impl ShedRunner {
         }
     }
 
-    fn close_and_clean(&self, name: &str) -> Result<Closed> {
-        let mut client = self.client();
-        let cloud = client.get(name).ok().filter(on_cloud);
-        if cloud.is_some() {
-            client = client.timeout(Some(CLOUD_WAIT));
-        }
-        let claimed = self.tmp.claim(name);
-        let closed = cloud_close::close(&client, name, self.vm_ttl);
-        if closed.is_ok() {
-            claimed.remove();
-        }
-        if !cloud.as_ref().is_some_and(cloud_close::at_limit) {
-            return closed;
-        }
-        let mut closed = closed.context(cloud_close::AtLimit)?;
-        closed.unfinished = true;
-        Ok(closed)
-    }
-
     fn verify_drover_lane(client: &Shed, name: &str, action: &str) -> Result<TerminalInfo> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to {action} non-drover session `{name}`: lane name must start with `{LANE_NAME_PREFIX}`"
-            ));
-        }
+        ensure_lane_name(name, action)?;
         let term = match client.get(name) {
             Ok(term) => term,
             Err(e) if e.is(ErrorCode::NoSuchTerminal) => {
-                return Err(anyhow!("no such lane `{name}`"));
+                return Err(NotOurLane(format!("no such lane `{name}`")).into());
             }
             Err(e) => return Err(e).with_context(|| format!("inspecting shed lane `{name}` before {action}")),
         };
@@ -260,20 +248,30 @@ impl ShedRunner {
             .get(OWNER_LABEL_KEY)
             .filter(|v| v.as_str() != OWNER_LABEL_VAL)
         {
-            return Err(anyhow!(
+            return Err(NotOurLane(format!(
                 "refusing to {action} lane `{name}`: owned by `{owner}`, not `{OWNER_LABEL_VAL}`"
-            ));
+            ))
+            .into());
         }
         Ok(term)
     }
 
-    fn run_lane(&self, client: &Shed, params: &RunParams, name: &str) -> Result<TerminalInfo> {
-        match client.run(params) {
+    fn run_lane(
+        &self,
+        client: &Shed,
+        params: &RunParams,
+        name: &str,
+        previous: &Claim,
+        closed: &mut Vec<Left>,
+    ) -> Result<TerminalInfo> {
+        let term = match client.run(params) {
             Err(err) if err.is(ErrorCode::NameTaken) && is_drover_lane_name(name) => {
-                self.reap_stale_and_retry(client, params, name, err)
+                self.reap_stale_and_retry(client, params, name, err, (previous, closed))
             }
             run => run.with_context(|| format!("spawning shed lane `{name}`")),
-        }
+        }?;
+        closed.push(Left::replaced(previous));
+        Ok(term)
     }
 
     fn reap_stale_and_retry(
@@ -282,9 +280,11 @@ impl ShedRunner {
         params: &RunParams,
         name: &str,
         name_taken: shed_client::Error,
+        (previous, left): (&Claim, &mut Vec<Left>),
     ) -> Result<TerminalInfo> {
-        let should_reap = match client.get(name) {
-            Ok(existing) => is_reapable_terminal(existing),
+        let existing = client.get(name);
+        let should_reap = match &existing {
+            Ok(existing) => is_reapable_terminal(existing.clone()),
             Err(e) if e.is(ErrorCode::NoSuchTerminal) => {
                 return client
                     .run(params)
@@ -297,8 +297,10 @@ impl ShedRunner {
             return Err(name_taken).with_context(|| format!("spawning shed lane `{name}`"));
         }
 
-        let closed = cloud_close::close(client, name, self.vm_ttl)
+        let closed = self
+            .close_and_look(client, name, existing.ok().as_ref(), previous)
             .with_context(|| format!("reaping stale shed lane `{name}` before respawn"))?;
+        left.push(closed.left);
         if let Some(note) = closed.note.filter(|_| closed.partial) {
             return Err(anyhow!("the stale cloud lane `{name}` left commits behind: {note}"));
         }
@@ -306,10 +308,6 @@ impl ShedRunner {
             .run(params)
             .with_context(|| format!("spawning shed lane `{name}` after reaping stale session"))
     }
-}
-
-fn on_cloud(t: &TerminalInfo) -> bool {
-    t.cloud.as_ref().is_some_and(|c| c.place == CloudPlace::Cloud)
 }
 
 fn lane_params(spec: &SpawnSpec) -> RunParams {
@@ -371,14 +369,9 @@ fn terminal_state_and_since(t: &TerminalInfo, background: bool) -> (String, Opti
         flow_state
     } else if turn_done {
         "done".into()
-    } else if let Some(rep) = t.reported.as_ref() {
-        if rep.state.is_empty() {
-            flow_state
-        } else {
-            rep.state.clone()
-        }
     } else {
-        flow_state
+        let reported = t.reported.as_ref().map(|r| r.state.clone());
+        reported.filter(|state| !state.is_empty()).unwrap_or(flow_state)
     };
     let flow_since = (t.flow.since > 0).then(|| i64::try_from(t.flow.since).ok()).flatten();
     let since = terminal_since(&state, flow_terminal, turn_done, flow_since, turn_ended);
@@ -617,79 +610,29 @@ impl LaneRunner for ShedRunner {
         let processes = Processes::default();
         Ok(terms
             .into_iter()
-            .map(|t| Self::map_terminal_among(t, &processes))
+            .map(|t| Self::map_terminal_among(self.without_open_call(t), &processes))
             .collect())
     }
 
     fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
-        let mut env = spec.env.clone();
-        env.insert(MANAGED_LANE_ENV.to_string(), spec.name.clone());
-        let previous = self.tmp.claim(&spec.name);
-        let tmp = self
-            .tmp
-            .create(&spec.name, &spec.cwd, &mut env)
-            .with_context(|| format!("creating a private TMPDIR for shed lane `{}`", spec.name))?;
-        let params = RunParams {
-            replace: true,
-            env,
-            mcp_servers: spec.mcp_servers.clone(),
-            ..lane_params(spec)
-        };
-
-        let client = self.client();
-        let started = self.run_lane(&client, &params, &spec.name);
-        if started.as_ref().err().is_none_or(may_have_started) {
-            if let Some(tmp) = tmp {
-                tmp.keep();
-            }
-        }
-        let term = started?;
-        previous.remove();
-        client
-            .prompt(&spec.name, &spec.prompt)
-            .with_context(|| format!("sending prompt to shed lane `{}`", spec.name))?;
-        Ok(Self::map_terminal(term))
+        self.start_lane(spec, None, &mut Vec::new())
     }
 
     fn spawn_cloud_lane(&self, spec: &SpawnSpec, upstream: &str) -> Result<LaneInfo> {
-        let previous = self.tmp.claim(&spec.name);
-        let params = RunParams {
-            env: BTreeMap::from([(MANAGED_LANE_ENV.to_string(), spec.name.clone())]),
-            cloud: Some(CloudRun {
-                workspace: CloudWorkspace::Git,
-                fallback_local: Some(false),
-                upstream: Some(upstream.to_string()),
-            }),
-            ..lane_params(spec)
-        };
-        let client = self.client().timeout(Some(CLOUD_WAIT));
-        let term = match self.run_lane(&client, &params, &spec.name) {
-            Ok(term) => term,
-            Err(err) => {
-                if may_have_started(&err) && client.get(&spec.name).is_ok_and(|t| on_cloud(&t)) {
-                    drop(client.close(&spec.name));
-                }
-                return Err(err);
-            }
-        };
-        let prompted = if on_cloud(&term) {
-            client
-                .prompt(&spec.name, &spec.prompt)
-                .with_context(|| format!("sending prompt to cloud lane `{}`", spec.name))
-        } else {
-            Err(anyhow!("shed started `{}` on this host, not on a cloud VM", spec.name))
-        };
-        if let Err(err) = prompted {
-            drop(client.close(&spec.name));
-            return Err(err);
+        self.start_lane(spec, Some(upstream), &mut Vec::new())
+    }
+
+    fn start_lane(&self, spec: &SpawnSpec, upstream: Option<&str>, closed: &mut Vec<Left>) -> Result<LaneInfo> {
+        match upstream {
+            None => self.start_here(spec, closed),
+            Some(upstream) => self.start_on_cloud(spec, upstream, closed),
         }
-        previous.remove();
-        Ok(Self::map_terminal(term))
     }
 
     fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
-        let res = self
-            .client()
+        let client = self.client();
+        Self::verify_drover_lane(&client, name, "read")?;
+        let res = client
             .read(&ReadParams {
                 name: name.to_string(),
                 lines: Some(lines),
@@ -717,19 +660,15 @@ impl LaneRunner for ShedRunner {
             .with_context(|| format!("closing shed lane `{name}`"))
     }
 
-    fn stop_lane(&self, name: &str) -> Result<()> {
+    fn cloud_seen(&self, name: &str) -> Result<Option<Seen>> {
+        cloud_close::seen::look(self.client(), name, cloud_close::seen::ASK_WAIT)
+    }
+
+    fn stop_lane(&self, name: &str) -> Result<Left> {
         let client = self.client();
         let term = Self::verify_drover_lane(&client, name, "stop")?;
-        if term.acp.is_some() {
-            client
-                .cancel(name)
-                .with_context(|| format!("stopping shed lane `{name}`"))
-        } else {
-            client
-                .kill(name)
-                .map(|_| ())
-                .with_context(|| format!("stopping shed lane `{name}`"))
-        }
+        self.stop_and_look(&client, &term)
+            .with_context(|| format!("stopping shed lane `{name}`"))
     }
 
     fn kill_lane(&self, name: &str) -> Result<Closed> {
@@ -739,14 +678,14 @@ impl LaneRunner for ShedRunner {
             .with_context(|| format!("killing shed lane `{name}`"))
     }
 
-    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
+    fn send_lane(&self, name: &str, text: &crate::cloud::Cleared<'_>) -> Result<()> {
         self.client()
             .prompt(name, text)
             .with_context(|| format!("sending to shed lane `{name}`"))
     }
 
-    fn prune_lane_tmp(&self) -> Result<PrunedLaneTmp> {
-        self.tmp.prune(std::time::SystemTime::now(), || self.list_lanes(None))
+    fn prune_lane_tmp(&self, low: &dyn Fn(&Path) -> bool) -> Result<PrunedLaneTmp> {
+        self.tmp.prune(SystemTime::now(), low, || self.list_lanes(None))
     }
 
     fn accounts(&self, provider: &str) -> Result<Vec<AccountInfo>> {
@@ -842,14 +781,12 @@ impl FakeLaneRunner {
 
 impl LaneRunner for FakeLaneRunner {
     fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
-        if let Some(hook) = self
+        let hook = self
             .on_next_list
             .lock()
             .map_err(|_| anyhow!("fake lane hook lock poisoned"))?
-            .take()
-        {
-            hook()?;
-        }
+            .take();
+        hook.map_or(Ok(()), |hook| hook())?;
         if self.with_state(|s| s.fail_list)? {
             return Err(anyhow!("fake lane listing failed"));
         }
@@ -940,18 +877,14 @@ impl LaneRunner for FakeLaneRunner {
         })
     }
 
-    fn stop_lane(&self, name: &str) -> Result<()> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to stop non-drover session `{name}`: lane name must start with `{LANE_NAME_PREFIX}`"
-            ));
-        }
+    fn stop_lane(&self, name: &str) -> Result<Left> {
+        ensure_lane_name(name, "stop")?;
         self.with_state(|s| {
             if let Some(lane) = s.lanes.get_mut(name) {
                 lane.state = "done".into();
                 lane.since = Some(crate::db::Store::now_ts());
                 s.stopped.push(name.to_string());
-                Ok(())
+                Ok(Left::default())
             } else {
                 Err(anyhow!("no lane `{name}`"))
             }
@@ -959,11 +892,7 @@ impl LaneRunner for FakeLaneRunner {
     }
 
     fn kill_lane(&self, name: &str) -> Result<Closed> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to kill non-drover session `{name}`: lane name must start with `{LANE_NAME_PREFIX}`"
-            ));
-        }
+        ensure_lane_name(name, "kill")?;
         self.with_state(|s| {
             if s.lanes.remove(name).is_some() {
                 s.killed.push(name.to_string());
@@ -974,7 +903,7 @@ impl LaneRunner for FakeLaneRunner {
         })?
     }
 
-    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
+    fn send_lane(&self, name: &str, text: &crate::cloud::Cleared<'_>) -> Result<()> {
         self.with_state(|s| {
             if s.lanes.contains_key(name) {
                 s.sent.push((name.to_string(), text.to_string()));
@@ -1008,15 +937,6 @@ impl LaneRunner for FakeLaneRunner {
             by_provider
         })
     }
-}
-
-#[must_use]
-pub fn default_lane_name(repo: &str, issue: u64, role: &str) -> String {
-    let clean: String = repo
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    format!("{LANE_NAME_PREFIX}{clean}-{issue}-{role}")
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1327,7 +1247,7 @@ pub(crate) mod tests {
         assert!(lane.cloud);
         let run = last_run(&server)?;
         let cloud = run.cloud.context("no cloud")?;
-        assert_eq!(cloud.workspace, CloudWorkspace::Git);
+        assert_eq!(cloud.workspace, shed_client::proto::CloudWorkspace::Git);
         assert_eq!(cloud.fallback_local, Some(false));
         assert_eq!(cloud.upstream.as_deref(), Some("refs/remotes/origin/staging"));
         assert_eq!(
@@ -1651,7 +1571,7 @@ pub(crate) mod tests {
 
         runner.spawn_lane(&spec)?;
         let followup = "Owner note line 1\nOwner note line 2";
-        runner.send_lane(name, followup)?;
+        runner.send_lane(name, &crate::cloud::tests::cleared(followup))?;
 
         let sent_texts: Vec<String> = server
             .seen()
@@ -1740,3 +1660,5 @@ pub(crate) mod tests {
         Ok(())
     }
 }
+#[cfg(test)]
+mod read_tests;

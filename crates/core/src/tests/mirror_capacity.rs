@@ -39,7 +39,7 @@ fn fixture(attempt: u64) -> Runs {
 impl GhRunner for Runs {
     fn gh(&self, args: &[String]) -> Result<String> {
         let cmd = args.join(" ");
-        if cmd.starts_with("run list ") {
+        if cmd.starts_with("run list -R github.com/o/r ") {
             assert!(cmd.contains("attempt"));
             return Ok(json!([{"databaseId":42,"attempt":self.attempt,"workflowName":"ci",
                 "event":"schedule","status":"completed","conclusion":"failure",
@@ -47,13 +47,13 @@ impl GhRunner for Runs {
             .to_string());
         }
         let jobs = format!(
-            "api repos/o/r/actions/runs/42/attempts/{}/jobs?per_page=100",
+            "api --hostname github.com repos/o/r/actions/runs/42/attempts/{}/jobs?per_page=100",
             self.attempt
         );
         let key = match cmd.as_str() {
             s if s == jobs => "page",
-            "api repos/o/r/check-runs/7" => "check",
-            "api repos/o/r/check-runs/7/annotations?per_page=100" => "notes",
+            "api --hostname github.com repos/o/r/check-runs/7" => "check",
+            "api --hostname github.com repos/o/r/check-runs/7/annotations?per_page=100" => "notes",
             _ => bail!("unexpected request {cmd}"),
         };
         let response = self.evidence.get(key).context("missing fixture")?;

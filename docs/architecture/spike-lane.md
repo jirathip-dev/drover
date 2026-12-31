@@ -74,7 +74,18 @@ different path through the statechart. A mode keeps that path in one place.
 - Comment on the issue under the heading `## Spike findings`, with these sections: **Question**, **Answer**,
   **Recommendation**, **Prototype** (a link to `wip/spike-<slug>` at its final sha), and **Proposed issues** (draft
   titles and one-line specs, plus "ADR needed: yes/no").
+- A note that may not go on the tracker stays in Drover's database, and the ask says how to read it. See
+  [held texts](../public-contracts.md#held-texts) (#197).
 - Then one owner ask: `Promote` / `Drop`. The entry is set to `waiting-ask`.
+- The ask lists each issue that a promote would file in another repo, with the repo and the title as filed there, and
+  says when the tracker of that repo is public. It also says which proposals stay in the spike's repo and why (#385).
+- On a public tracker the note, the issues filed there and Drover's own comments mask what belongs to other attached
+  repos whose tracker is not public: their `private_names` and slugs, and the name of each one that an item of the note
+  proposes an issue for. The ask shows where each issue goes (#197).
+- The queue keeps the note without secrets and private names. When the tracker did not get all of it, a promote reads the
+  whole one from the held texts, so each proposal is checked as the lane wrote it.
+- When the note is held, the ask does not quote its answer or recommendation. It leaves out the title of a proposal that
+  the tracker of the spike's repo may not get.
 - The ask carries the short answer, the recommendation, a link to the issue, and the PNG mockups from
   `docs/design/spike-<N>/` (#366). Drover keeps its own copies in the `spike_images` table until the ask is settled, so
   cleaning the worktree does not lose them. Showing a lane's HTML in the app needs its own security decision.
@@ -90,7 +101,15 @@ different path through the statechart. A mode keeps that path in one place.
 - An issue from a group names the group in its body. Only an exact repeat (same group, title and spec) is filed once.
 - A proposal can name another repo (`- drover: <title> :: <spec>`), by its name in the config or its slug. It is filed
   there when that repo is attached. Otherwise it is filed in the spike's repo and the promote comment says so.
-- Each new issue's body links back to the spike issue and to the prototype branch "for reference only". A new issue is
+- An issue for another repo has the `private_names` of both repos masked. It is filed in the spike's repo instead when it
+  looks like it holds a secret, or when the other tracker is public and the text is about security or names the spike's
+  repo while that one is not public. Its branch and commit count as its name. The promote comment says so (#385).
+- A promote files only where the ask said. Drover saves the repo, its slug and whether its tracker is public for each
+  proposal. When one of these is different at the promote, it files nothing more and opens the ask again with the new
+  list. An ask from before this was saved is opened again only when a proposal names another attached repo (#385).
+- On a public tracker, the promote comment does not name another repo whose tracker is not public.
+- Each new issue's body links back to the spike issue and to the prototype branch "for reference only". On another repo's
+  public tracker it says only that a spike in another repo seeded it. A new issue is
   never queued automatically. The owner queues the ones they want.
 - If the note says "ADR needed", the first filed issue is an architect-labelled ADR issue.
 - The spike issue is closed as `promoted`. The spike branch is never turned into a PR. A PR whose head is a

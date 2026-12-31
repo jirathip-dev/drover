@@ -1,11 +1,10 @@
 use super::lab::{drover_exe, head_sha, host_name, ShellRunner};
-use super::measure::{band_pct, median, sample, sample_network, Runner};
+use super::measure::{band_pct, median, sample, Runner};
 use super::prompt::HEAD;
-use super::recipe::{resolve, Better, Dir, Resolved};
+use super::recipe::{resolve, Dir, Resolved};
 use super::share::Goal;
 use super::store::{self, Measured, Step};
 use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
-use crate::har::{self, BudgetBreach, HarFinding};
 use crate::host::civil_date;
 use crate::jobs::{is_builtin, BUG_TESTS, INVARIANTS, SHRINK, SPEED_APP, SPEED_BUILD};
 use crate::service_api::ServiceApi;
@@ -112,14 +111,7 @@ fn ratchet_block(rows: &[(Measured, Step, Option<store::Held>)]) -> String {
     out
 }
 
-fn body(
-    job: &str,
-    goal: Goal,
-    prompt: Option<&str>,
-    block: &str,
-    slipped_prs: &[u64],
-    breaches: &[BudgetBreach],
-) -> String {
+fn body(job: &str, goal: Goal, prompt: Option<&str>, block: &str, slipped_prs: &[u64]) -> String {
     let mut out = format!("{HEAD}\n{block}\n");
     if !slipped_prs.is_empty() {
         let prs = slipped_prs
@@ -128,13 +120,6 @@ fn body(
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!("PRs merged since the held value: {prs}.\n\n"));
-    }
-    if !breaches.is_empty() {
-        out.push_str("## Network budgets exceeded\n\n");
-        for b in breaches {
-            out.push_str(&format!("- {}\n", b.detail));
-        }
-        out.push('\n');
     }
     out.push_str(&format!("## This job: {job}\n\nWhole goal: {}.\n\n", goal.whole()));
     if let Some(p) = prompt {
@@ -161,24 +146,20 @@ pub fn run(
         rcfg,
         job,
         jcfg,
-        &ShellRunner::with_fixed_bugs(fixed_bugs).leased(lease),
+        &ShellRunner::default()
+            .for_repo(rcfg)
+            .with_fixed_bugs(fixed_bugs)
+            .leased(lease),
         actor,
     )
-}
-
-struct RunSample {
-    measured: Vec<Measured>,
-    breaches: Vec<BudgetBreach>,
-    net_findings: Vec<(HarFinding, Option<String>)>,
 }
 
 fn collect_measurements(
     runner: &dyn Runner,
     cwd: &Path,
     metrics: &[super::recipe::Metric],
-    network: Option<&super::recipe::Network>,
     max_secs: u64,
-) -> Result<RunSample> {
+) -> Result<Vec<Measured>> {
     let drover = drover_exe();
     let mut measured = Vec::new();
     for m in metrics {
@@ -191,28 +172,7 @@ fn collect_measurements(
             band_pct: band_pct(m.noise_pct, &values),
         });
     }
-    let mut breaches = Vec::new();
-    let mut net_findings = Vec::new();
-    if let Some(net) = network {
-        let sample_net = sample_network(runner, cwd, net, &drover, max_secs)?;
-        for s in &sample_net.series {
-            measured.push(Measured {
-                metric: s.metric.clone(),
-                unit: s.unit.clone(),
-                better: Better::Lower,
-                value: median(&s.values),
-                band_pct: band_pct(net.noise_pct, &s.values),
-            });
-        }
-        let (budget_breaches, findings) = har::analyze_runs(&sample_net.runs, &net.analysis_config());
-        breaches = budget_breaches;
-        net_findings = findings.into_iter().map(|f| (f, Some(net.capture.clone()))).collect();
-    }
-    Ok(RunSample {
-        measured,
-        breaches,
-        net_findings,
-    })
+    Ok(measured)
 }
 
 fn open_job_issue(svc: &impl ServiceApi, repo: &str, job: &str) -> Result<Option<u64>> {
@@ -264,40 +224,30 @@ pub(crate) fn run_with(
         return Ok(("skipped".into(), format!("its issue #{open} is open")));
     }
     let cwd = svc.prepare_job_worktree(repo, rcfg, job)?;
-    let (metrics, network) = match resolve(&Dir(&cwd), job)? {
+    let metrics = match resolve(&Dir(&cwd), job)? {
         Resolved::Skip(why) => {
             svc.with_store(|s| store::record_skip(s, repo, job, &why, actor))?;
             return Ok(("skipped".into(), format!("skip: {why}")));
         }
-        Resolved::Recipe { metrics, network, .. } => (metrics, network),
+        Resolved::Recipe { metrics, .. } => metrics,
     };
-    let max_secs = rcfg.ratchet_measure_max_minutes.saturating_mul(60);
-    let sampled = collect_measurements(runner, &cwd, &metrics, network.as_deref(), max_secs)?;
+    let max_secs = rcfg.ratchet.ratchet_measure_max_minutes.saturating_mul(60);
+    let measured = collect_measurements(runner, &cwd, &metrics, max_secs)?;
     let sha = head_sha(&cwd);
-    let rows = svc.with_store(|s| store::record_run(s, repo, job, &sha, &host_name(), &sampled.measured, actor))?;
+    let rows = svc.with_store(|s| store::record_run(s, repo, job, &sha, &host_name(), &measured, actor))?;
     let slipped_prs = slipped_prs_for(svc, repo, &rows)?;
     let title = format!("{job}: {repo} week of {}", monday(crate::db::Store::now_ts()));
     let mut block = ratchet_block(&rows);
     if job == INVARIANTS {
         block.push_str(&super::evidence::weekly(&cwd, rcfg.local_nightly, &sha));
     }
-    let text = body(
-        job,
-        goal,
-        jcfg.prompt.as_deref(),
-        &block,
-        &slipped_prs,
-        &sampled.breaches,
-    );
+    let text = body(job, goal, jcfg.prompt.as_deref(), &block, &slipped_prs);
     let mut labels = vec!["ratchet".to_string()];
     labels.extend(jcfg.playbook.map(playbook_label));
     let issue = svc.create_issue(repo, &title, &text, &labels, true, actor)?;
     svc.with_store(|s| {
         store::record_job_issue(s, repo, job, issue.number, jcfg.playbook.map(Playbook::as_str), actor)
     })?;
-    if !sampled.net_findings.is_empty() {
-        drop(har::file_findings(svc, repo, &sampled.net_findings, actor)?);
-    }
     Ok(("filed".into(), format!("#{} {title}", issue.number)))
 }
 
@@ -392,13 +342,12 @@ fn measure_with_runner(
     metric: Option<&str>,
     max_minutes: u64,
 ) -> Result<Vec<MeasureLine>> {
-    let (metrics, network) = match resolve(&Dir(dir), job)? {
+    let metrics = match resolve(&Dir(dir), job)? {
         Resolved::Skip(why) => return Err(anyhow!("{job}: {why}")),
-        Resolved::Recipe { metrics, network, .. } => (metrics, network),
+        Resolved::Recipe { metrics, .. } => metrics,
     };
     let picked: Vec<_> = metrics.iter().filter(|m| metric.is_none_or(|n| m.name == n)).collect();
-    let want_network = network.is_some() && metric.is_none_or(|n| n.starts_with("net-"));
-    if picked.is_empty() && !want_network {
+    if picked.is_empty() {
         return Err(anyhow!("{job} has no metric `{}`", metric.unwrap_or_default()));
     }
     let drover = drover_exe();
@@ -414,27 +363,6 @@ fn measure_with_runner(
             band_pct: band_pct(m.noise_pct, &values),
             values,
         });
-    }
-    if want_network {
-        if let Some(net) = &network {
-            let sampled = sample_network(runner, dir, net, &drover, max_secs)?;
-            for s in sampled.series {
-                if metric.is_some_and(|n| s.metric != n) {
-                    continue;
-                }
-                lines.push(MeasureLine {
-                    job: job.to_string(),
-                    metric: s.metric,
-                    unit: s.unit,
-                    median: median(&s.values),
-                    band_pct: band_pct(net.noise_pct, &s.values),
-                    values: s.values,
-                });
-            }
-        }
-    }
-    if lines.is_empty() {
-        return Err(anyhow!("{job} has no metric `{}`", metric.unwrap_or_default()));
     }
     Ok(lines)
 }
@@ -452,9 +380,13 @@ pub fn measure_for_repo(
     job: &str,
     metric: Option<&str>,
 ) -> Result<Vec<MeasureLine>> {
-    let max_minutes = svc.config_snapshot()?.repo(repo)?.ratchet_measure_max_minutes;
+    let mut rcfg = svc.config_snapshot()?.repo(repo)?.clone();
+    if crate::heavy::commands::wraps_tools() {
+        rcfg.env.remove("PATH");
+    }
     let fixed_bugs = svc.with_store_ro(|s| store::fixed_bug_issues(s, repo))??;
-    measure_with_runner(&ShellRunner::with_fixed_bugs(fixed_bugs), dir, job, metric, max_minutes)
+    let runner = ShellRunner::default().for_repo(&rcfg).with_fixed_bugs(fixed_bugs);
+    measure_with_runner(&runner, dir, job, metric, rcfg.ratchet.ratchet_measure_max_minutes)
 }
 
 #[cfg(test)]

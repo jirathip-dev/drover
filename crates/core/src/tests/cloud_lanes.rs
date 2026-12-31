@@ -13,26 +13,22 @@ use crate::service::DroverService;
 use crate::shed::{FakeLaneRunner, LaneRunner, SpawnSpec};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 mod close;
 mod late;
+mod room;
 mod slots;
+mod told;
 
 const LANE: &str = "drv-demo-1-impl";
 
 struct Rig {
-    tmp: PathBuf,
+    tmp: crate::scratch::ScratchDir,
     svc: DroverService,
     host: FakeHost,
     lanes: Arc<FakeLaneRunner>,
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.tmp));
-    }
 }
 
 impl Rig {
@@ -125,6 +121,7 @@ fn drover_pushes_and_opens_the_pr(provider: ProviderKind) -> Result<()> {
     assert!(spec.env.is_empty(), "private names stay here: {:?}", spec.env);
     assert_eq!(spec.account.as_deref(), Some("work"));
     assert!(spec.prompt.contains("throwaway cloud machine") && !spec.prompt.contains("push -u"));
+    assert!(spec.prompt.contains("write `Refs #"));
     let spawned = rig.events("spawn-impl")?;
     assert!(spawned.iter().all(|e| e.data.get("cloud").is_some()), "{spawned:?}");
 
@@ -178,7 +175,12 @@ fn a_lane_that_may_not_leave_or_did_not_start_runs_here_as_before() -> Result<()
         .with_state(|s| s.cloud_error = Some("no VM for SecretClient".into()))?;
     failed.tick()?;
     let here = failed.last()?;
-    assert_eq!((&here.prompt, &here.env), (&local.prompt, &local.env));
+    let given = |mut env: BTreeMap<String, String>| {
+        let own = env.remove("DROVER_SCRATCH");
+        (own.is_some_and(|dir| dir.ends_with("demo/scratch-issue-1")), env)
+    };
+    assert_eq!(here.prompt, local.prompt);
+    assert_eq!(given(here.env), (true, given(local.env).1));
     let told = failed.events("cloud-fallback")?;
     let reason = told.first().and_then(|e| e.data.get("reason")).map(ToString::to_string);
     let reason = reason.context("no reason")?;
@@ -198,6 +200,7 @@ fn a_cloud_lane_without_a_result_is_retried_here() -> Result<()> {
     rig.queue("AC: notes")?;
     rig.tick()?;
     assert!(entry(&rig.svc, 1)?.workflow.cloud_lane);
+    assert!(!format!("{:?}", rig.in_cloud()?).contains("DROVER_SCRATCH"));
     finish(&rig.lanes, LANE, "npx: command not found")?;
     rig.tick()?;
     rig.svc.with_store(|s| {

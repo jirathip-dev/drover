@@ -1,3 +1,4 @@
+mod items;
 pub mod runner;
 
 use crate::config::{Config, RepoConfig, ScheduledJobConfig};
@@ -12,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+pub use items::parse_items_jsonl_checked;
 
 pub const JOB_NAME: &str = crate::jobs::SETUP;
 
@@ -216,7 +219,7 @@ pub fn scan_with_runner(cfg: &Config, repo: &str, cwd: &Path, runner: &dyn ToolR
         scan_tool(tool, cfg, cwd, runner, &mut acc);
     }
 
-    let gaps = dedupe_gaps(acc.gaps);
+    let gaps = dedupe_gaps(items::without_private_names(rcfg, repo, acc.gaps));
     let items = items_from_gaps(&gaps);
     Ok(ScanResult {
         repo: repo.to_string(),
@@ -539,7 +542,7 @@ fn parse_tools_toml(cwd: &Path) -> Result<Option<Vec<DeclaredTool>>> {
     Ok(Some(parsed.tool))
 }
 
-pub fn parse_tool_output_checked(tool: &DeclaredTool, out: &ToolOutput, cfg: &Config) -> (Vec<Gap>, bool) {
+pub(crate) fn parse_tool_output_checked(tool: &DeclaredTool, out: &ToolOutput, cfg: &Config) -> (Vec<Gap>, bool) {
     if out.exit_code != Some(0) {
         return (vec![parse_tool_failure(tool, out, cfg)], false);
     }
@@ -1144,23 +1147,6 @@ pub fn items_from_gaps(gaps: &[Gap]) -> Vec<SetupItem> {
     out
 }
 
-pub fn parse_items_jsonl_checked(raw: &str) -> Result<Vec<SetupItem>> {
-    let mut out = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let item: SetupItem = serde_json::from_str(trimmed)
-            .with_context(|| format!("invalid JSONL item on line {}", idx.saturating_add(1)))?;
-        if item.item.trim().is_empty() {
-            anyhow::bail!("empty `item` key on line {}", idx.saturating_add(1));
-        }
-        out.push(item);
-    }
-    Ok(out)
-}
-
 pub fn record_scan_result(store: &Store, scan: &ScanResult, actor: &str) -> Result<()> {
     let _ = store.append_event(
         &scan.repo,
@@ -1241,11 +1227,12 @@ pub fn reconcile_items(
     sha7: &str,
     actor: &str,
 ) -> Result<SetupJobReport> {
+    let items = items::masked(svc.config_snapshot()?.repo(repo)?, repo, items);
     reconcile_items_with_guard(
         svc,
         repo,
         job_name,
-        items,
+        &items,
         close_gone,
         sha7,
         &ToolClosureGuard::none(),
@@ -1458,7 +1445,7 @@ fn reconcile_tool_closures(
             let Some(key) = match_job_issue_key(&iss, JOB_NAME, fleet) else {
                 continue;
             };
-            if active.is_some_and(|keys| keys.contains(&key)) || tool_closure_blocked(&key, &state) {
+            if active.is_some_and(|keys| keys.contains(&key)) || items::tool_closure_blocked(fleet, &key, &state) {
                 continue;
             }
             match close_resolved_issue(svc, fleet, JOB_NAME, iss.number, &key, close_ref, actor) {
@@ -1471,14 +1458,8 @@ fn reconcile_tool_closures(
     Ok(())
 }
 
-fn tool_closure_blocked(key: &str, state: &ToolFleetState) -> bool {
-    let Some((tool, _)) = key.split_once(':') else {
-        return false;
-    };
-    state.failed_tools.contains(tool) || !state.verified_tools.contains(tool)
-}
-
 struct ToolFleetState {
+    tools_by_key: items::ToolsByKey,
     known_fleets: BTreeSet<String>,
     active_by_fleet: BTreeMap<String, BTreeSet<String>>,
     verified_tools: BTreeSet<String>,
@@ -1494,7 +1475,7 @@ struct RepoToolHistory {
 
 fn collect_tool_fleet_state(store: &Store, cfg: &Config) -> Result<ToolFleetState> {
     let events = store.events_of_kind_all_repos(EVENT_SCANNED)?;
-    let mut known_fleets = BTreeSet::new();
+    let mut tools_by_key = items::ToolsByKey::new();
     let mut history_by_repo: BTreeMap<String, RepoToolHistory> = BTreeMap::new();
 
     for ev in events {
@@ -1505,11 +1486,7 @@ fn collect_tool_fleet_state(store: &Store, cfg: &Config) -> Result<ToolFleetStat
         else {
             continue;
         };
-        for g in &gaps {
-            if let Scope::Tool { fleet: Some(f), .. } = &g.scope {
-                known_fleets.insert(f.clone());
-            }
-        }
+        items::note_tools(&gaps, &mut tools_by_key);
         if !cfg.repo.contains_key(&ev.repo) {
             continue;
         }
@@ -1532,7 +1509,8 @@ fn collect_tool_fleet_state(store: &Store, cfg: &Config) -> Result<ToolFleetStat
         }
     }
     Ok(ToolFleetState {
-        known_fleets,
+        known_fleets: tools_by_key.keys().map(|(fleet, _)| fleet.clone()).collect(),
+        tools_by_key,
         active_by_fleet,
         verified_tools,
         failed_tools,
@@ -1571,7 +1549,7 @@ fn apply_scan_event_to_history(hist: &mut RepoToolHistory, data: &Value, gaps: V
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    retire_superseded_tool_gaps(hist, &retired);
+    items::retire_superseded(&mut hist.active_by_tool, &retired);
     for tool in &verified {
         match ev_by_tool.remove(tool) {
             Some(list) if !list.is_empty() => {
@@ -1597,20 +1575,6 @@ fn apply_scan_event_to_history(hist: &mut RepoToolHistory, data: &Value, gaps: V
     }
     hist.verified_tools = verified;
     hist.failed_tools = failed;
-}
-
-fn retire_superseded_tool_gaps(hist: &mut RepoToolHistory, retired: &BTreeSet<String>) {
-    for gap_id in retired {
-        let Some((tool, _)) = gap_id.split_once(':') else {
-            continue;
-        };
-        if let Some(list) = hist.active_by_tool.get_mut(tool) {
-            list.retain(|g| g.id != *gap_id);
-            if list.is_empty() {
-                hist.active_by_tool.remove(tool);
-            }
-        }
-    }
 }
 
 fn parse_string_set(data: &Value, key: &str) -> BTreeSet<String> {
@@ -1665,7 +1629,7 @@ fn close_resolved_issue(
             }),
         ),
         CloseRef::CallerScan { repo, sha7 } => (
-            format!("gap fixed (no longer reported by any caller; verified on {repo} at {sha7})"),
+            "gap fixed (no longer reported by any caller)".to_string(),
             json!({
                 "job": job_name,
                 "item": item_key,
@@ -1816,3 +1780,6 @@ fn is_tool_scoped_issue(body: &str) -> bool {
         })
         .unwrap_or(false)
 }
+
+#[cfg(test)]
+mod tests;

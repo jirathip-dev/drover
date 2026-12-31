@@ -14,6 +14,15 @@ impl ScratchDir {
         Self::in_dir(&short_base(std::env::temp_dir())?, "ci")
     }
 
+    pub(crate) fn of_check(path: &str) -> Option<Self> {
+        let path = PathBuf::from(path);
+        let mut parts = path.file_name()?.to_str()?.splitn(4, '-');
+        let number = |part: &str| part.parse::<u64>().is_ok();
+        let ours = parts.next()? == "drv" && number(parts.next()?) && number(parts.next()?);
+        let label = parts.next()?;
+        (ours && path.is_absolute() && matches!(label, "ci" | "ci-tools")).then_some(Self(path))
+    }
+
     pub fn keep(mut self) -> PathBuf {
         std::mem::take(&mut self.0)
     }

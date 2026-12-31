@@ -1,12 +1,19 @@
-use crate::patterns::{is_sensitive_filename, scan_text};
+use crate::identity::scan_identities;
+use crate::patterns::{is_sensitive_filename, scan_text, Names};
 use crate::{LeakFinding, ScanReport};
 use anyhow::{bail, Context, Result};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+fn real_git() -> Command {
+    let mut git = Command::new("git");
+    git.env("GIT_NO_REPLACE_OBJECTS", "1");
+    git
+}
+
 fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = real_git()
         .env("LC_ALL", "C")
         .current_dir(repo_dir)
         .args(args)
@@ -20,7 +27,7 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 struct PatchScan<'a> {
-    private_names: &'a [String],
+    names: &'a Names,
     report: ScanReport,
     commit: String,
     file: String,
@@ -42,8 +49,8 @@ fn header_path(line: &str) -> Option<&str> {
     Some(path)
 }
 
-fn masked_path(path: &str, private_names: &[String]) -> String {
-    let is_safe = |text: &str| scan_text("", text, private_names).is_empty();
+fn masked_path(path: &str, names: &Names) -> String {
+    let is_safe = |text: &str| scan_text("", text, names).is_empty();
     if is_safe(path) {
         return path.to_string();
     }
@@ -59,9 +66,9 @@ fn masked_path(path: &str, private_names: &[String]) -> String {
 }
 
 impl<'a> PatchScan<'a> {
-    fn new(private_names: &'a [String]) -> Self {
+    fn new(names: &'a Names) -> Self {
         Self {
-            private_names,
+            names,
             report: ScanReport::default(),
             commit: String::new(),
             file: String::new(),
@@ -85,7 +92,7 @@ impl<'a> PatchScan<'a> {
         if is_sensitive_filename(&path) {
             kinds.push("sensitive-file".into());
         }
-        let hits = scan_text(&location, &path, self.private_names);
+        let hits = scan_text(&location, &path, self.names);
         kinds.extend(hits.into_iter().map(|hit| format!("{} in the file name", hit.kind)));
         self.report.findings.extend(kinds.into_iter().map(|kind| LeakFinding {
             kind,
@@ -107,9 +114,9 @@ impl<'a> PatchScan<'a> {
         }
         let text = line.get(self.parents..).unwrap_or_default();
         let location = self.location();
-        let mut hits = scan_text(&location, text, self.private_names);
+        let mut hits = scan_text(&location, text, self.names);
         if text.contains('\0') {
-            for hit in scan_text(&location, &text.replace('\0', ""), self.private_names) {
+            for hit in scan_text(&location, &text.replace('\0', ""), self.names) {
                 if !hits.contains(&hit) {
                     hits.push(hit);
                 }
@@ -130,7 +137,7 @@ impl<'a> PatchScan<'a> {
         } else if line.starts_with("diff --") {
             self.check_path();
             let path = header_path(line).with_context(|| format!("unreadable patch header in {}", self.commit))?;
-            self.file = masked_path(path, self.private_names);
+            self.file = masked_path(path, self.names);
             self.unchecked_path = Some(path.to_string());
         } else if line.starts_with("deleted file mode") {
             self.unchecked_path = None;
@@ -153,8 +160,8 @@ fn parse_hunk(header: &str) -> Option<(usize, usize, usize)> {
     Some((parents, first.parse().ok()?, count.parse().ok()?))
 }
 
-fn scan_patches(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
-    let mut child = Command::new("git")
+fn scan_patches(repo_dir: &Path, revs: &[&str], names: &Names) -> Result<ScanReport> {
+    let mut child = real_git()
         .env("LC_ALL", "C")
         .current_dir(repo_dir)
         .args(["-c", "core.quotePath=false", "-c", "log.showRoot=true"])
@@ -181,7 +188,7 @@ fn scan_patches(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Res
         .stderr(Stdio::piped())
         .spawn()
         .context("running git log for the leak scan")?;
-    let mut scan = PatchScan::new(private_names);
+    let mut scan = PatchScan::new(names);
     let mut reader = BufReader::new(child.stdout.take().context("git log has no output pipe")?);
     let mut raw = Vec::new();
     while reader.read_until(b'\n', &mut raw)? > 0 {
@@ -200,16 +207,30 @@ fn scan_patches(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Res
     Ok(scan.report)
 }
 
-/// Scan the message, added lines and file names of every commit `revs` selects (e.g. `HEAD --not --remotes=origin`), so a secret that a later commit removes is still found.
+fn scan_authors(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
+    let mut args = vec!["log", "--no-show-signature", "--format=%an <%ae>%x00%cn <%ce>"];
+    args.extend(revs);
+    args.push("--");
+    let people = run_git(repo_dir, &args)?;
+    let commits = || people.lines().filter_map(|line| line.split_once('\0'));
+    let mut report = scan_identities("commit-author", commits().map(|(author, _)| author), private_names);
+    let committers = commits().map(|(_, committer)| committer);
+    report.extend(scan_identities("commit-committer", committers, private_names));
+    Ok(report)
+}
+
+/// Scan the message, author, committer, added lines and file names of every commit `revs` selects (e.g. `HEAD --not --remotes=origin`), so a secret that a later commit removes is still found.
 pub fn scan_commits(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
     let mut args = vec!["log", "--no-show-signature", "--format=%H%n%B"];
     args.extend(revs);
     args.push("--");
     let messages = run_git(repo_dir, &args)?;
+    let names = Names::new(private_names);
     let mut report = ScanReport {
-        findings: scan_text("commit-message", &messages, private_names),
+        findings: scan_text("commit-message", &messages, &names),
     };
-    report.extend(scan_patches(repo_dir, revs, private_names)?);
+    report.extend(scan_authors(repo_dir, revs, private_names)?);
+    report.extend(scan_patches(repo_dir, revs, &names)?);
     Ok(report)
 }
 
@@ -221,13 +242,37 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-    fn temp_repo() -> Result<std::path::PathBuf> {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("drover-leakscan-test-{}-{id}", std::process::id()));
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+    struct TestDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
         }
-        fs::create_dir_all(&dir)?;
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    impl TestDir {
+        fn first_free(mut paths: impl Iterator<Item = std::path::PathBuf>) -> Result<Self> {
+            let made = paths.find_map(|path| match fs::create_dir(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                made => Some(made.map(|()| Self(path))),
+            });
+            Ok(made.context("no free name")??)
+        }
+    }
+
+    fn temp_repo() -> Result<TestDir> {
+        let dir = TestDir::first_free(std::iter::repeat_with(|| {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir().join(format!("drover-leakscan-test-{}-{id}", std::process::id()))
+        }))?;
         run_git(&dir, &["init", "-b", "staging"])?;
         run_git(&dir, &["config", "user.name", "Test"])?;
         run_git(&dir, &["config", "user.email", "test@example.com"])?;
@@ -249,6 +294,22 @@ mod tests {
         Ok(report.findings.into_iter().map(|f| f.kind).collect())
     }
 
+    #[test]
+    fn a_folder_that_was_already_there_is_passed_over_and_kept() -> Result<()> {
+        let repo = temp_repo()?;
+        let paths = || ["README.md", "taken", "free"].map(|name| repo.join(name)).into_iter();
+        fs::create_dir(repo.join("taken"))?;
+        fs::write(repo.join("taken/file"), "keep")?;
+        let made = TestDir::first_free(paths())?;
+        assert_eq!(*made, repo.join("free"));
+        assert!(TestDir::first_free(paths()).is_err(), "no name is free");
+        assert!(TestDir::first_free([repo.join("no/parent")].into_iter()).is_err());
+        drop(made);
+        assert!(!repo.join("free").exists());
+        assert_eq!(fs::read_to_string(repo.join("taken/file"))?, "keep");
+        Ok(())
+    }
+
     fn secret() -> String {
         format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234")
     }
@@ -264,7 +325,29 @@ mod tests {
         assert_eq!(found, [("sensitive-file", None), ("github-classic-token", Some(2))]);
         assert_eq!(kinds(&dir, &["HEAD~1..HEAD"])?.len(), 0);
         assert!(scan_commits(&dir, &["no-such-ref"], &[]).is_err());
-        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_local_replacement_of_a_commit_hides_nothing_of_the_commit_that_is_pushed() -> Result<()> {
+        let dir = temp_repo()?;
+        commit(&dir, "key.txt", &secret())?;
+        run_git(&dir, &["commit", "--allow-empty", "-m", &secret()])?;
+        let clean = run_git(&dir, &["commit-tree", "HEAD~2^{tree}", "-p", "HEAD~2", "-m", "clean"])?;
+        for at in ["HEAD~1", "HEAD"] {
+            let leaks = run_git(&dir, &["rev-parse", at])?;
+            run_git(&dir, &["replace", leaks.trim(), clean.trim()])?;
+        }
+        let mut followed = Command::new("git");
+        followed.env_remove("GIT_NO_REPLACE_OBJECTS").current_dir(&*dir);
+        let shown = followed
+            .args(["-c", "core.useReplaceRefs=true", "log", "-p"])
+            .output()?;
+        assert!(shown.status.success() && !String::from_utf8_lossy(&shown.stdout).contains(&secret()));
+        let report = scan_commits(&dir, &["HEAD~2..HEAD"], &[])?;
+        let found: Vec<_> = report.findings.iter().map(|f| f.location.as_str()).collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.contains(&"commit-message"), "{found:?}");
         Ok(())
     }
 
@@ -296,7 +379,33 @@ mod tests {
             "removing a leaked name is allowed: {}",
             removal.summary()
         );
-        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bug_357_a_private_name_in_an_author_or_committer_is_counted_and_not_repeated() -> Result<()> {
+        let dir = temp_repo()?;
+        let names = ["SecretClient".to_string()];
+        commit(&dir, "a.txt", "a\n")?;
+        assert!(scan_commits(&dir, &["HEAD"], &names)?.is_clean());
+
+        run_git(&dir, &["config", "user.name", "Jane"])?;
+        run_git(&dir, &["config", "user.email", "jane@secretclient.example"])?;
+        commit(&dir, "a.txt", "b\n")?;
+        run_git(&dir, &["config", "user.name", "Joe SecretClient"])?;
+        commit(&dir, "a.txt", "c\n")?;
+        run_git(&dir, &["config", "user.name", "Test"])?;
+        run_git(&dir, &["config", "user.email", "test@example.com"])?;
+        run_git(&dir, &["commit", "--amend", "-m", "edit"])?;
+
+        let report = scan_commits(&dir, &["HEAD~2..HEAD"], &names)?;
+        let summary = report.summary();
+        let found = "private-identity in commit-author (2 found, 2 different); \
+                     private-identity in commit-committer (1 found, 1 different). ";
+        assert!(summary.starts_with(found), "{summary}");
+        assert!(summary.contains("--reset-author"), "{summary}");
+        assert!(!format!("{report:?}{summary}").to_lowercase().contains("secretclient"));
+        assert!(scan_commits(&dir, &["HEAD"], &["Initech".into()])?.is_clean());
         Ok(())
     }
 
@@ -313,7 +422,6 @@ mod tests {
         let report = scan_commits(&dir, &["HEAD~3..HEAD"], &[])?;
         let lines: Vec<_> = report.findings.iter().map(|f| f.line).collect();
         assert_eq!(lines, [Some(2), Some(1), Some(2)], "{}", report.summary());
-        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -333,7 +441,6 @@ mod tests {
         commit(&dir, "side.txt", &format!("side\n{}\n", secret()))?;
         let merge = ["HEAD", "--not", "HEAD^1", "HEAD^2"];
         assert_eq!(kinds(&dir, &merge)?, ["github-classic-token"]);
-        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

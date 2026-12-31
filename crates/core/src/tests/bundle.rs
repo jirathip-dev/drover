@@ -1,3 +1,5 @@
+mod closing_words;
+
 use super::claims::entry;
 use super::{acted, demo_service, demo_service_with, finish};
 use crate::config::{BundleConfig, RepoConfig};
@@ -11,7 +13,7 @@ use crate::triage::bundling::BundleAsk;
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::{anyhow, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 const TRIAGE_LANE: &str = "drv-demo-job-triage";
@@ -36,17 +38,9 @@ impl Tree {
 }
 
 impl WorktreeManager for Tree {
-    fn prepare(&self, _repo: &str, _cfg: &RepoConfig, issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(format!("/tmp/drv-test-issue-{issue}")))
-    }
+    crate::folders!(self, place => PathBuf::from(format!("/tmp/drv-test-{place}")));
 
-    fn run_checks(&self, _cwd: &Path, _cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
-
-    fn prepare_job(&self, _repo: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(format!("/tmp/drv-test-job-{job}")))
-    }
+    crate::checks_pass!();
 
     fn remote_head(&self, _repo: &str, _cfg: &RepoConfig, branch: &str) -> Result<Option<String>> {
         Ok((self.branch == Some(branch)).then(|| "a".repeat(40)))
@@ -86,7 +80,7 @@ fn auto(on: bool) -> RepoConfig {
     }
 }
 
-fn queued(svc: &DroverService, host: &FakeHost, titles: &[&str]) -> Result<Vec<u64>> {
+pub(super) fn queued(svc: &DroverService, host: &FakeHost, titles: &[&str]) -> Result<Vec<u64>> {
     titles
         .iter()
         .map(|t| {
@@ -108,7 +102,7 @@ fn ask<'a>(issues: &'a [u64], keep_open: bool, lane: Option<&'a str>) -> BundleA
     }
 }
 
-fn bundled(svc: &DroverService, issues: &[u64], keep_open: bool) -> Result<u64> {
+pub(super) fn bundled(svc: &DroverService, issues: &[u64], keep_open: bool) -> Result<u64> {
     svc.triage_bundle(&ask(issues, keep_open, None), "test")?;
     let of = svc.queue_list(Some("demo"), false)?;
     of.iter()
@@ -639,42 +633,6 @@ fn nothing_leaves_a_bundle_whose_pr_is_being_merged() -> Result<()> {
     })?;
     assert!(refusal(leave())?.contains("has merged"));
     assert_eq!(svc.with_store(|s| s.bundle_members("demo", bundle))?.len(), 3);
-    Ok(())
-}
-
-#[test]
-fn an_issue_named_after_the_closing_list_stays_open() -> Result<()> {
-    for (text, open) in [
-        ("Fixes #4, #1 and #2. #3 is not done here.", vec![3]),
-        ("**Fixes #4, #1, and #2.** #3 is not done here.", vec![3]),
-        ("Fixes: #4 (#1 comes later), closes #2 and #3", vec![1]),
-        ("Fixes #4; #1, #2 and #3 stay open", vec![1, 2, 3]),
-        ("Fixes #4, #1 and #2.\n#3's change is not done here.", vec![3]),
-        ("Fixes #4, #1 and #2.\nRefs [#3](http://h/issues/3), not done.", vec![3]),
-        (
-            "Fixes #4, #1 and #2.\nRefs [the icons](http://h/issues/3), not done.",
-            vec![3],
-        ),
-        ("Fixes #4, #1 and #2.\nLeft for later:#3", vec![3]),
-        ("Fixes #4, #1 and #2.\nLeft for later: demo#3/#2.", vec![3]),
-        ("Fixes #4;#1, #2 and #3 stay open", vec![1, 2, 3]),
-        (
-            "Fixes:#4, demo#1 and [#2](http://h/issues/2), [#3](http://h/issues/3)",
-            vec![],
-        ),
-        ("Fixes #4. The colour is #3a3 and not &#3;", vec![]),
-    ] {
-        let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-        let issues = queued(&svc, &host, &["One", "Two", "Three"])?;
-        let bundle = bundled(&svc, &issues, true)?;
-        assert_eq!(bundle, 4);
-        build(&svc, &host, &lanes, bundle, text)?;
-        merge(&svc, &lanes, bundle)?;
-        for n in issues {
-            let want = if open.contains(&n) { "open" } else { "closed" };
-            assert_eq!(state(&host, n)?, want, "#{n} after `{text}`");
-        }
-    }
     Ok(())
 }
 

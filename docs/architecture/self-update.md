@@ -17,7 +17,7 @@ check and never got one, because a new check always started first. Checks took 2
 |---|---|---|
 | Delay of an update | The longest check still running: about 25 minutes, 108 at worst | None |
 | Cost to the queue | No new check starts during the wait, on any runner | None |
-| Crash of `drover serve` | The next start ends the checks that were left, and they start over | Checks survive |
+| Crash of `drover serve` | The next start ends the checks that were left, and they start over (until drover#430, see below) | Checks survive |
 | What it needs | One reason to hold checks, and a helper for the restart | A process per check that also does the flaky retries, the ratchet measuring and the remote report, plus files for its input, result and lock |
 | New risks | A long check delays the update, so the wait has a limit | The old build writes a result that the new build must read. Lost or orphaned check processes need their own recovery. On Linux each check needs its own systemd unit |
 
@@ -26,6 +26,11 @@ Waiting is chosen because it is small and leaves the way a check runs alone. The
 about to move at the time. The other way stays open: if `self-update-deferred` events turn out to be common, or crashes
 cost many checks, it can be built now that the split is done.
 The lookup, download, restart and rollback here would stay, and only the wait would go.
+
+Since drover#430 the check of a single pull request on this host does outlive a restart, without a process of its own: the
+shell of the check writes its output and exit code to files, and the next Drover takes it back. Flaky retries, ratchet
+measuring, batches and remote checks still start over, so the wait stays. See
+[operations](../operations.md#a-restart-during-a-check).
 
 ## Decisions
 

@@ -1,7 +1,8 @@
 use super::markdown::with_closed_fence;
 use super::progress::is_progress;
 use super::{
-    comment_on_saved, event_text, final_review, last_verdict, not_saved, parse_review_verdict, reviewed_at, shorten,
+    comment_on_saved, final_review, last_verdict, not_saved, parse_review_verdict, reviewed_at, safe_event_text,
+    shorten, SECRET_TAIL,
 };
 use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
@@ -9,6 +10,7 @@ use crate::drive::{retry_ask, DriveReport};
 use crate::host::RepoHost;
 use crate::model::{AskRecord, LaneInfo, QueueEntry};
 use crate::shed::Unfinished;
+use crate::tracker_text::without_secrets;
 use anyhow::Result;
 use serde_json::{json, Value};
 
@@ -16,7 +18,8 @@ const ERRORED_NOTE: &str = "errored_review";
 const REASON_MAX_CHARS: usize = 300;
 
 pub(super) fn reason(lane: &LaneInfo, transcript: Option<String>, cfg: &RepoConfig) -> Option<String> {
-    let why = cfg.scrub(&lane.turn_failure().map(Into::into).or(transcript)?);
+    let why: String = lane.turn_failure().map(Into::into).or(transcript)?;
+    let why = without_secrets(&why).map_or_else(|| SECRET_TAIL.into(), |w| cfg.scrub(&w.text));
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     Some(shorten(&why, REASON_MAX_CHARS))
 }
@@ -104,16 +107,17 @@ pub(super) fn harvest(
     actor: &str,
     entry: &mut QueueEntry,
     lane_name: &str,
+    cfg: &RepoConfig,
     (out, why): (&str, &str),
     report: &mut DriveReport,
     opened_asks: &mut Vec<AskRecord>,
-) -> Result<bool> {
+) -> Result<()> {
     let stage = entry.stage.as_str();
     let issue = format!("{}#{}", entry.repo, entry.issue);
     let turn = format!("{stage}@{}", entry.head_sha.as_deref().unwrap_or_default());
     let event = (
         "lane-ended",
-        json!({"lane": lane_name, "stage": stage, "note": "the turn ended with an error", "error": why, "head_sha": entry.head_sha, "tail": event_text(out), "round": entry.round}),
+        json!({"lane": lane_name, "stage": stage, "note": "the turn ended with an error", "error": why, "head_sha": entry.head_sha, "tail": safe_event_text(cfg, out), "round": entry.round}),
     );
     let saved = store.with(|s| {
         s.queue_end_lane(entry, lane_name, |s, entry| {
@@ -122,19 +126,29 @@ pub(super) fn harvest(
     })?;
     let Some((next, done)) = saved else {
         report.actions.push(not_saved(entry, stage, lane_name));
-        return Ok(false);
+        return Ok(());
     };
     report.actions.extend(done.map(|done| format!("{issue}: {done}")));
     if out.trim().is_empty() {
-        return Ok(true);
+        return Ok(());
     }
-    let text = format!(
+    let heading = format!(
         "### {stage} ended with an error{}\n\nIt does not count as a {stage}: {next}. The error: {why}\n\nThis is what \
-         the reviewer wrote before it.\n\n{}",
-        reviewed_at(entry),
-        out.trim_end()
+         the reviewer wrote before it.",
+        reviewed_at(entry)
     );
     let what = format!("posting the unfinished {stage}");
-    comment_on_saved(host, store, actor, entry, (stage, &what), &text, report)?;
-    Ok(true)
+    let said = (heading.as_str(), out.trim_end());
+    comment_on_saved(
+        host,
+        store,
+        actor,
+        entry,
+        cfg,
+        (stage, &what),
+        said,
+        report,
+        opened_asks,
+    )?;
+    Ok(())
 }

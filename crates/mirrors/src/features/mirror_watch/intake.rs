@@ -251,7 +251,7 @@ fn landing(events: &[EventRecord], issue: u64) -> Option<&EventRecord> {
 
 fn check_outgoing(rcfg: &RepoConfig, comment: &str) -> Result<()> {
     ensure!(
-        rcfg.scrub(comment) == comment,
+        rcfg.scrub_outgoing(comment)? == comment,
         "refused to comment on GitHub: the comment contains a private name"
     );
     if let Some(kind) = drover_har::scrub::contains_secret_leak(comment) {
@@ -433,6 +433,11 @@ impl<S: ServiceApi> Pass<'_, S> {
             let Some(event) = landing(&merged, copy) else {
                 continue;
             };
+            if event.data.get("part").and_then(Value::as_bool) == Some(true) {
+                let detail = "the merged PR does only part of the issue".to_string();
+                self.report(slug, REPORT, &target(number), "pending", detail);
+                continue;
+            }
             let done = match self.fix_on_mirror(rcfg, m, slug, event) {
                 Ok(Some((sha, branch))) => self.comment(rcfg, slug, mirror, (number, retry), &sha, &branch),
                 Ok(None) => {

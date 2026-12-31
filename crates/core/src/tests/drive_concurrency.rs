@@ -1,4 +1,4 @@
-use super::{finish, set_pr_head};
+use super::{finish, set_pr_head, test_git as sh_git};
 use crate::config::{Config, ProviderKind, PushConfig, RepoConfig, WebhookConfig};
 use crate::db::Store;
 use crate::drive::{DriveReport, WorktreeManager};
@@ -7,6 +7,7 @@ use crate::host::RepoHost;
 use crate::model::notes::OWNER_NOTES_KEY;
 use crate::model::IssueStage;
 use crate::push::{self, PushSubscription, PushTransport};
+use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::Result;
@@ -18,6 +19,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod results;
 mod runners;
 mod self_update;
 
@@ -121,7 +123,7 @@ impl PushTransport for CountingPush {
 }
 
 struct GatedHarness {
-    dir: PathBuf,
+    dir: ScratchDir,
     db: PathBuf,
     svc: Arc<DroverService>,
     host: FakeHost,
@@ -149,14 +151,7 @@ impl GatedHarness {
         let gate = Arc::new(GatedChecks::with_release(release_rx));
         let host = FakeHost::new();
         let lanes = Arc::new(FakeLaneRunner::new());
-        let host_for_svc = host.clone();
-        let mut svc = DroverService::with_components(
-            cfg,
-            Store::open(&db)?,
-            lanes.clone(),
-            gate.clone(),
-            Arc::new(move |_| Ok(Box::new(host_for_svc.clone()))),
-        );
+        let mut svc = crate::tests::service_on(cfg, Store::open(&db)?, lanes.clone(), gate.clone(), &host);
         if let Some(transport) = push {
             svc = svc.with_inline_push(transport);
         }
@@ -300,13 +295,12 @@ fn housekeep_allows_dispatch_after_scan_and_rechecks_ci_ownership() -> Result<()
     let cfg = h.svc.read_cfg()?;
     let checkout = super::housekeep::managed_worktree(&cfg.work_dir, "demo", "issue-1")?;
     let base = super::housekeep::managed_worktree(&cfg.work_dir, "demo", "issue-1-ratchet-base")?;
-    let host = h.host.clone();
-    let peer = DroverService::with_components(
+    let peer = crate::tests::service_on(
         (*cfg).clone(),
         Store::open(&h.db)?,
         h.lanes.clone(),
         h.gate.clone(),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &h.host,
     );
     let (entered, scanned) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
@@ -350,12 +344,12 @@ fn daemon_check_releases_dispatcher_and_protects_the_same_checkout_across_servic
         .iter()
         .any(|q| q.issue == first && q.waiting.as_deref() == Some("checks running")));
     let host = h.host.clone();
-    let peer = DroverService::with_components(
+    let peer = crate::tests::service_on(
         (*h.svc.read_cfg()?).clone(),
         Store::open(&h.db)?,
         h.lanes.clone(),
         h.gate.clone(),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &host,
     );
     assert!(peer.clean(None, true, 14, "test").is_err());
     peer.drive_now(None, "cli")?;
@@ -412,7 +406,7 @@ fn daemon_check_is_not_dispatched_for_a_retargeted_pr() -> Result<()> {
         .svc
         .recent_events(Some("demo"), 10)?
         .iter()
-        .any(|e| e.kind == "checks-stale"));
+        .any(|e| e.kind == "checks-stale" && e.data["reason"] == "PR changed"));
     for _ in 0..3 {
         h.daemon_tick()?;
     }
@@ -420,28 +414,6 @@ fn daemon_check_is_not_dispatched_for_a_retargeted_pr() -> Result<()> {
     assert_eq!(h.started(issue)?, 1);
     assert!(h.waiting(issue)?.contains("targets `main`, not `staging`"));
     Ok(())
-}
-
-fn sh_git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn real_check_worktree(h: &GatedHarness, issue: u64, detach: bool) -> Result<(PathBuf, String)> {
@@ -645,32 +617,17 @@ fn daemon_check_shutdown_drains_an_error_and_restart_ignores_unlocked_metadata()
         .iter()
         .any(|e| e.kind == "checks-error"));
     let host = h.host.clone();
-    let restart = DroverService::with_components(
+    let restart = crate::tests::service_on(
         (*h.svc.read_cfg()?).clone(),
         Store::open(&h.db)?,
         h.lanes.clone(),
         h.gate.clone(),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &host,
     );
     h.gate.error.store(false, Ordering::SeqCst);
     restart.drive_now(None, "cli")?;
     assert_eq!(h.gate.calls.load(Ordering::SeqCst), 2);
     assert_eq!(h.host.with_state(|s| s.checks.len())?, 1);
-    Ok(())
-}
-
-#[test]
-fn daemon_check_does_not_publish_if_the_body_changes_at_the_same_head() -> Result<()> {
-    let h = GatedHarness::new("body-ci", Config::default(), None)?;
-    h.ready_issue_one_for_checks()?;
-    let done = h.start_worker()?;
-    h.host.with_state(|s| {
-        for pr in s.prs.values_mut() {
-            pr.body.push_str("\nNew evidence");
-        }
-    })?;
-    h.finish_worker(&done)?;
-    assert!(h.host.with_state(|s| s.checks.is_empty())?);
     Ok(())
 }
 
@@ -693,23 +650,12 @@ fn daemon_check_does_not_advance_past_a_new_owner_ask() -> Result<()> {
         .svc
         .recent_events(Some("demo"), 10)?
         .iter()
-        .any(|e| e.kind == "checks-stale"));
+        .any(|e| e.kind == "checks-stale" && e.data["reason"] == "queue entry changed"));
     Ok(())
 }
 
-impl Drop for GatedHarness {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.dir));
-    }
-}
-
-fn temp_dir(tag: &str) -> Result<PathBuf> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("drover-issue95-{tag}-{}-{n}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+fn temp_dir(tag: &str) -> Result<ScratchDir> {
+    Ok(ScratchDir::new(&format!("issue95-{tag}"))?)
 }
 
 fn test_repo_cfg() -> RepoConfig {
@@ -908,21 +854,21 @@ fn push_vapid_public_key_reads_and_caches_without_write_lock() -> Result<()> {
     let dir = temp_dir("vapid-cache")?;
     let db = dir.join("state.db");
 
-    let seeded = DroverService::with_components(
+    let seeded = crate::tests::service_on(
         Config::default(),
         Store::open(&db)?,
         Arc::new(FakeLaneRunner::new()),
         GatedChecks::inert(),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     )
     .push_vapid_public_key()?;
 
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         Config::default(),
         Store::open(&db)?,
         Arc::new(FakeLaneRunner::new()),
         GatedChecks::inert(),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     ));
 
     let (held_tx, held_rx) = mpsc::channel();
@@ -953,7 +899,6 @@ fn push_vapid_public_key_reads_and_caches_without_write_lock() -> Result<()> {
 
     release_tx.send(())?;
     holder.join().map_err(|_| anyhow::anyhow!("holder panicked"))??;
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -976,12 +921,12 @@ fn answer_ask_webhook_dispatch_is_non_blocking() -> Result<()> {
         }],
         ..Config::default()
     };
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         Arc::new(FakeLaneRunner::new()),
         GatedChecks::inert(),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     ));
     let ask = svc.create_ask("demo", Some(1), "owner", "Ship?", &["Yes".into()], "test")?;
 
@@ -1056,9 +1001,7 @@ struct GatedLanes {
 }
 
 impl crate::shed::LaneRunner for GatedLanes {
-    fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<crate::model::LaneInfo>> {
-        self.inner.list_lanes(repo)
-    }
+    drover_lanes::lane_calls!(self.inner: list_lanes read_lane send_lane);
     fn spawn_lane(&self, spec: &crate::shed::SpawnSpec) -> Result<crate::model::LaneInfo> {
         if let Some((issue, gate)) = &self.spawn_gate {
             if spec.issue == *issue {
@@ -1070,22 +1013,16 @@ impl crate::shed::LaneRunner for GatedLanes {
         }
         self.inner.spawn_lane(spec)
     }
-    fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
-        self.inner.read_lane(name, lines)
-    }
     fn close_lane(&self, name: &str) -> Result<crate::shed::Closed> {
         if let Some(gate) = &self.close_gate {
             gate.hit()?;
         }
         self.inner.close_lane(name)
     }
-    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
-        self.inner.send_lane(name, text)
-    }
 }
 
 struct DesignApprovalHarness {
-    dir: PathBuf,
+    _dir: ScratchDir,
     host: FakeHost,
     inner_lanes: Arc<FakeLaneRunner>,
     gated_lanes: Arc<GatedLanes>,
@@ -1113,16 +1050,15 @@ fn design_approval_harness(name: &str) -> Result<DesignApprovalHarness> {
         close_gate: Some(close_gate),
         fail_spawn: false,
     });
-    let host_for_svc = host.clone();
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         cfg,
         Store::open(&dir.join("state.db"))?,
         gated_lanes.clone(),
         GatedChecks::inert(),
-        Arc::new(move |_| Ok(Box::new(host_for_svc.clone()))),
+        &host,
     ));
     Ok(DesignApprovalHarness {
-        dir,
+        _dir: dir,
         host,
         inner_lanes,
         gated_lanes,
@@ -1205,7 +1141,6 @@ fn stage_approval_answer_during_harvest_close_and_wait_is_never_dropped() -> Res
         .with_store_ro(|s| s.queue_get("demo", issue.number))??
         .ok_or_else(|| anyhow::anyhow!("missing issue"))?;
     assert_eq!(rerun.stage, IssueStage::Design);
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }
 
@@ -1217,24 +1152,10 @@ struct GatedCloseHost {
 }
 
 impl RepoHost for GatedCloseHost {
-    fn provider_name(&self) -> &'static str {
-        self.inner.provider_name()
-    }
-    fn list_issues(&self, open_only: bool) -> Result<Vec<crate::model::HostIssue>> {
-        self.inner.list_issues(open_only)
-    }
-    fn get_issue(&self, number: u64) -> Result<crate::model::HostIssue> {
-        self.inner.get_issue(number)
-    }
-    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<crate::model::HostIssue> {
-        self.inner.create_issue(title, body, labels)
-    }
-    fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
-        self.inner.comment_issue(number, body)
-    }
-    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
-        self.inner.edit_issue_body(number, body)
-    }
+    crate::host::fake::host_calls!(self.inner:
+        provider_name list_issues get_issue create_issue comment_issue edit_issue_body add_labels list_prs
+        list_open_prs mark_pr_ready get_pr create_pr edit_pr pr_diff pr_checks post_commit_status merge_pr
+    );
     fn close_issue(&self, number: u64) -> Result<()> {
         if number == self.gate_issue {
             let entered = self.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.take();
@@ -1247,39 +1168,6 @@ impl RepoHost for GatedCloseHost {
             }
         }
         self.inner.close_issue(number)
-    }
-    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
-        self.inner.add_labels(number, labels)
-    }
-    fn list_prs(&self, open_only: bool) -> Result<Vec<crate::model::HostPr>> {
-        self.inner.list_prs(open_only)
-    }
-    fn list_open_prs(&self) -> Result<Vec<crate::model::HostPr>> {
-        self.inner.list_open_prs()
-    }
-    fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
-        self.inner.mark_pr_ready(pr_number)
-    }
-    fn get_pr(&self, number: u64) -> Result<crate::model::HostPr> {
-        self.inner.get_pr(number)
-    }
-    fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<crate::model::HostPr> {
-        self.inner.create_pr(title, body, head, base)
-    }
-    fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
-        self.inner.edit_pr(pr_number, title, body)
-    }
-    fn pr_diff(&self, number: u64) -> Result<String> {
-        self.inner.pr_diff(number)
-    }
-    fn pr_checks(&self, pr: &crate::model::HostPr) -> Result<crate::model::CheckState> {
-        self.inner.pr_checks(pr)
-    }
-    fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
-        self.inner.post_commit_status(sha, state, context, description)
-    }
-    fn merge_pr(&self, target: &crate::model::PendingMerge, grant: &drover_laws::merge::MayMerge) -> Result<()> {
-        self.inner.merge_pr(target, grant)
     }
 }
 
@@ -1397,7 +1285,6 @@ fn rethink_on_merged_preserves_concurrent_child_edits_and_removals() -> Result<(
     assert!(outcome.failures.is_empty(), "{outcome:?}");
 
     assert_rethink_children_preserved(&store, children)?;
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -1414,9 +1301,7 @@ impl WorktreeManager for GatedPrepare {
         Ok(PathBuf::from("/tmp/noop"))
     }
 
-    fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
         Ok(PathBuf::from("/tmp/noop"))
@@ -1483,7 +1368,7 @@ impl SpawnGate {
 }
 
 struct SpawnRaceHarness {
-    dir: PathBuf,
+    _dir: ScratchDir,
     svc: Arc<DroverService>,
     issues: Vec<u64>,
     entered_rx: Option<mpsc::Receiver<()>>,
@@ -1510,19 +1395,18 @@ impl SpawnRaceHarness {
                 ..test_repo_cfg()
             },
         );
-        let host_for_svc = host.clone();
-        let svc = Arc::new(DroverService::with_components(
+        let svc = Arc::new(crate::tests::service_on(
             cfg,
             Store::open(&dir.join("state.db"))?,
             parts.lanes,
             parts.worktrees,
-            Arc::new(move |_| Ok(Box::new(host_for_svc.clone()))),
+            &host,
         ));
         for &num in &issues {
             svc.queue_add("demo", num, "test")?;
         }
         Ok(Self {
-            dir,
+            _dir: dir,
             svc,
             issues,
             entered_rx: parts.entered_rx,
@@ -1575,7 +1459,6 @@ fn park_during_worktree_prepare_aborts_spawn_and_respects_max_in_flight() -> Res
     assert_eq!(e1.lane, None);
     assert_eq!(h.entry(i2)?.stage, IssueStage::Impl);
     assert_eq!(h.live_lanes()?, vec!["drv-demo-2-impl"]);
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }
 
@@ -1598,7 +1481,6 @@ fn park_during_spawn_lane_is_rejected_and_max_in_flight_holds() -> Result<()> {
     assert_eq!(e1.lane.as_deref(), Some("drv-demo-1-impl"));
     assert_eq!(h.entry(i2)?.stage, IssueStage::Queued);
     assert_eq!(h.live_lanes()?, vec!["drv-demo-1-impl"]);
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }
 
@@ -1618,7 +1500,6 @@ fn dequeue_during_spawn_lane_closes_orphan_lane_and_does_not_resurrect() -> Resu
         .recent_events(Some("demo"), 50)?
         .iter()
         .any(|e| e.kind == "spawn-impl" && e.issue == Some(i1)));
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }
 
@@ -1632,6 +1513,5 @@ fn spawn_failure_releases_claim_back_to_queued() -> Result<()> {
     assert_eq!(after.stage, IssueStage::Queued);
     assert_eq!(after.lane, None);
     assert!(h.svc.queue_set_parked("demo", i1, true, "owner")?);
-    drop(std::fs::remove_dir_all(&h.dir));
     Ok(())
 }

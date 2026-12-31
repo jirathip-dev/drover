@@ -78,6 +78,21 @@ fn read_inside(cwd: &Path, rel: &str, path: &Path, max: u64) -> io::Result<Optio
     Ok(u64::try_from(read).is_ok_and(|n| n <= max).then_some(bytes))
 }
 
+/// Reads an image that an ask names by its path in a worktree. `None` when it is gone, or when any part of the path below the worktree is a symlink.
+pub fn read_design(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let depth = Path::new(DESIGN_IMAGES_DIR).components().count();
+    let Some(cwd) = path.ancestors().nth(depth.saturating_add(1)) else {
+        return Ok(None);
+    };
+    if path.parent() != Some(cwd.join(DESIGN_IMAGES_DIR).as_path()) {
+        return Ok(None);
+    }
+    match read_inside(cwd, DESIGN_IMAGES_DIR, path, u64::MAX) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => Ok(None),
+        read => read,
+    }
+}
+
 #[must_use]
 pub(crate) fn collect(cwd: &Path, rel: &str) -> Collected {
     collect_within(cwd, rel, MAX_IMAGE_BYTES, MAX_TOTAL_BYTES)
@@ -173,6 +188,36 @@ mod tests {
             let secret = tree.join(REL).join("secret.png");
             assert!(read_inside(&tree, REL, &secret, 100).is_err(), "{link}");
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug_142_a_folder_swapped_for_a_symlink_after_the_ask_serves_nothing() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let outside = ScratchDir::new("ask-images-swap-outside")?;
+        fs::create_dir_all(outside.join("design"))?;
+        fs::write(outside.join("design/home.png"), b"secret")?;
+        for (swapped, target) in [
+            ("docs", outside.to_path_buf()),
+            ("docs/design", outside.join("design")),
+            ("docs/design/home.png", outside.join("design/home.png")),
+        ] {
+            let tree = ScratchDir::new("ask-images-swap")?;
+            fs::create_dir_all(tree.join(DESIGN_IMAGES_DIR))?;
+            let image = tree.join(DESIGN_IMAGES_DIR).join("home.png");
+            fs::write(&image, b"mine")?;
+            assert_eq!(list(&tree, DESIGN_IMAGES_DIR), std::slice::from_ref(&image));
+            assert_eq!(read_design(&image)?.as_deref(), Some(&b"mine"[..]));
+            let at = tree.join(swapped);
+            fs::rename(&at, tree.join("moved"))?;
+            assert_eq!(read_design(&image)?, None, "{swapped} gone");
+            symlink(target, &at)?;
+            assert_eq!(fs::read(&image)?, b"secret");
+            assert_eq!(read_design(&image)?, None, "{swapped}");
+        }
+        assert_eq!(read_design(&outside.join("design/home.png"))?, None);
+        assert_eq!(read_design(Path::new("home.png"))?, None);
         Ok(())
     }
 }

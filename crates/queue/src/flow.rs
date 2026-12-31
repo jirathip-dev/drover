@@ -1,8 +1,10 @@
+use crate::config::RepoConfig;
 pub use crate::model::stage::PreImplStage;
 pub use crate::model::stage::{stage_feedback_key, unresolved_blockers};
 use crate::model::{
-    CheckState, HostPr, IssueStage, QueueEntry, SpikeDecision, SpikeState, TakenOut, ONE_MORE_ROUND_OPTION,
-    PARK_FOR_INSPECTION_OPTION, PARK_OPTION, REBASE_ROUND_OPTION, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION,
+    CheckState, HostPr, InFlight, IssueStage, QueueEntry, SpikeDecision, SpikeState, TakenOut, CAP_WAIT,
+    ONE_MORE_ROUND_OPTION, PARK_FOR_INSPECTION_OPTION, PARK_OPTION, REBASE_ROUND_OPTION, SPIKE_DROP_OPTION,
+    SPIKE_PROMOTE_OPTION,
 };
 use drover_laws::flow_guard::{is_spike_branch, recovery_cap, round_outcome, start_work_gate, RoundOutcome, StartGate};
 use drover_laws::issue::{admits, Class};
@@ -116,21 +118,21 @@ pub enum FlowAction {
     DropSpike,
 }
 
-/// Repeated-failure recovery cap (#3392): when `auto_recovery` is enabled and 2+ occupied issues have failed at 2+ distinct heads, freeze new starts at the currently occupied count so existing work drains instead of piling on.
+/// Whether `e` takes a place under `max_in_flight`. A claimed issue does so only while it is `active`: a lane or a check of it runs.
 #[must_use]
-pub fn effective_in_flight_cap(
-    configured_cap: usize,
-    auto_recovery: bool,
-    paused: bool,
-    entries: &[QueueEntry],
-) -> (usize, bool) {
-    let occupied: Vec<&QueueEntry> = entries
-        .iter()
-        .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
-        .collect();
-    let repeated_failures = occupied.iter().filter(|e| is_repeated_failure(e)).count();
-    let res = recovery_cap(configured_cap, auto_recovery, paused, occupied.len(), repeated_failures);
-    (res.cap, res.active)
+pub fn takes_place(e: &QueueEntry, active: bool) -> bool {
+    let occupied = e.stage.is_in_flight() || (e.pr_number.is_some() && !e.stage.is_terminal());
+    occupied && (!e.has_claim() || active)
+}
+
+/// Repeated-failure recovery cap (#3392): when `auto_recovery` is enabled and 2+ unclaimed issues that take a place have failed at 2+ distinct heads, freeze new starts at the places taken now so existing work drains instead of piling on.
+pub fn in_flight_limit(cfg: &RepoConfig, entries: &[QueueEntry], active: impl Fn(&QueueEntry) -> bool) -> InFlight {
+    let taken: Vec<&QueueEntry> = entries.iter().filter(|e| takes_place(e, active(e))).collect();
+    let failing = taken.iter().filter(|e| !e.has_claim() && is_repeated_failure(e));
+    let failing: Vec<u64> = failing.map(|e| e.issue).collect();
+    let (cap, in_flight) = (cfg.max_in_flight, taken.len());
+    let res = recovery_cap(cap, cfg.auto_recovery, cfg.paused, in_flight, failing.len());
+    InFlight::new(in_flight, cap, res.cap, res.active.then_some(failing))
 }
 
 #[must_use]
@@ -141,21 +143,16 @@ pub fn is_repeated_failure(e: &QueueEntry) -> bool {
     ) {
         return false;
     }
-    let distinct: BTreeSet<String> = e
-        .failed_heads
-        .iter()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let heads = e.failed_heads.iter().filter(|s| !s.is_empty());
+    let distinct: BTreeSet<String> = heads.map(|s| s.to_ascii_lowercase()).collect();
     distinct.len() >= 2
 }
 
-/// Returns true if `issue` is a direct blocker of any currently occupied issue (#3392 deadlock escape).
+/// Returns true if `issue` is a direct blocker of any issue that takes a place (#3392 deadlock escape).
 #[must_use]
-pub fn is_dependency_of_occupied(issue: u64, entries: &[QueueEntry]) -> bool {
-    entries
-        .iter()
-        .any(|e| (e.stage.is_in_flight() || e.pr_number.is_some()) && e.blocked_by.contains(&issue))
+pub fn is_dependency_of_occupied(issue: u64, entries: &[QueueEntry], active: impl Fn(&QueueEntry) -> bool) -> bool {
+    let mut blocked = entries.iter().filter(|e| e.blocked_by.contains(&issue));
+    blocked.any(|e| takes_place(e, active(e)))
 }
 
 /// Pure deterministic transition decision for one issue — no I/O, Kani-verified merge gate.
@@ -257,8 +254,8 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             &format!("conflicts with `origin/{}` in {files}", facts.integration),
         );
     }
-    if let Some(batch) = e.workflow.batch_mark.as_ref().and_then(|m| m.failed_at(&pr.head_sha)) {
-        return checks_failed(facts, pr, format!("checks failed in batch {batch}"));
+    if let Some(reason) = e.workflow.failed_landing(pr) {
+        return checks_failed(facts, pr, reason);
     }
     if !pr.mergeable {
         return fix_or_escalate(
@@ -267,6 +264,9 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             format!("merge conflict with {}", facts.integration),
             &format!("has merge conflicts with `{}`", facts.integration),
         );
+    }
+    if let Some(reason) = e.interrupted_fix(&pr.head_sha) {
+        return spawn_fix(pr, e.round, reason.into());
     }
     if let Some(action) = before_review_lane(facts, pr) {
         return action;
@@ -346,21 +346,9 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
             } else {
                 "review"
             };
-            match round_outcome(e.round, facts.max_rounds) {
-                RoundOutcome::Escalate => FlowAction::EscalateAsk {
-                    question: format!(
-                        "{}#{} (PR #{}) failed {stage_name} after {} rounds — how should we proceed?",
-                        e.repo, e.issue, pr.number, e.round
-                    ),
-                    options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
-                },
-                RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
-                    pr_number: pr.number,
-                    head_sha: pr.head_sha.clone(),
-                    next_round,
-                    reason: format!("{stage_name} failed"),
-                },
-            }
+            let failed = after_rounds(e, pr, &format!("failed {stage_name}"));
+            let question = format!("{failed} — how should we proceed?");
+            fix_or_ask(facts, pr, format!("{stage_name} failed"), question)
         }
         Err(Refused::CiNotGreen) => FlowAction::RunChecks {
             pr_number: pr.number,
@@ -373,26 +361,41 @@ pub fn decide<S: BuildHasher>(facts: &IssueFacts, can_start_new: bool, done_issu
 }
 
 fn checks_failed(facts: &IssueFacts, pr: &HostPr, reason: String) -> FlowAction {
-    let e = &facts.entry;
-    let question = format!(
-        "{}#{} (PR #{}) failed checks after {} rounds — how should we proceed?",
-        e.repo, e.issue, pr.number, e.round
-    );
-    fix_or_ask(facts, pr, reason, question)
+    let failed = after_rounds(&facts.entry, pr, "failed checks");
+    fix_or_ask(facts, pr, reason, format!("{failed} — how should we proceed?"))
+}
+
+fn after_rounds(e: &QueueEntry, pr: &HostPr, problem: &str) -> String {
+    let rounds = e.fix_rounds();
+    format!(
+        "{}#{} (PR #{}) {problem} after {rounds} rounds",
+        e.repo, e.issue, pr.number
+    )
+}
+
+fn spawn_fix(pr: &HostPr, next_round: u32, reason: String) -> FlowAction {
+    FlowAction::SpawnFix {
+        pr_number: pr.number,
+        head_sha: pr.head_sha.clone(),
+        next_round,
+        reason,
+    }
+}
+
+fn next_fix(e: &QueueEntry, pr: &HostPr, max_rounds: u32) -> RoundOutcome {
+    if e.interrupted_fix(&pr.head_sha).is_some() {
+        return RoundOutcome::Fix { next_round: e.round };
+    }
+    round_outcome(e.round, max_rounds)
 }
 
 fn fix_or_ask(facts: &IssueFacts, pr: &HostPr, reason: String, question: String) -> FlowAction {
-    match round_outcome(facts.entry.round, facts.max_rounds) {
+    match next_fix(&facts.entry, pr, facts.max_rounds) {
         RoundOutcome::Escalate => FlowAction::EscalateAsk {
             question,
             options: vec![ONE_MORE_ROUND_OPTION.into(), PARK_FOR_INSPECTION_OPTION.into()],
         },
-        RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
-            pr_number: pr.number,
-            head_sha: pr.head_sha.clone(),
-            next_round,
-            reason,
-        },
+        RoundOutcome::Fix { next_round } => spawn_fix(pr, next_round, reason),
     }
 }
 
@@ -406,7 +409,7 @@ pub(crate) fn over_bundle_limit(
     let e = &facts.entry;
     let question = format!(
         "{}#{} (PR #{}) is a bundle that still changes {lines} lines after {} rounds, over `bundle_max_lines` ({max}). Raise that limit, take an issue out with `drover triage unbundle`, or choose below.",
-        e.repo, e.issue, pr.number, e.round
+        e.repo, e.issue, pr.number, e.fix_rounds()
     );
     fix_or_ask(facts, pr, reason, question)
 }
@@ -416,27 +419,19 @@ fn drop_taken_out(facts: &IssueFacts, pr: &HostPr, gone: &TakenOut) -> FlowActio
     let issues = crate::bundle::hashes(gone.issues.iter().copied());
     let question = format!(
         "{}#{} (PR #{}) still holds the change for {issues}, taken out of the bundle ({}), after {} rounds — how should we proceed?",
-        e.repo, e.issue, pr.number, gone.why, e.round
+        e.repo, e.issue, pr.number, gone.why, e.fix_rounds()
     );
     fix_or_ask(facts, pr, crate::bundle::left_note(&gone.issues, &gone.why), question)
 }
 
 pub(crate) fn fix_or_escalate(facts: &IssueFacts, pr: &HostPr, reason: String, problem: &str) -> FlowAction {
     let e = &facts.entry;
-    match round_outcome(e.round, facts.max_rounds) {
+    match next_fix(e, pr, facts.max_rounds) {
         RoundOutcome::Escalate => FlowAction::EscalateAsk {
-            question: format!(
-                "{}#{} (PR #{}) {problem} after {} rounds",
-                e.repo, e.issue, pr.number, e.round
-            ),
+            question: after_rounds(e, pr, problem),
             options: vec![REBASE_ROUND_OPTION.into(), PARK_OPTION.into()],
         },
-        RoundOutcome::Fix { next_round } => FlowAction::SpawnFix {
-            pr_number: pr.number,
-            head_sha: pr.head_sha.clone(),
-            next_round,
-            reason,
-        },
+        RoundOutcome::Fix { next_round } => spawn_fix(pr, next_round, reason),
     }
 }
 
@@ -509,7 +504,7 @@ pub(crate) fn find_overlap<S: BuildHasher>(
     touched: &HashMap<u64, Vec<String>, S>,
     asked: &HashSet<u64, S>,
 ) -> Option<Overlap> {
-    find_overlap_unless(me, entries, touched, asked, |_| false)
+    find_overlap_unless(me, entries, touched, asked, |_, _| false)
 }
 
 pub(crate) fn find_overlap_unless<S: BuildHasher>(
@@ -517,7 +512,7 @@ pub(crate) fn find_overlap_unless<S: BuildHasher>(
     entries: &[QueueEntry],
     touched: &HashMap<u64, Vec<String>, S>,
     asked: &HashSet<u64, S>,
-    mut compatible: impl FnMut(&QueueEntry) -> bool,
+    mut compatible: impl FnMut(&QueueEntry, &[String]) -> bool,
 ) -> Option<Overlap> {
     let mine: BTreeSet<&String> = touched.get(&me.issue)?.iter().collect();
     let key = |e: &QueueEntry| QueueKey {
@@ -548,7 +543,7 @@ pub(crate) fn find_overlap_unless<S: BuildHasher>(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        (!files.is_empty() && !compatible(p)).then_some(Overlap { issue: p.issue, files })
+        (!files.is_empty() && !compatible(p, &files)).then_some(Overlap { issue: p.issue, files })
     })
 }
 
@@ -570,7 +565,7 @@ fn decide_spike(facts: &IssueFacts, spike: &SpikeState, can_start_new: bool) -> 
     }
     if !can_start_new && !e.stage.is_in_flight() {
         return FlowAction::Wait {
-            reason: "in-flight cap reached".into(),
+            reason: CAP_WAIT.into(),
         };
     }
     FlowAction::SpawnSpike
@@ -585,7 +580,7 @@ fn start_work(facts: &IssueFacts, can_start_new: bool) -> FlowAction {
         facts.entry.workflow.impl_retry_after,
     ) {
         StartGate::InFlightCap => FlowAction::Wait {
-            reason: "in-flight cap reached".into(),
+            reason: CAP_WAIT.into(),
         },
         StartGate::RetryBackoff { remaining_secs } => FlowAction::Wait {
             reason: format!("impl retry backoff ({remaining_secs}s remaining)"),

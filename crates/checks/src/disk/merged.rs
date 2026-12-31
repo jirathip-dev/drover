@@ -1,6 +1,6 @@
 use super::evict::{cargo_dirs, claim, Candidate, Eviction, Trash, Verdict, CARGO_DIRS, UNVERIFIED};
 use super::targets::{idle, lookup};
-use super::{activity, issue_number, only_ignored, real_dir, relative, Inventory};
+use super::{activity, elsewhere, issue_number, only_ignored, real_dir, relative, scratch, Inventory, Live};
 use crate::config::Config;
 use crate::db::StoreAccess;
 use anyhow::Result;
@@ -13,14 +13,14 @@ const KEEP: [&str; 3] = ["gatekeeper", "nextest", "tmp"];
 const DEPTH: u8 = 3;
 const IN_USE: &str = "a process uses it, or the processes could not be read";
 
-/// Build output removed from the folder of one merged issue.
+/// Build output removed for one issue, or for a scheduled job without one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cleared {
     pub repo: String,
-    pub issue: u64,
-    /// Relative paths to the emptied Cargo profiles, or to single directories of a profile that was only partly emptied.
+    pub issue: Option<u64>,
+    /// Relative paths to the emptied Cargo profiles, or to single entries of a profile that was only partly emptied.
     pub removed: Vec<String>,
-    /// Relative paths to the directories that could not be moved and are still there.
+    /// Relative paths to the entries of a partly emptied profile that are still there.
     pub kept: Vec<String>,
     pub bytes: u64,
 }
@@ -31,7 +31,7 @@ impl Cleared {
     }
 }
 
-fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
+pub(super) fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     find_profiles(target, DEPTH, false, &mut found)?;
     found.sort();
@@ -67,41 +67,69 @@ fn find_profiles(dir: &Path, depth: u8, in_profile: bool, found: &mut Vec<PathBu
     Ok(())
 }
 
-/// Clear the build output of merged issues whose folders nothing uses, one folder at a time while `wanted`. `evict` checks a folder again and moves its output aside; the files are deleted after it returns.
-pub fn reclaim(
+/// What a pass may clear: the output of merged issues and the scratch folders of ended ones, or what an open issue can make again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    Merged,
+    Spare,
+}
+
+/// Clear the build output of merged issues and the scratch folders of ended issues that nothing uses, and then the debug output of checkouts whose check runs on another machine and the build output in idle scratch folders, largest first, one folder at a time while `wanted`. `evict` checks a folder again and moves it aside; the files are deleted after it returns.
+pub fn reclaim<L: Into<Live>>(
     cfg: &Config,
     store: StoreAccess<'_>,
-    lanes: impl FnOnce() -> Option<Vec<PathBuf>>,
-    mut wanted: impl FnMut() -> bool,
+    lanes: impl FnOnce() -> Option<L>,
+    mut wanted: impl FnMut(Room) -> bool,
     mut evict: impl FnMut(&Candidate, &mut Trash) -> Result<Option<Verdict>>,
     mut record: impl FnMut(&Cleared) -> Result<()>,
 ) -> Result<Vec<Cleared>> {
-    let mut cleared = Vec::new();
     let root = &cfg.work_dir;
-    if candidates(root, &Inventory::load(cfg, store, Vec::new())?).is_empty() {
+    let mut cleared = Vec::new();
+    let known = Inventory::load(cfg, store, Live::default())?;
+    let none_merged = candidates(root, &known).is_empty() && scratch::finished(root, &known).is_empty();
+    if none_merged && !wanted(Room::Spare) {
         return Ok(cleared);
     }
     let Some(paths) = lanes() else { return Ok(cleared) };
     let inventory = Inventory::load(cfg, store, paths)?;
-    for candidate in candidates(root, &inventory) {
-        if !wanted() {
+    for room in [Room::Merged, Room::Spare] {
+        if room == Room::Spare && !wanted(room) {
             break;
         }
-        if !ready(&candidate, &inventory, SystemTime::now()) {
-            continue;
-        }
-        let mut trash = Trash::new(root);
-        match evict(&candidate, &mut trash)? {
-            None => break,
-            Some(Verdict::Removed) => {}
-            Some(_) => continue,
-        }
-        if let Some(done) = finish(root, &candidate, &mut trash) {
-            record(&done)?;
-            cleared.push(done);
+        let found = match room {
+            Room::Merged => [candidates(root, &inventory), scratch::finished(root, &inventory)].concat(),
+            Room::Spare => spare(root, &inventory),
+        };
+        for candidate in found {
+            if !wanted(room) {
+                break;
+            }
+            if candidate.hold(&inventory, SystemTime::now()).is_some() {
+                continue;
+            }
+            let mut trash = Trash::new(root);
+            match evict(&candidate, &mut trash)? {
+                None => return Ok(cleared),
+                Some(Verdict::Removed) => {}
+                Some(_) => continue,
+            }
+            if let Some(done) = finish(root, &candidate, &mut trash) {
+                record(&done)?;
+                cleared.push(done);
+            }
         }
     }
     Ok(cleared)
+}
+
+fn spare(root: &Path, inventory: &Inventory) -> Vec<Candidate> {
+    let mut found: Vec<_> = elsewhere::spare(inventory)
+        .into_iter()
+        .chain(scratch::spare(root, inventory))
+        .map(|candidate| (candidate.bytes(), candidate))
+        .collect();
+    found.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.path.cmp(&y.path)));
+    found.into_iter().map(|(_, candidate)| candidate).collect()
 }
 
 fn candidates(root: &Path, inventory: &Inventory) -> Vec<Candidate> {
@@ -136,16 +164,24 @@ fn candidates(root: &Path, inventory: &Inventory) -> Vec<Candidate> {
     found
 }
 
-fn ready(candidate: &Candidate, inventory: &Inventory, now: SystemTime) -> bool {
-    inventory.merged_hold(&candidate.base, &candidate.path).is_none()
-        && idle(&candidate.path, now)
-        && activity::in_use(&candidate.path) == Some(false)
+pub(super) fn refusal(candidate: &Candidate, inventory: &Inventory, now: SystemTime) -> Option<Verdict> {
+    let hold = inventory.merged_hold(&candidate.base, &candidate.path);
+    let hold = hold.or_else(|| busy_at(&candidate.path, now).map(Into::into));
+    hold.map(Verdict::Held)
 }
 
 pub(super) fn busy(wt: &Path) -> Option<&'static str> {
-    if !idle(wt, SystemTime::now()) {
+    busy_at(wt, SystemTime::now())
+}
+
+fn busy_at(wt: &Path, now: SystemTime) -> Option<&'static str> {
+    if !idle(wt, now) {
         return Some(UNVERIFIED);
     }
+    opened(wt)
+}
+
+pub(super) fn opened(wt: &Path) -> Option<&'static str> {
     (activity::in_use(wt) != Some(false)).then_some(IN_USE)
 }
 
@@ -176,10 +212,18 @@ pub(super) fn discard(candidate: &Candidate, known: &[PathBuf], trash: &mut Tras
 }
 
 fn finish(root: &Path, candidate: &Candidate, trash: &mut Trash) -> Option<Cleared> {
-    let Eviction::Merged(profiles) = &candidate.kind else {
-        return None;
-    };
     let (mut removed, mut kept) = (Vec::new(), Vec::new());
+    let profiles = if let Eviction::Merged(profiles) = &candidate.kind {
+        profiles.as_slice()
+    } else {
+        if trash.stayed.is_empty() && candidate.kind == Eviction::Elsewhere {
+            removed.push(relative(root, &candidate.path.join(elsewhere::DEBUG)));
+        } else {
+            removed.extend(trash.moved.iter().map(|path| relative(root, path)));
+            kept.extend(trash.stayed.iter().map(|path| relative(root, path)));
+        }
+        &[]
+    };
     for profile in profiles {
         let gone = trash.moved.iter().filter(|dir| dir.parent() == Some(profile));
         let left: Vec<PathBuf> = cargo_dirs(profile).collect();
@@ -190,12 +234,17 @@ fn finish(root: &Path, candidate: &Candidate, trash: &mut Trash) -> Option<Clear
             kept.extend(left.iter().map(|dir| relative(root, dir)));
         }
     }
+    let bytes = trash.empty();
+    if bytes == 0 && matches!(candidate.kind, Eviction::Scratch(_)) {
+        return None;
+    }
+    let issue = scratch::issue_of(&candidate.path);
     Some(Cleared {
-        repo: candidate.path.parent()?.file_name()?.to_str()?.to_owned(),
-        issue: issue_number(candidate.path.file_name()?.to_str()?)?,
+        repo: candidate.base.parent()?.file_name()?.to_str()?.to_owned(),
+        issue: issue.or_else(|| issue_number(candidate.path.file_name()?.to_str()?)),
         removed,
         kept,
-        bytes: trash.empty(),
+        bytes,
     })
 }
 

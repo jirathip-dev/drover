@@ -1,15 +1,49 @@
 use super::{
-    attach_issue_labels, clear_findings, close_issue_best_effort, follow_through_merge, mirror_targets, DriveReport,
-    LaneCtx,
+    attach_issue_labels, clear_findings, follow_through_merge, mark_part, only_part, settle_issue, DriveReport, LaneCtx,
 };
+use crate::config::{ProviderKind, RepoConfig};
 use crate::db::{ExpectedPrState, Store};
-use crate::host::RepoHost;
-use crate::model::{HostPr, IssueStage, PendingMerge, QueueEntry};
+use crate::host::{anvil_host, RepoHost};
+use crate::model::{is_forbidden_head_branch, HostPr, IssueStage, PendingMerge, QueueEntry};
 use crate::records::outbound::SameTree;
+use crate::records::part::PrText;
 use crate::same_tree;
 use anyhow::Result;
 use serde_json::json;
 use std::collections::HashSet;
+
+/// Where the push right after a merge goes. Fails when it goes somewhere and a file with private names cannot be used.
+pub fn mirror_targets(cfg: &RepoConfig) -> Result<Vec<(&str, &str, bool)>> {
+    if cfg.batch_mirrors || cfg.provider != ProviderKind::Anvil {
+        return Ok(Vec::new());
+    }
+    let to = cfg
+        .mirror
+        .iter()
+        .filter(|m| m.branch == cfg.integration || m.branch == "*");
+    let targets: Vec<_> = to
+        .map(|m| (m.remote_url.as_str(), cfg.integration.as_str(), m.leak_check))
+        .collect();
+    if !targets.is_empty() {
+        cfg.all_private_names()?;
+    }
+    Ok(targets)
+}
+
+pub(super) fn push_mirrors(repo: &str, cfg: &RepoConfig, report: &mut DriveReport) {
+    let Ok(anvil) = anvil_host(cfg) else { return };
+    match mirror_targets(cfg) {
+        Ok(targets) => {
+            for (remote, branch, leak_check) in targets {
+                drop(anvil.trigger_mirror(remote, branch, leak_check));
+            }
+        }
+        Err(why) => {
+            let held = format!("{repo}: {} was not sent to its mirrors: {why:#}", cfg.integration);
+            report.actions.push(held);
+        }
+    }
+}
 
 pub(super) fn pre_merge_aborted(
     fresh: &QueueEntry,
@@ -27,6 +61,19 @@ pub(super) fn pre_merge_aborted(
         || open_ask_now
         || fresh.workflow.still_holds().is_some()
         || !crate::flow::unresolved_blockers(fresh, done_issues).is_empty()
+}
+
+pub(super) fn is_lost(entry: &QueueEntry, pr: &HostPr, cfg: &RepoConfig, report: &mut DriveReport) -> bool {
+    let foreign_issue = pr.issue.is_some_and(|n| n != entry.issue);
+    let forbidden_head =
+        pr.state.eq_ignore_ascii_case("open") && is_forbidden_head_branch(&pr.head_branch, &cfg.integration);
+    if forbidden_head {
+        report.actions.push(format!(
+            "{}#{}: dropped PR #{}, its head `{}` is a protected branch",
+            entry.repo, entry.issue, pr.number, pr.head_branch
+        ));
+    }
+    pr.state.eq_ignore_ascii_case("closed") || foreign_issue || forbidden_head
 }
 
 pub(super) fn detach_pr(entry: &mut QueueEntry) {
@@ -104,6 +151,28 @@ impl LaneCtx<'_> {
         })
     }
 
+    fn merged_data(
+        &self,
+        host: &dyn RepoHost,
+        entry: &QueueEntry,
+        pr: &HostPr,
+        managed: bool,
+        part: bool,
+    ) -> serde_json::Value {
+        let mut data = json!({"pr": pr.number, "head_sha": pr.head_sha, "title": entry.title});
+        if let Some(fields) = data.as_object_mut() {
+            if managed {
+                fields.insert("integration".to_string(), json!(self.cfg.integration));
+            }
+            if managed && pr.state.eq_ignore_ascii_case("merged") {
+                fields.insert("reconciled".to_string(), json!(true));
+            }
+        }
+        mark_part(&mut data, part);
+        attach_issue_labels(host, entry.issue, &mut data);
+        data
+    }
+
     pub(super) fn complete_merge(
         &self,
         host: &dyn RepoHost,
@@ -124,14 +193,9 @@ impl LaneCtx<'_> {
         }
         let intent = entry.workflow.pending_merge.take();
         let managed = intent.as_ref().is_some_and(|m| m.matches(pr, integration));
-        let mut data = json!({"pr": number, "head_sha": sha, "title": entry.title});
-        if let Some(fields) = data.as_object_mut().filter(|_| managed) {
-            fields.insert("integration".to_string(), json!(integration));
-            if observed {
-                fields.insert("reconciled".to_string(), json!(true));
-            }
-        }
-        attach_issue_labels(host, issue, &mut data);
+        let now = host.get_pr(number).unwrap_or_else(|_| pr.clone());
+        let part = only_part(self.store, repo, issue, PrText::of(&now))?;
+        let data = self.merged_data(host, entry, pr, managed, part);
         let same = intent
             .as_ref()
             .filter(|_| managed)
@@ -155,11 +219,7 @@ impl LaneCtx<'_> {
         let Some(moved) = result else { return Ok(()) };
         if managed {
             drop(host.comment_issue(issue, &format!("Merged PR #{number} (`{sha}`) into `{integration}`.")));
-            if let Ok(ah) = crate::host::anvil_host(self.cfg) {
-                for (remote, branch, leak_check) in mirror_targets(self.cfg) {
-                    drop(ah.trigger_mirror(remote, branch, leak_check));
-                }
-            }
+            push_mirrors(repo, self.cfg, report);
             let landed = format!("{repo}#{issue}: merged PR #{number} ({sha}) into {integration}");
             report.landed(issue, landed);
             if !moved.is_empty() {
@@ -170,7 +230,10 @@ impl LaneCtx<'_> {
         } else {
             report.actions.push(format!("{repo}#{issue}: marked merged"));
         }
-        close_issue_best_effort(host, self.store, actor, entry, report)?;
+        settle_issue(host, self.store, actor, entry, (number, part), report)?;
         follow_through_merge(repo, self.store, host, entry, number, actor, report)
     }
 }
+
+#[cfg(test)]
+mod tests;

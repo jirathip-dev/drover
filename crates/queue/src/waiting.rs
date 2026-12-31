@@ -1,6 +1,11 @@
-use crate::drive::LAND_HOLD_WAIT;
+use crate::config::RepoConfig;
+use crate::drive::holds::is_hold;
+use crate::drive::{lane_error, LAND_HOLD_WAIT};
 use crate::flow::{is_repeated_failure, unresolved_blockers};
-use crate::model::{AskRecord, BundleLink, IssueStage, LandHold, LaneInfo, QueueEntry, FLEET_SCOPE};
+use crate::model::{
+    AskRecord, BundleLink, InFlight, IssueStage, LandHold, LaneInfo, QueueEntry, CAP_WAIT, FLEET_SCOPE,
+};
+use crate::records::batch::RUNNING;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -72,10 +77,7 @@ pub struct RepoFacts<'a> {
     pub entries: &'a [QueueEntry],
     pub open_asks: &'a [AskRecord],
     pub lanes: &'a [LaneInfo],
-    /// Effective in-flight cap after recovery.
-    pub effective_cap: usize,
-    pub configured_cap: usize,
-    pub recovery_active: bool,
+    pub limit: InFlight,
     pub land_hold: Option<&'a LandHold>,
     /// Issues that landed with a bundle, so they have no entry of their own.
     pub bundled_done: HashSet<u64>,
@@ -83,13 +85,6 @@ pub struct RepoFacts<'a> {
 }
 
 impl RepoFacts<'_> {
-    fn in_flight(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.stage.is_in_flight() || (!e.stage.is_terminal() && e.pr_number.is_some()))
-            .count()
-    }
-
     fn done(&self) -> HashSet<u64> {
         self.entries
             .iter()
@@ -112,7 +107,7 @@ pub fn explain(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<WaitRow> {
         title: entry.title.clone(),
         stage: entry.stage,
         kind,
-        who: kind.who().to_string(),
+        who: if is_hold(&why) { "owner" } else { kind.who() }.to_string(),
         why,
         next,
         age_secs: facts.now.saturating_sub(entry.updated_at).max(0),
@@ -120,12 +115,31 @@ pub fn explain(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<WaitRow> {
     })
 }
 
+/// Like `explain`, and names the full check on this host that a running official check waits for.
+#[must_use]
+pub fn explain_here(entry: &QueueEntry, facts: &RepoFacts<'_>, cfg: &RepoConfig) -> Option<WaitRow> {
+    let mut row = explain(entry, facts)?;
+    let running = entry.waiting.as_deref().is_some_and(|w| w.contains(RUNNING));
+    let turns = cfg.rounds.turns.as_ref().filter(|_| running);
+    if let Some(why) = turns.and_then(|turns| turns.holds_up(entry.issue)) {
+        row.why = why;
+    }
+    Some(row)
+}
+
 type Verdict = (WaitKind, String, Option<String>);
 
 fn classify(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
     held(entry, facts)
+        .or_else(|| cannot_start(entry))
         .or_else(|| in_progress(entry, facts))
         .unwrap_or_else(|| not_moving(entry, facts))
+}
+
+fn cannot_start(entry: &QueueEntry) -> Option<Verdict> {
+    let paused = lane_error::paused(entry).filter(|_| entry.lane.is_none());
+    let waiting = paused.or_else(|| entry.waiting.clone().filter(|_| lane_error::waits(entry)))?;
+    Some((WaitKind::Other, waiting, None))
 }
 
 fn holds_bundle(entry: &QueueEntry) -> bool {
@@ -209,22 +223,26 @@ fn held(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     })
 }
 
+fn lane_at_work(entry: &QueueEntry, lane: &LaneInfo) -> Verdict {
+    let stage = entry.stage.as_str();
+    if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
+        (
+            WaitKind::ReviewInProgress,
+            format!("{stage} lane `{}` is judging the PR", lane.name),
+            None,
+        )
+    } else {
+        (
+            WaitKind::LaneWorking,
+            format!("{stage} lane `{}` is {}", lane.name, lane.state),
+            None,
+        )
+    }
+}
+
 fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
     if let Some(lane) = live_lane(entry, facts.lanes) {
-        let stage = entry.stage.as_str();
-        return Some(if matches!(entry.stage, IssueStage::Review | IssueStage::Verify) {
-            (
-                WaitKind::ReviewInProgress,
-                format!("{stage} lane `{}` is judging the PR", lane.name),
-                None,
-            )
-        } else {
-            (
-                WaitKind::LaneWorking,
-                format!("{stage} lane `{}` is {}", lane.name, lane.state),
-                None,
-            )
-        });
+        return Some(lane_at_work(entry, lane));
     }
     let waiting = entry.waiting.as_deref().unwrap_or("").trim();
     let lower = waiting.to_ascii_lowercase();
@@ -240,6 +258,9 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
             format!("{why}: the PR is ready, only its merge waits"),
             Some(format!("drover land resume{scope_arg}")),
         ));
+    }
+    if is_hold(waiting) {
+        return Some((WaitKind::Other, waiting.to_string(), None));
     }
     if waiting.contains(crate::records::batch::MEMBER_WAIT) {
         let kind = if waiting.contains(crate::drive::batch::RETRYING) || waiting.contains(crate::drive::batch::MERGING)
@@ -273,36 +294,29 @@ fn in_progress(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Option<Verdict> {
 
 fn not_moving(entry: &QueueEntry, facts: &RepoFacts<'_>) -> Verdict {
     let waiting = entry.waiting.as_deref().unwrap_or("").trim();
-    if crate::disk::is_disk_wait(waiting) {
+    if crate::disk::is_disk_wait(waiting) || crate::liveness::start::is_account_wait(waiting) {
         return (WaitKind::Other, waiting.to_string(), None);
     }
     if entry.stage == IssueStage::Queued && entry.pr_number.is_none() {
-        let in_flight = facts.in_flight();
-        if in_flight < facts.effective_cap {
+        let limit = &facts.limit;
+        if !limit.is_full() {
             return (
                 WaitKind::Ready,
                 "next in the queue: drive starts it on its next tick".into(),
                 None,
             );
         }
-        if facts.recovery_active {
-            return (
-                WaitKind::Recovery,
-                format!(
-                    "recovery: repeated failures cut the in-flight cap to {}/{}; it starts once a failing issue recovers",
-                    facts.effective_cap, facts.configured_cap
-                ),
-                None,
-            );
+        let (now, cap) = (limit.in_flight, limit.configured_cap);
+        if limit.only_recovery_holds() {
+            let why = format!("{} ({now}/{cap} in flight)", limit.recovery_reason());
+            return (WaitKind::Recovery, why, None);
         }
-        return (
-            WaitKind::CapReached,
-            format!(
-                "in-flight cap reached ({in_flight}/{}): it starts when a slot frees",
-                facts.effective_cap
-            ),
-            None,
-        );
+        let why = if limit.recovery_active {
+            format!("{CAP_WAIT} ({now}/{cap}), and {}", limit.recovery_reason())
+        } else {
+            format!("{CAP_WAIT} ({now}/{cap}): it starts when a slot frees")
+        };
+        return (WaitKind::CapReached, why, None);
     }
     if waiting.is_empty() || waiting.to_ascii_lowercase().starts_with(LAND_HOLD_WAIT) {
         return (
@@ -334,48 +348,21 @@ fn shell_word(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{explain, RepoFacts, WaitKind};
-    use crate::model::{AskRecord, IssueStage, LandHold, LaneInfo, QueueEntry, WorkflowState, FLEET_SCOPE};
+    use crate::model::{AskRecord, InFlight, IssueStage, LandHold, LaneInfo, QueueEntry, FLEET_SCOPE};
+    use crate::test_support::sample_entry;
 
     fn entry(issue: u64, stage: IssueStage) -> QueueEntry {
         QueueEntry {
-            repo: "demo".into(),
-            issue,
             position: 0,
-            stage,
-            round: 0,
-            blocked_by: vec![],
-            lane: None,
-            pr_number: None,
-            pr_url: None,
-            pr_draft: false,
-            issue_url: None,
-            title: Some(format!("Issue {issue}")),
-            head_sha: None,
-            failed_heads: vec![],
-            last_verdict: None,
-            waiting: None,
             updated_at: 100,
-            workflow: WorkflowState::default(),
-            claimed_by: None,
-            claimed_until: None,
-            batch: None,
-            checks_alone: None,
-            check: None,
-            bundle: None,
+            ..sample_entry(issue, stage)
         }
     }
 
     fn lane(name: &str, state: &str) -> LaneInfo {
         LaneInfo {
             name: name.into(),
-            repo: Some("demo".into()),
-            issue: None,
-            role: None,
             state: state.into(),
-            cwd: String::new(),
-            exit: None,
-            acp: None,
-            account: None,
             ..LaneInfo::default()
         }
     }
@@ -384,8 +371,7 @@ mod tests {
         RepoFacts {
             repo: "demo",
             entries,
-            effective_cap: 1,
-            configured_cap: 1,
+            limit: InFlight::new(1, 1, 1, None),
             now: 160,
             ..RepoFacts::default()
         }
@@ -396,21 +382,25 @@ mod tests {
     }
 
     #[test]
-    fn queued_issue_waits_on_the_cap_then_on_recovery() {
-        let mut busy = entry(1, IssueStage::Impl);
-        busy.pr_number = Some(9);
-        let queued = entry(2, IssueStage::Queued);
-        let all = [busy, queued.clone()];
-        let mut f = facts(&all);
-        let row = explain(&queued, &f);
-        assert_eq!(row.as_ref().map(|r| r.kind), Some(WaitKind::CapReached));
-        assert_eq!(row.as_ref().map(|r| r.who.as_str()), Some("drive"));
-        assert_eq!(row.map(|r| r.age_secs), Some(60));
-        f.recovery_active = true;
-        f.configured_cap = 4;
-        assert_eq!(kind_of(&queued, &f), Some(WaitKind::Recovery));
-        f.effective_cap = 4;
-        assert_eq!(kind_of(&queued, &f), Some(WaitKind::Ready));
+    fn issue_541_a_queued_issue_names_the_limit_that_holds_and_the_issues_behind_the_brake() {
+        let brake = "auto_recovery holds new starts until fewer than two of #5, #7 keep failing";
+        let alone = format!("{brake} (3/4 in flight)");
+        let both = format!("in-flight cap reached (8/4), and {brake}");
+        let cap = "in-flight cap reached (8/4): it starts when a slot frees";
+        let ready = "next in the queue: drive starts it on its next tick";
+        for (now, limit, failing, kind, why) in [
+            (3, 3, true, WaitKind::Recovery, alone.as_str()),
+            (8, 4, true, WaitKind::CapReached, &both),
+            (8, 4, false, WaitKind::CapReached, cap),
+            (3, 4, true, WaitKind::Ready, ready),
+        ] {
+            let limit = InFlight::new(now, 4, limit, failing.then(|| vec![5, 7]));
+            let mut waits = entry(2, IssueStage::Queued);
+            waits.waiting = Some(limit.wait_reason());
+            let row = explain(&waits, &RepoFacts { limit, ..facts(&[]) });
+            let row = row.map(|r| (r.kind, r.why, r.who, r.age_secs));
+            assert_eq!(row, Some((kind, why.into(), "drive".into(), 60)));
+        }
     }
 
     #[test]

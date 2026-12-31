@@ -1,8 +1,12 @@
+mod attach;
 mod backup;
 mod bundle;
+mod full_check;
 mod heavy;
+mod held;
 mod invariants;
 mod mirror_intake;
+mod mirror_watch;
 mod needs_you;
 mod pause;
 mod promote;

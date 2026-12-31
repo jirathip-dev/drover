@@ -1,10 +1,13 @@
-use super::on_cloud;
+pub(super) mod seen;
+
 use super::turn::{last_reply, ENDED};
 use crate::db::Store;
-use anyhow::{bail, Result};
-use shed_client::proto::{ErrorCode, EventKind, ReadParams, TerminalInfo};
+use anyhow::{bail, Error, Result};
+use shed_client::proto::{CloudPlace, ErrorCode, EventKind, ReadParams, TerminalInfo};
 use shed_client::{Calls, Shed};
 use std::time::Duration;
+
+pub use seen::Seen;
 
 const TOLD: [&str; 2] = ["cloud: ", "cloud sync: "];
 const NOT_COPIED: &str = "stays up until its TTL";
@@ -33,6 +36,43 @@ pub struct Closed {
     pub unfinished: bool,
     /// Shed no longer had the lane, so nothing is known about its commits.
     pub gone: bool,
+    /// What the lane left on this host.
+    pub left: super::Left,
+}
+
+/// A lane that failed to start is still in Shed: closing it failed too, for this reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StillOpen(pub String);
+
+impl std::fmt::Display for StillOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the lane could not be closed either ({})", self.0)
+    }
+}
+
+/// Shed gave no clear answer to a start, so the lane may be running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MayRun;
+
+impl std::fmt::Display for MayRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shed gave no clear answer, so the lane may be running")
+    }
+}
+
+pub(super) fn unclear(err: Error) -> Error {
+    if super::may_have_started(&err) {
+        err.context(MayRun)
+    } else {
+        err
+    }
+}
+
+pub(super) fn after_failed_start(err: Error, closed: Result<Closed>) -> Error {
+    match closed {
+        Ok(_) => err,
+        Err(why) => err.context(StillOpen(format!("{why:#}"))),
+    }
 }
 
 #[derive(Debug)]
@@ -49,6 +89,10 @@ enum Copy {
     Whole,
     Pending,
     Incomplete,
+}
+
+pub(super) fn on_cloud(t: &TerminalInfo) -> bool {
+    t.cloud.as_ref().is_some_and(|c| c.place == CloudPlace::Cloud)
 }
 
 fn told(term: &TerminalInfo) -> Option<&str> {
@@ -82,14 +126,17 @@ pub(super) fn at_limit(term: &TerminalInfo) -> bool {
     term.reported.as_ref().is_some_and(|r| r.state == LIMITED)
 }
 
-fn turn_ended(client: &Shed, term: &TerminalInfo) -> Result<bool> {
+fn events(client: &Shed, name: &str) -> Result<Vec<EventKind>> {
     let read = client.read(&ReadParams {
-        name: term.name.clone(),
+        name: name.to_string(),
         events: true,
         ..ReadParams::default()
     })?;
-    let events: Vec<EventKind> = read.events.into_iter().map(|logged| logged.kind).collect();
-    let Some((reply, ENDED)) = last_reply(&events) else {
+    Ok(read.events.into_iter().map(|logged| logged.kind).collect())
+}
+
+fn turn_ended(client: &Shed, term: &TerminalInfo, events: &[EventKind]) -> Result<bool> {
+    let Some((reply, ENDED)) = last_reply(events) else {
         return Ok(false);
     };
     let agent = term.acp.as_deref().unwrap_or_default();
@@ -127,7 +174,7 @@ pub(super) fn close(client: &Shed, name: &str, ttl: Duration) -> Result<Closed> 
             }
         }
     };
-    closed.unfinished = cloud && !turn_ended(client, &term)?;
+    closed.unfinished = cloud && !turn_ended(client, &term, &events(client, &term.name)?)?;
     match client.rm(name) {
         Err(e) if !e.is(ErrorCode::NoSuchTerminal) => Err(e.into()),
         _ => Ok(closed),

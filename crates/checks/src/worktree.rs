@@ -2,8 +2,13 @@ mod bare;
 pub mod batch_tree;
 mod bounds;
 mod checkout;
+mod gate_abort;
 pub mod hold;
+mod kept;
+mod landed;
 pub mod manager;
+mod moving;
+mod probe;
 pub mod resolve;
 #[cfg(all(test, unix))]
 mod tests;
@@ -13,12 +18,17 @@ use crate::git::{git_with_auth, git_with_stdin};
 use crate::jobs::job_worktree_dir;
 use crate::model::is_forbidden_head_branch;
 use crate::process::running::{Running, Unsettled, RECORD};
-use crate::process::Stopped;
+use crate::process::{login_shell, Stopped, LOGIN};
 use anyhow::{ensure, Context, Result};
 pub use bare::{ensure_bare, BaseMissing, FETCH_BRANCHES};
 pub use bounds::Bounds;
 pub(crate) use checkout::checked_out_head;
 pub use checkout::{edited_files, is_dirty, merge_parent, Checkout};
+pub use gate_abort::judge;
+pub use kept::{output_tail, Keep};
+use landed::merge_tree;
+pub use landed::{Landing, NothingLeft};
+pub(crate) use probe::heads_merge_cleanly;
 use resolve::{Merging, Prepared, Slot};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -173,14 +183,6 @@ fn save_checkout(cfg: &RepoConfig, wt: &Path, bare: &Path, issue: u64, branch: &
     anyhow::bail!("no free recovery directory for {}", wt.display())
 }
 
-fn movable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, remote: &str) -> bool {
-    broken_checkout(wt, bare).is_ok_and(|broken| !broken)
-        && is_dirty(cfg, wt).is_ok_and(|dirty| !dirty)
-        && pending_operation(cfg, wt).is_ok_and(|marker| marker.is_none())
-        && unpushed_commits(cfg, wt, local).is_ok_and(|kept| !kept)
-        && git_with_auth(cfg, &["rev-parse", "--verify", remote], Some(wt)).is_ok()
-}
-
 fn creatable(cfg: &RepoConfig, wt: &Path, bare: &Path, local: &str, saved: Option<&Path>) -> Result<()> {
     let backup = saved
         .and_then(Path::parent)
@@ -212,7 +214,7 @@ pub(crate) fn prepare_issue(
     branch: &str,
     before_change: impl Fn(&Path, Change) -> Result<()>,
 ) -> Result<(WorktreePaths, Option<PathBuf>)> {
-    let bare = ensure_bare(work_dir, repo_name, cfg)?;
+    let bare = manager::repo_wide(ensure_bare(work_dir, repo_name, cfg))?;
     let wt = work_dir.join(repo_name).join(format!("issue-{issue}"));
     let remote_branch = if branch.starts_with("origin/") {
         branch.to_string()
@@ -228,17 +230,15 @@ pub(crate) fn prepare_issue(
         saved = Some(save_checkout(cfg, &wt, &bare, issue, local_branch)?);
     }
     if wt.try_exists()? {
-        let movable = || movable(cfg, &wt, &bare, local_branch, &remote_branch);
-        if movable() {
-            before_change(&wt, Change::Move)?;
-            if movable() {
-                drop(git_with_auth(
-                    cfg,
-                    &["checkout", "--no-track", "-B", local_branch, &remote_branch],
-                    Some(&wt),
-                ));
-            }
-        }
+        let to = moving::Move {
+            cfg,
+            wt: &wt,
+            bare: &bare,
+            local: local_branch,
+            remote: &remote_branch,
+            base: &base_ref,
+        };
+        to.run(|| before_change(&wt, Change::Move))?;
     } else {
         let wt_s = wt.to_string_lossy().into_owned();
         let start = if git_with_auth(cfg, &["rev-parse", "--verify", &remote_branch], Some(&bare)).is_ok() {
@@ -418,6 +418,10 @@ pub fn unpublished_branch(cfg: &RepoConfig, dir: &Path, branch: &str) -> Result<
     ahead_of_remotes(cfg, dir, &[&format!("refs/heads/{branch}")], None)
 }
 
+pub fn unpublished_beyond(cfg: &RepoConfig, dir: &Path, refs: &[&str], head: &str) -> Result<bool> {
+    ahead_of_remotes(cfg, dir, refs, Some(head))
+}
+
 pub fn unpushed_commit_times(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<i64>> {
     git_with_auth(cfg, &["log", "--format=%ct", "HEAD", "--not", "--remotes"], Some(cwd))?
         .lines()
@@ -443,31 +447,23 @@ fn ahead_of_remotes(cfg: &RepoConfig, dir: &Path, refs: &[&str], also: Option<&s
         return Ok(false);
     }
     args.extend(["--not", "--remotes"]);
-    if let Some(name) = also.filter(|name| exists(name).unwrap_or(false)) {
-        args.push(name);
-    }
-    let ahead = git_with_auth(cfg, &args, Some(dir))?;
-    Ok(ahead.trim() != "0")
+    let known = |name: &&str| git_with_auth(cfg, &["cat-file", "-e", &format!("{name}^{{commit}}")], Some(dir)).is_ok();
+    args.extend(also.filter(known));
+    Ok(git_with_auth(cfg, &args, Some(dir))?.trim() != "0")
 }
 
 pub fn run_repo_check(cfg: &RepoConfig, cwd: &Path, check_cmd: &str) -> Result<(bool, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env(), lease, &Bounds::default())?;
+    let (ok, tail) = run_check_command_leased(cwd, check_cmd, &cfg.lane_env()?, lease, &Bounds::default())?;
     Ok((ok, cfg.scrub(&tail)))
 }
 
 pub fn run_repo_command_stdout(cfg: &RepoConfig, cwd: &Path, cmd: &str) -> Result<(bool, String, String)> {
     let permit = cfg.command_pool.as_ref().map(|pool| pool.job("job")).transpose()?;
     let lease = permit.as_ref().map(crate::heavy::commands::Permit::lease);
-    let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env(), lease, &Bounds::default())?;
+    let (code, stdout, tail) = run_shell_command(cwd, cmd, &cfg.lane_env()?, lease, &Bounds::default())?;
     Ok((code == Some(0), stdout, cfg.scrub(&tail)))
-}
-
-const CHECK_PATH_ENV: &str = "DROVER_CHECK_PATH";
-
-fn check_script(check_cmd: &str) -> String {
-    format!("if [ -n \"${CHECK_PATH_ENV}\" ]; then PATH=\"${CHECK_PATH_ENV}:$PATH\"; export PATH; fi\n{check_cmd}")
 }
 
 /// Run `check_cmd` under `sh -lc` in `cwd` with `env` added; whether it passed, and the last 40 output lines. The check's `PATH` starts with `env`'s `PATH` (else drover's own), whatever the login profile does to it.
@@ -495,10 +491,7 @@ pub(crate) fn run_check_command_code(
     lease: Option<&std::fs::File>,
     bounds: &Bounds<'_>,
 ) -> Result<(Option<i32>, String)> {
-    let mut check_env = env.clone();
-    let _scratch = drover_lanes::check_env::prepare(&mut check_env, cwd)?;
-    let (code, _stdout, tail) = run_shell_command(cwd, check_cmd, &check_env, lease, bounds)?;
-    Ok((code, tail))
+    kept::run(cwd, check_cmd, env, lease, bounds).map(|(code, _, tail)| (code, tail))
 }
 
 fn run_shell_command(
@@ -508,19 +501,14 @@ fn run_shell_command(
     lease: Option<&std::fs::File>,
     bounds: &Bounds<'_>,
 ) -> Result<(Option<i32>, String, String)> {
-    let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok());
-    let (stdin, mut script) = crate::heavy::commands::leased_shell(&format!("{RECORD}exec sh -lc \"$1\""), lease)?;
+    let (stdin, mut script) = crate::heavy::commands::leased_shell(&format!("{RECORD}{LOGIN}"), lease)?;
     let held = bounds.hold.map(std::fs::File::try_clone).transpose()?;
     if held.is_some() {
         script = format!("exec {HOLD_FD}<&2 2>&1\n{script}");
     }
     let running = Running::begin(cwd)?;
-    let mut sh = Command::new("sh");
-    sh.args(["-c", &script, "sh", &check_script(cmd)])
-        .envs(env)
-        .envs(path.map(|p| (CHECK_PATH_ENV, p)))
-        .envs(running.envs())
-        .current_dir(cwd);
+    let mut sh = login_shell(&script, cmd, env);
+    sh.envs(running.envs()).current_dir(cwd);
     let limit = bounds.limit.unwrap_or(Duration::MAX.into());
     let out = crate::process::run_holding(&mut sh, limit, stdin, held, bounds.stop.unwrap_or(&|| false))
         .with_context(|| format!("running check_cmd `{cmd}` in {}", cwd.display()))?;
@@ -531,24 +519,6 @@ fn run_shell_command(
         String::from_utf8_lossy(&out.stdout).into_owned(),
         tail,
     ))
-}
-
-pub fn output_tail(out: &std::process::Output) -> String {
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.is_empty() {
-        combined.push('\n');
-        combined.push_str(&err);
-    }
-    combined
-        .lines()
-        .rev()
-        .take(40)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// What git knows about one PR head relative to `origin/<integration>`.
@@ -586,16 +556,6 @@ impl UpdateOutcome {
     }
 }
 
-pub(crate) fn heads_merge_cleanly(work_dir: &Path, repo_name: &str, earlier: &str, later: &str) -> bool {
-    if [earlier, later]
-        .iter()
-        .any(|head| head.parse::<drover_laws::merge::Sha>().is_err())
-    {
-        return false;
-    }
-    merge_tree(&work_dir.join(repo_name).join("repo.git"), earlier, later) == Some(0)
-}
-
 pub(crate) fn conflicts_with_integration(
     work_dir: &Path,
     repo_name: &str,
@@ -608,9 +568,9 @@ pub(crate) fn conflicts_with_integration(
     );
     let bare = ensure_bare(work_dir, repo_name, cfg)?;
     let tip = format!("refs/remotes/origin/{}", cfg.integration);
-    match merge_tree(&bare, &tip, head) {
-        Some(0) => Ok(false),
-        Some(1) => Ok(true),
+    match merge_tree(&bare, &[&tip, head]) {
+        Some((0, _)) => Ok(false),
+        Some((1, _)) => Ok(true),
         _ => anyhow::bail!("git merge-tree could not compare {head} with {tip}"),
     }
 }
@@ -638,7 +598,7 @@ pub(crate) fn law_list_change(
     );
     let bare = ensure_bare(work_dir, repo_name, cfg)?;
     let tip = format!("refs/remotes/origin/{}", cfg.integration);
-    crate::ratchet::lab::law_change_between(&bare, &tip, head)
+    crate::ratchet::lab::law_change_between(&bare, &tip, head, cfg)
 }
 
 fn numstat_lines(line: &str) -> usize {
@@ -666,22 +626,6 @@ const LOCKFILES: [&str; 5] = [
     "yarn.lock",
     "Package.resolved",
 ];
-
-fn merge_tree(dir: &Path, ours: &str, theirs: &str) -> Option<i32> {
-    let git_dir = if dir.join(".git").exists() { ".git" } else { "." };
-    Command::new("git")
-        .current_dir(dir)
-        .env("GIT_DIR", git_dir)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["merge-tree", "--write-tree", ours, theirs])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()
-        .and_then(|status| status.code())
-}
 
 pub fn branch_facts(
     work_dir: &Path,
@@ -882,8 +826,7 @@ mod hygiene_tests {
 
     #[test]
     fn configure_lane_hygiene_disables_coauthored_by_and_excludes_file() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drover-hygiene-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = crate::scratch::ScratchDir::new("hygiene-test")?;
         let bare = root.join("repo.git");
         let wt = root.join("issue-1");
         std::fs::create_dir_all(&bare)?;
@@ -917,7 +860,6 @@ mod hygiene_tests {
             "host only",
             "a committed link is not followed"
         );
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }
@@ -947,8 +889,7 @@ mod check_path_tests {
 
     #[test]
     fn a_check_runs_the_callers_path_first() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-check-path-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
+        let dir = crate::scratch::ScratchDir::new("check-path")?;
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin)?;
         std::fs::write(bin.join("python3"), "#!/bin/sh\necho brew-python\n")?;
@@ -962,7 +903,6 @@ mod check_path_tests {
         assert_eq!(tail.trim(), "brew-python");
         let (ok, tail) = run_check_command(&dir, "exit 3", &env)?;
         assert!(!ok, "{tail}");
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 }
@@ -970,38 +910,10 @@ mod check_path_tests {
 #[cfg(test)]
 mod job_worktree_tests {
     use super::*;
-
-    fn git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", drover_store::test_support::test_git_config())
-            .args(args)
-            .current_dir(dir)
-            .output()?;
-        if !out.status.success() {
-            return Err(anyhow::anyhow!(
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
+    use crate::test_support::git;
 
     fn commit(dir: &Path, msg: &str) -> Result<String> {
-        git(
-            dir,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                msg,
-            ],
-        )?;
+        git(dir, &["commit", "-q", "--allow-empty", "-m", msg])?;
         git(dir, &["rev-parse", "HEAD"])
     }
 
@@ -1013,8 +925,7 @@ mod job_worktree_tests {
 
     #[test]
     fn each_job_gets_its_own_worktree_at_the_integration_head() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drover-job-wt-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = crate::scratch::ScratchDir::new("job-wt-test")?;
         let src = root.join("src");
         std::fs::create_dir_all(&src)?;
         git(&src, &["init", "-q", "-b", "staging"])?;
@@ -1039,7 +950,6 @@ mod job_worktree_tests {
         let next = commit(&src, "two")?;
         let again = ensure_job_worktree(&work, "demo", &cfg, "audit")?;
         assert_eq!(git(&again.worktree, &["rev-parse", "HEAD"])?, next);
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
@@ -1081,8 +991,7 @@ mod job_worktree_tests {
 
     #[test]
     fn changed_lines_count_the_branch_alone_without_lockfiles() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drover-changed-lines-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = crate::scratch::ScratchDir::new("changed-lines-test")?;
         let src = root.join("src");
         std::fs::create_dir_all(src.join("app"))?;
         git(&src, &["init", "-q", "-b", "staging"])?;
@@ -1106,7 +1015,6 @@ mod job_worktree_tests {
 
         assert_eq!(changed_lines(&root.join("work"), "demo", &cfg, &head)?, 4);
         assert!(changed_lines(&root.join("work"), "demo", &cfg, "--output=x").is_err());
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

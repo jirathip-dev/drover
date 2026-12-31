@@ -1,12 +1,13 @@
 mod auth;
 mod diff;
+mod identity;
 
 use crate::cache::{monotonic_now, shared_cache, HostCache};
 use crate::http::{
     cached_get_with, ensure_ready, guarded_read, is_rate_limited, rate_limit_wait, trim_err, HttpPool, HttpRequest,
     HttpResponse,
 };
-use crate::login::process_env;
+use crate::login::{process_env, OwnLogin};
 use crate::model::{
     evaluate_check_runs, unconfirmed_merge, CheckRunInfo, CheckState, HostComment, HostConfig, HostIssue, HostPr,
     MergeDeferred, MergeRefused, PendingMerge,
@@ -15,6 +16,7 @@ use crate::{parse_rfc3339, RepoHost};
 use anyhow::{bail, Context, Result};
 use auth::{now, AzureAuth};
 use drover_laws::merge::MayMerge;
+use identity::AzIdentity;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
@@ -36,6 +38,7 @@ pub struct AzureHost {
     cache: Arc<HostCache>,
     poll_ttl: Duration,
     timeout: Duration,
+    own: OwnLogin,
     new_issue_type: OnceLock<String>,
 }
 
@@ -76,6 +79,7 @@ impl AzureHost {
             cache: shared_cache(&cfg.cache_key()),
             poll_ttl: Duration::from_secs(cfg.poll_ttl_secs.max(1)),
             timeout: Duration::from_secs(cfg.timeout_secs.max(5)),
+            own: OwnLogin::default(),
             new_issue_type: OnceLock::new(),
         })
     }
@@ -232,10 +236,7 @@ impl AzureHost {
             .map(ToString::to_string)
             .collect();
         let url = format!("{}/_workitems/edit/{}", self.base_project_url(), item.id);
-        let author = fields
-            .created_by
-            .and_then(|u| u.unique_name.or(u.display_name))
-            .filter(|s| !s.is_empty());
+        let author = fields.created_by.and_then(AzIdentity::name);
         HostIssue {
             number: item.id,
             title: fields.title.unwrap_or_default(),
@@ -357,10 +358,8 @@ impl AzureHost {
             Some("conflicts" | "rejectedbypolicy" | "failure")
         );
         let url = format!("{}/pullrequest/{}", self.web_base, p.pull_request_id);
-        let author = p
-            .created_by
-            .and_then(|u| u.unique_name.or(u.display_name))
-            .filter(|s| !s.is_empty());
+        let own_login = self.is_own(&head_branch, p.created_by.as_ref());
+        let author = p.created_by.and_then(AzIdentity::name);
         HostPr {
             number: p.pull_request_id,
             issue: None,
@@ -375,6 +374,7 @@ impl AzureHost {
             draft: p.is_draft,
             url,
             author,
+            own_login,
             created_at,
             updated_at: closed_at.unwrap_or(created_at),
             merged_at,
@@ -579,10 +579,7 @@ impl RepoHost for AzureHost {
             .into_iter()
             .map(|c| HostComment {
                 id: c.id,
-                author: c
-                    .created_by
-                    .and_then(|u| u.unique_name.or(u.display_name))
-                    .unwrap_or_default(),
+                author: c.created_by.and_then(AzIdentity::name).unwrap_or_default(),
                 body: c.text.unwrap_or_default(),
                 created_at: c.created_date.as_deref().and_then(parse_rfc3339).unwrap_or(0),
             })
@@ -699,10 +696,7 @@ impl RepoHost for AzureHost {
                 }
                 out.push(HostComment {
                     id: c.id,
-                    author: c
-                        .author
-                        .and_then(|u| u.unique_name.or(u.display_name))
-                        .unwrap_or_default(),
+                    author: c.author.and_then(AzIdentity::name).unwrap_or_default(),
                     body: c.content.unwrap_or_default(),
                     created_at: c.published_date.as_deref().and_then(parse_rfc3339).unwrap_or(0),
                 });
@@ -731,7 +725,10 @@ impl RepoHost for AzureHost {
             "application/json",
             Some(&payload),
         )?;
-        Ok(self.map_pr(item))
+        Ok(HostPr {
+            own_login: true,
+            ..self.map_pr(item)
+        })
     }
 
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
@@ -799,7 +796,7 @@ impl RepoHost for AzureHost {
 
     fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
         let runs = self.pr_check_runs(pr)?;
-        Ok(evaluate_check_runs(&runs, &[]))
+        Ok(evaluate_check_runs(&runs))
     }
 
     fn pr_check_runs(&self, pr: &HostPr) -> Result<Vec<CheckRunInfo>> {
@@ -860,11 +857,8 @@ impl RepoHost for AzureHost {
         }
         let detail = trim_err(&body);
         if status == 409 || status == 400 {
-            return Err(MergeRefused {
-                reason: format!("Azure DevOps merge refused (HTTP {status}): {detail}"),
-                refresh: status == 409,
-            }
-            .into());
+            let reason = format!("Azure DevOps merge refused (HTTP {status}): {detail}");
+            return Err(MergeRefused::new(reason, status == 409).into());
         }
         Err(MergeDeferred(format!("Azure DevOps merge failed (HTTP {status}): {detail}")).into())
     }
@@ -948,14 +942,6 @@ pub(crate) fn classify_azure_status(raw: &str) -> CheckState {
 struct AzList<T> {
     #[serde(default = "Vec::new")]
     value: Vec<T>,
-}
-
-#[derive(Deserialize)]
-struct AzIdentity {
-    #[serde(rename = "uniqueName")]
-    unique_name: Option<String>,
-    #[serde(rename = "displayName")]
-    display_name: Option<String>,
 }
 
 #[derive(Deserialize)]

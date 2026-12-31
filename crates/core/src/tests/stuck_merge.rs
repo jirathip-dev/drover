@@ -1,14 +1,14 @@
 use super::review_findings::ready_for_merge;
 use super::update::{git, init_git_fixture, push_change};
 use super::{acted, demo_service, demo_service_with, DroverService, FakeHost, FakeLaneRunner};
-use crate::config::RepoConfig;
+use crate::config::{AutoAnswer, RepoConfig};
 use crate::db::Store;
 use crate::drive::{DriveReport, GitWorktreeManager, WorktreeManager};
 use crate::model::{AskRecord, HostPr, IssueStage, MergeRetry, QueueEntry, RETRY_STUCK_MERGE_OPTION};
 use crate::worktree::{BranchFacts, UpdateOutcome};
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const UNCONFIRMED: &str = "Anvil merge unconfirmed, refresh PR before retrying";
@@ -96,7 +96,7 @@ impl Rig {
 
 struct GitRig {
     rig: Rig,
-    tmp: PathBuf,
+    tmp: crate::scratch::ScratchDir,
     origin: PathBuf,
 }
 
@@ -121,7 +121,7 @@ fn git_rig(tag: &str, conflict: bool) -> Result<GitRig> {
 
 #[test]
 fn bug_314_a_refused_merge_that_really_conflicts_gets_a_fix_lane() -> Result<()> {
-    let GitRig { rig, tmp, .. } = git_rig("merge-conflict", true)?;
+    let GitRig { rig, tmp: _tmp, .. } = git_rig("merge-conflict", true)?;
     rig.host.with_state(|s| s.stale_merge = Some(REFUSED.into()))?;
     assert!(acted(&rig.tick()?, REFUSED));
     let reports = rig.tick()?;
@@ -135,13 +135,12 @@ fn bug_314_a_refused_merge_that_really_conflicts_gets_a_fix_lane() -> Result<()>
     let reports = rig.tick()?;
     assert!(acted(&reports, "spawned fix round 1"), "{reports:?}");
     assert_eq!((rig.merge_calls()?, rig.asks()?.len()), (1, 0));
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
 #[test]
 fn bug_314_a_refused_merge_without_a_conflict_updates_the_pr_and_reviews_it_again() -> Result<()> {
-    let GitRig { rig, tmp, origin } = git_rig("merge-refresh", false)?;
+    let GitRig { rig, tmp: _tmp, origin } = git_rig("merge-refresh", false)?;
     rig.host.with_state(|s| s.stale_merge = Some(REFUSED.into()))?;
     rig.tick()?;
     let reports = rig.tick()?;
@@ -153,7 +152,6 @@ fn bug_314_a_refused_merge_without_a_conflict_updates_the_pr_and_reviews_it_agai
     let retry = rig.retry()?;
     assert_eq!((retry.head, retry.tries, retry.refresh), (pushed, 1, false));
     assert_eq!(rig.merge_calls()?, 1);
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -188,13 +186,12 @@ fn bug_314_a_pushed_fix_starts_the_tries_again_even_after_an_ordinary_update() -
     let reports = rig.tick()?;
     assert_eq!(rig.entry()?.stage, IssueStage::Merged, "{reports:?}");
     assert_eq!((rig.merge_calls()?, rig.asks()?.len()), (4, 0));
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
 #[test]
 fn bug_314_an_unconfirmed_merge_that_really_conflicts_is_not_sent_again() -> Result<()> {
-    let GitRig { rig, tmp, .. } = git_rig("merge-lost-conflict", true)?;
+    let GitRig { rig, tmp: _tmp, .. } = git_rig("merge-lost-conflict", true)?;
     rig.host.with_state(|s| s.defer_merge = Some(UNCONFIRMED.into()))?;
     rig.tick()?;
     rig.tick()?;
@@ -205,7 +202,6 @@ fn bug_314_an_unconfirmed_merge_that_really_conflicts_is_not_sent_again() -> Res
     assert!(acted(&rig.tick()?, "update-conflict"));
     assert!(acted(&rig.tick()?, "spawned fix round 1"));
     assert_eq!(rig.merge_calls()?, 1);
-    std::fs::remove_dir_all(tmp)?;
     Ok(())
 }
 
@@ -250,9 +246,7 @@ impl WorktreeManager for HookedWorktree {
         Ok(PathBuf::from(format!("/tmp/drv-stuck-merge-{issue}")))
     }
 
-    fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
         Ok(PathBuf::from(format!("/tmp/drv-stuck-merge-job-{job}")))
@@ -455,7 +449,6 @@ fn bug_202_a_foreign_green_status_never_replaces_the_gate_the_repo_brings() -> R
     let reports = rig.tick()?;
     assert!(acted(&reports, "checks failed"), "{reports:?}");
     assert_eq!((rig.count("checks-fail")?, rig.merge_calls()?), (1, 0));
-    std::fs::remove_dir_all(&git.tmp)?;
     Ok(())
 }
 
@@ -479,7 +472,6 @@ fn bug_202_a_law_change_without_a_recorded_digest_asks_the_owner_before_the_merg
     rig.svc.answer_ask(&ask.id, "approve", "owner")?;
     rig.tick()?;
     assert_eq!(rig.merge_calls()?, 1);
-    std::fs::remove_dir_all(&git.tmp)?;
     Ok(())
 }
 
@@ -508,6 +500,40 @@ fn bug_202_a_merge_waits_while_the_law_list_at_its_head_cannot_be_read() -> Resu
     at(&good)?;
     rig.tick()?;
     assert_eq!(rig.merge_calls()?, 1);
-    std::fs::remove_dir_all(&git.tmp)?;
+    Ok(())
+}
+
+#[test]
+fn a_rule_retries_a_stuck_merge_once_and_a_second_failure_asks_the_owner() -> Result<()> {
+    let rule = AutoAnswer {
+        kind: "merge-stuck".into(),
+        answer: RETRY_STUCK_MERGE_OPTION.into(),
+        limit: 1,
+    };
+    for lands in [true, false] {
+        let mut cfg = RepoConfig::default();
+        cfg.rounds.auto_answers.push(rule.clone());
+        let rig = Rig::new(demo_service(cfg)?)?;
+        rig.host.with_state(|s| s.refuse_merge = Some("HTTP 400".into()))?;
+        for _ in 0..3 {
+            rig.tick()?;
+            rig.pause_over()?;
+        }
+        rig.host
+            .with_state(|s| s.refuse_merge = (!lands).then(|| "HTTP 400".into()))?;
+        assert!(acted(&rig.tick()?, "answered by rule"));
+        assert_eq!((rig.merge_calls()?, rig.count("ask-opened")?), (4, 0));
+        assert_eq!(rig.entry()?.stage == IssueStage::Merged, lands);
+        let events = rig.svc.recent_events(Some("demo"), 100)?;
+        let given = events.iter().find(|e| e.kind == "ask-auto-answered");
+        let evidence = given.and_then(|e| e.data.get("evidence")).map(ToString::to_string);
+        assert!(evidence.is_some_and(|e| e.contains(&rig.pr.head_sha) && e.contains("HTTP 400")));
+        if !lands {
+            rig.pause_over()?;
+            rig.tick()?;
+            assert_eq!((rig.merge_calls()?, rig.asks()?.len()), (4, 1));
+            assert_eq!(rig.count("ask-auto-answered")?, 1);
+        }
+    }
     Ok(())
 }

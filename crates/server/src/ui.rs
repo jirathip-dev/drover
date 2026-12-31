@@ -5,9 +5,12 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::Router;
-use std::path::Path as FsPath;
+use std::path::{Component, Path as FsPath};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const EMBEDDED_JS: &str = include_str!("../web/embedded.js");
+const EMBEDDED_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; \
+     style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const SW_JS: &str = include_str!("../web/sw.js");
 
 pub fn router() -> Router<AppState> {
@@ -15,6 +18,7 @@ pub fn router() -> Router<AppState> {
         .route("/", get(index))
         .route("/play", get(redirect_root))
         .route("/sw.js", get(sw_js))
+        .route("/embedded.js", get(embedded_js))
         .route("/{file}", get(root_file))
         .route("/packs/{*path}", get(pack_asset))
         .route("/schemes/{*path}", get(scheme_asset))
@@ -22,11 +26,14 @@ pub fn router() -> Router<AppState> {
 }
 
 fn read_ui_file(ui_dir: Option<&FsPath>, rel: &str) -> Option<Vec<u8>> {
-    let dir = ui_dir?;
-    if rel.contains("..") || rel.starts_with('/') {
+    let dir = ui_dir?.canonicalize().ok()?;
+    if !FsPath::new(rel).components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
     }
-    std::fs::read(dir.join(rel)).ok()
+    let file = dir.join(rel).canonicalize().ok()?;
+    (file.starts_with(&dir) && file.is_file())
+        .then(|| std::fs::read(file).ok())
+        .flatten()
 }
 
 fn content_type_for(rel: &str) -> &'static str {
@@ -69,8 +76,13 @@ async fn redirect_root() -> Redirect {
 async fn index(State(st): State<AppState>) -> Response {
     match read_ui_file(st.ui_dir.as_deref(), "index.html") {
         Some(bytes) => ok_response(bytes, "text/html; charset=utf-8", "no-store, must-revalidate"),
-        None => Html(INDEX_HTML).into_response(),
+        None => ([(header::CONTENT_SECURITY_POLICY, EMBEDDED_CSP)], Html(INDEX_HTML)).into_response(),
     }
+}
+
+async fn embedded_js() -> Response {
+    let bytes = EMBEDDED_JS.as_bytes().to_vec();
+    ok_response(bytes, "application/javascript; charset=utf-8", "no-cache")
 }
 
 async fn sw_js(State(st): State<AppState>) -> Response {
@@ -96,3 +108,6 @@ async fn root_file(State(st): State<AppState>, Path(file): Path<String>) -> Resp
     }
     serve_rel(st.ui_dir.as_deref(), &file)
 }
+
+#[cfg(test)]
+mod tests;

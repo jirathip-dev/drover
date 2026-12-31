@@ -4,6 +4,7 @@ use crate::flow::{FlowAction, IssueFacts};
 use crate::host::RepoHost;
 use crate::model::{HostIssue, HostPr, IssueStage, QueueEntry};
 use crate::records::bundle::{busy, Member};
+use crate::records::part::PrText;
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -105,8 +106,10 @@ fn mentions(body: &str) -> Vec<(u64, bool)> {
     out
 }
 
-fn stays_open(pr_body: &str, issue: u64) -> bool {
-    mentions(pr_body).contains(&(issue, false)) || crate::rethink::not_fixed(&[pr_body]).contains(&issue)
+fn stays_open(text: PrText<'_>, bundle: u64, issue: u64) -> bool {
+    mentions(text.body).contains(&(issue, false))
+        || crate::rethink::not_fixed(&[text.body]).contains(&issue)
+        || text.does_part_of(bundle) && !text.closes(issue)
 }
 
 pub fn left_note(numbers: &[u64], why: &str) -> String {
@@ -183,8 +186,8 @@ pub(crate) fn on_merged(
     if members.is_empty() {
         return Ok(());
     }
-    let pr_body = match host.get_pr(pr) {
-        Ok(found) => found.body,
+    let merged = match host.get_pr(pr) {
+        Ok(found) => found,
         Err(e) => {
             report.actions.push(format!(
                 "{repo}#{bundle}: can't read PR #{pr} to close the bundled issues, retrying next tick: {e:#}"
@@ -201,7 +204,7 @@ pub(crate) fn on_merged(
         actor,
     };
     for m in &members {
-        let done = if stays_open(&pr_body, m.issue) {
+        let done = if stays_open(PrText::of(&merged), bundle, m.issue) {
             landed.leave_open(m)
         } else {
             landed.close(m)

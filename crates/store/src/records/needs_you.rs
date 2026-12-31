@@ -1,3 +1,4 @@
+use super::mirror::PushReason;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,16 +56,23 @@ impl LaneProgress {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushFailure {
+    pub seq: i64,
     pub at: i64,
-    pub error: String,
+    pub sha: Option<String>,
+    pub reason: PushReason,
+    /// `no` or `unknown` when the push got no answer: whether the mirror was read afterwards and lacked the commit.
+    pub landed: Option<String>,
 }
 
 impl PushFailure {
     pub fn is_leak_refusal(&self) -> bool {
-        self.error.contains("mirror push refused") && self.error.contains("leak detected")
+        self.reason == PushReason::LeakRefused
     }
 
     pub fn is_unconfirmed(&self) -> bool {
-        self.error.contains("timed out")
+        match self.landed.as_deref() {
+            Some(landed) => landed == "unknown",
+            None => self.reason == PushReason::NoAnswer,
+        }
     }
 }

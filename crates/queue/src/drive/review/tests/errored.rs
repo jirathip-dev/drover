@@ -1,7 +1,7 @@
 use super::{done, folder, review, Bench, LANE};
 use crate::drive::review::errored::unfinished_review;
 use crate::model::{AskRecord, IssueStage, LaneInfo};
-use crate::shed::{Closed, FakeLaneRunner, LaneRunner, SpawnSpec, Transcript};
+use crate::shed::{FakeLaneRunner, LaneRunner, Transcript};
 use anyhow::{anyhow, Result};
 use drover_lanes::test_support::{lane_from_shed, reply, transcript, turn};
 use serde_json::{json, Value};
@@ -353,21 +353,7 @@ fn a_fail_from_a_turn_that_stopped_early_still_counts_after_a_later_turn_finishe
 struct NoTranscript(FakeLaneRunner);
 
 impl LaneRunner for NoTranscript {
-    fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<LaneInfo>> {
-        self.0.list_lanes(repo)
-    }
-    fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
-        self.0.spawn_lane(spec)
-    }
-    fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
-        self.0.read_lane(name, lines)
-    }
-    fn close_lane(&self, name: &str) -> Result<Closed> {
-        self.0.close_lane(name)
-    }
-    fn send_lane(&self, name: &str, text: &str) -> Result<()> {
-        self.0.send_lane(name, text)
-    }
+    drover_lanes::lane_calls!(self.0: list_lanes spawn_lane read_lane close_lane send_lane);
 }
 
 #[test]

@@ -1,53 +1,35 @@
 use super::{copy_dir_all, git};
 use crate::config::{Config, RepoConfig};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
+use drover_store::test_support::shared_fixture;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+fn build_bare(tpl: &Path) -> Result<()> {
+    let (origin, seed, bare) = (tpl.join("origin.git"), tpl.join("seed"), tpl.join("repo.git"));
+    std::fs::create_dir_all(&seed)?;
+    git(
+        tpl,
+        &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
+    )?;
+    git(&seed, &["init", "-q", "-b", "staging"])?;
+    std::fs::write(seed.join(".gitignore"), "target/\n")?;
+    std::fs::write(seed.join("README.md"), "hello\n")?;
+    git(&seed, &["add", "."])?;
+    git(&seed, &["commit", "-q", "-m", "init"])?;
+    git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
+    git(&seed, &["push", "-q", "origin", "staging"])?;
+    git(&origin, &["config", "receive.maxInputSize", "1"])?;
+    let (from, to) = (origin.to_string_lossy(), bare.to_string_lossy());
+    git(tpl, &["clone", "-q", "--bare", &from, &to])?;
+    git(&bare, &["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"])?;
+    Ok(())
+}
+
 pub fn init_bare_with_commit(bare: &Path) -> Result<()> {
-    static BARE_TPL: std::sync::OnceLock<std::result::Result<PathBuf, String>> = std::sync::OnceLock::new();
-    let tpl_bare = BARE_TPL
-        .get_or_init(|| {
-            let build = || -> Result<PathBuf> {
-                let tpl = std::env::temp_dir().join(format!("drover-hk-tpl-{}", std::process::id()));
-                drop(std::fs::remove_dir_all(&tpl));
-                let origin = tpl.join("origin.git");
-                let seed = tpl.join("seed");
-                let out_bare = tpl.join("repo.git");
-                std::fs::create_dir_all(&seed)?;
-                git(
-                    &tpl,
-                    &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
-                )?;
-                git(&seed, &["init", "-q", "-b", "staging"])?;
-                std::fs::write(seed.join(".gitignore"), "target/\n")?;
-                std::fs::write(seed.join("README.md"), "hello\n")?;
-                git(&seed, &["add", "."])?;
-                git(&seed, &["commit", "-q", "-m", "init"])?;
-                git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
-                git(&seed, &["push", "-q", "origin", "staging"])?;
-                git(
-                    &tpl,
-                    &[
-                        "clone",
-                        "-q",
-                        "--bare",
-                        &origin.to_string_lossy(),
-                        &out_bare.to_string_lossy(),
-                    ],
-                )?;
-                git(
-                    &out_bare,
-                    &["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-                )?;
-                Ok(out_bare)
-            };
-            build().map_err(|e| format!("{e:#}"))
-        })
-        .as_ref()
-        .map_err(|e| anyhow!("{e}"))?;
-    copy_dir_all(tpl_bare, bare)
+    let shared = shared_fixture("bare", include_str!("disk.rs"), build_bare)?;
+    copy_dir_all(&shared.join("repo.git"), bare)
 }
 
 pub fn managed_worktree(work: &Path, repo: &str, name: &str) -> Result<PathBuf> {

@@ -65,8 +65,7 @@ fn assert_fix_checks(prompt: &str) {
 #[test]
 fn refused_merge_waits_for_refresh_without_spending_a_fix_round() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Parse rows", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Parse rows", "AC")?;
     let pr = host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
     host.with_state(|s| s.defer_merge = Some("refresh the reviewed head".into()))?;
     svc.drive_now(Some("demo"), "test")?;
@@ -103,8 +102,7 @@ fn refused_merge_waits_for_refresh_without_spending_a_fix_round() -> Result<()> 
 #[test]
 fn a_rebase_after_merge_failure_also_requires_fresh_evidence() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Parse rows", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Parse rows", "AC")?;
     host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
     host.with_state(|s| s.fail_merge = Some("merge conflict".into()))?;
     svc.drive_now(Some("demo"), "test")?;
@@ -120,8 +118,7 @@ fn a_rebase_after_merge_failure_also_requires_fresh_evidence() -> Result<()> {
 #[test]
 fn review_fail_findings_go_to_the_issue_the_event_and_the_fix_prompt() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Parse rows", "AC: rows parse", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Parse rows", "AC: rows parse")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
     let pr = host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
@@ -171,8 +168,7 @@ fn review_fail_findings_go_to_the_issue_the_event_and_the_fix_prompt() -> Result
 #[test]
 fn a_failed_check_hands_its_output_to_the_fix_round() -> Result<()> {
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: false }))?;
-    let issue = host.create_issue("Parse rows", "AC: rows parse", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Parse rows", "AC: rows parse")?;
     let _ = svc.drive_now(Some("demo"), "test")?;
     let _ = host.create_pr("Parse rows", "Fixes #1", "drover/issue-1", "staging")?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
@@ -247,8 +243,7 @@ fn flaky_checks_retry_succeeds_on_retry_and_stops_when_budget_exhausted() -> Res
         ..RepoConfig::default()
     };
     let (svc, host, _) = demo_service_with(cfg_retry, wt_pass.clone())?;
-    let issue = host.create_issue("Flaky pass", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Flaky pass", "AC")?;
     host.create_pr("Flaky pass", "Fixes #1", "drover/issue-1", "staging")?;
     let reports = svc.drive_now(Some("demo"), "test")?;
     assert_eq!(reports.first().map(|r| r.repo.as_str()), Some("demo"));
@@ -456,7 +451,6 @@ fn spawn_impl_prompt_adapts_to_provider_kind() -> Result<()> {
     use crate::config::{Config, ProviderKind};
     use crate::db::Store;
     use crate::host::fake::FakeHost;
-    use crate::service::DroverService;
     use std::collections::BTreeMap;
 
     for (provider, expected, forbidden) in [
@@ -488,8 +482,7 @@ fn spawn_impl_prompt_adapts_to_provider_kind() -> Result<()> {
                 ..RepoConfig::default()
             },
         );
-        let h = host.clone();
-        let svc = DroverService::with_components(
+        let svc = crate::tests::service_on(
             Config {
                 repo: repos,
                 ..Config::default()
@@ -497,10 +490,9 @@ fn spawn_impl_prompt_adapts_to_provider_kind() -> Result<()> {
             Store::open_memory()?,
             lanes.clone(),
             Arc::new(DummyWorktree { checks_ok: true }),
-            Arc::new(move |_| Ok(Box::new(h.clone()))),
+            &host,
         );
-        let issue = host.create_issue("Provider prompt", "AC", &[])?;
-        svc.queue_add("demo", issue.number, "test")?;
+        crate::tests::queued(&svc, &host, "Provider prompt", "AC")?;
         assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
         let prompt = lanes.with_state(|s| s.spawned.last().map_or_default(|l| l.prompt.clone()))?;
         assert!(prompt.contains(expected) && !prompt.contains(forbidden), "{prompt}");

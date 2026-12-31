@@ -1,5 +1,6 @@
 use crate::flow::FlowAction;
 use crate::heavy::{HeavySlots, HEAVY_WAIT};
+use crate::model::QueueEntry;
 use drover_laws::heavy::{SlotAction, SlotDecision};
 
 pub(crate) const HIGH_ROUND_FIX_THRESHOLD: u32 = 2;
@@ -7,6 +8,15 @@ pub(crate) const HIGH_ROUND_FIX_THRESHOLD: u32 = 2;
 #[must_use]
 pub(crate) fn action_needs_slot(action: &FlowAction) -> bool {
     matches!(action, FlowAction::SpawnImpl | FlowAction::SpawnFix { .. })
+}
+
+pub(crate) fn release_closed(slots: Option<&mut HeavySlots>, before: &[QueueEntry], now: &[QueueEntry]) {
+    let Some(slots) = slots else { return };
+    for (old, new) in before.iter().zip(now) {
+        if let Some(lane) = old.lane.as_deref().filter(|_| new.lane != old.lane) {
+            slots.release(lane);
+        }
+    }
 }
 
 #[must_use]

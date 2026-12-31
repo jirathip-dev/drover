@@ -1,21 +1,19 @@
 mod events;
 
-use crate::config::{Config, MirrorConfig, ProviderKind};
+use crate::config::Config;
 use crate::db::Store;
-use crate::git::resolve_mirror_branches;
 use crate::liveness::{fingerprint, TAIL_LINES};
+pub(crate) use crate::model::events::MIRROR_ASK_KIND;
 use crate::model::{AskRecord, LaneInfo, QueueEntry, FLEET_SCOPE};
-use crate::records::needs_you::{LaneProgress, PushFailure};
+use crate::records::needs_you::LaneProgress;
 pub use crate::records::needs_you::{NeedItem, NeedKind};
 use crate::service::DroverService;
 use crate::shed::{is_drover_lane_name, provider_of};
 use anyhow::Result;
+use drover_mirrors::mirror_sync::{mirror_health, MirrorHealth, MirrorState};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MIRROR_ASK_KIND: &str = "mirror-failing";
-
 const DISK_ID: &str = "stuck-lane:disk";
-const FAILED_PUSHES: usize = 3;
 const TITLE_CHARS: usize = 200;
 const INTAKE_TITLE: &str = "Issues from the GitHub mirror wait for your decision";
 
@@ -44,37 +42,6 @@ pub struct NeedsYou {
     pub ok: bool,
     pub items: Vec<NeedItem>,
     pub unreadable: Vec<Unreadable>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MirrorState {
-    Fine,
-    Failing { since: i64, leak: bool },
-    Unknown { pushes: usize },
-}
-
-pub(crate) fn judge_mirror(streak: &[PushFailure]) -> MirrorState {
-    let Some(first) = streak.first() else {
-        return MirrorState::Fine;
-    };
-    let leak = streak.iter().any(PushFailure::is_leak_refusal);
-    let failed = streak.iter().filter(|f| !f.is_unconfirmed()).count();
-    if leak || failed >= FAILED_PUSHES {
-        MirrorState::Failing { since: first.at, leak }
-    } else if streak.len() >= FAILED_PUSHES {
-        MirrorState::Unknown { pushes: streak.len() }
-    } else {
-        MirrorState::Fine
-    }
-}
-
-fn public_remote(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    let place = format!("{}{path}", host.replacen(':', "/", 1));
-    place.strip_suffix(".git").unwrap_or(&place).to_string()
 }
 
 fn first_line(text: &str) -> String {
@@ -269,24 +236,27 @@ impl Answer<'_> {
 
     fn mirrors(&mut self) {
         let cfg = self.cfg;
-        for (repo, rcfg) in cfg.repo.iter().filter(|(_, r)| r.provider == ProviderKind::Anvil) {
-            for mirror in &rcfg.mirror {
-                for branch in resolve_mirror_branches(rcfg, &mirror.branch) {
-                    self.mirror(repo, mirror, &branch);
-                }
+        for (repo, rcfg) in &cfg.repo {
+            let health = self.svc.with_read_store(|s| mirror_health(s, repo, rcfg));
+            for line in self.read(NeedSource::Mirrors, Some(repo), health) {
+                self.mirror(repo, line);
             }
         }
     }
 
-    fn mirror(&mut self, repo: &str, mirror: &MirrorConfig, branch: &str) {
-        let streak = self
-            .svc
-            .with_read_store(|s| s.mirror_failures(repo, &mirror.remote_url, branch));
-        let streak = self.read(NeedSource::Mirrors, Some(repo), streak);
-        let place = public_remote(&mirror.remote_url);
-        let host = place.split('/').next().unwrap_or_default();
-        match judge_mirror(&streak) {
-            MirrorState::Fine => {}
+    fn mirror(
+        &mut self,
+        repo: &str,
+        MirrorHealth {
+            id,
+            branch,
+            host,
+            state,
+            ..
+        }: MirrorHealth,
+    ) {
+        match state {
+            MirrorState::Fine | MirrorState::Retrying => {}
             MirrorState::Unknown { pushes } => self.missing(
                 NeedSource::Mirrors,
                 Some(repo),
@@ -295,7 +265,7 @@ impl Answer<'_> {
             MirrorState::Failing { since, leak } => {
                 let why = if leak { "is refused by the leak scan" } else { "keeps failing" };
                 self.list(NeedItem {
-                    id: format!("mirror:{repo}:{branch}:{place}"),
+                    id,
                     kind: NeedKind::Mirror,
                     repo: repo.to_string(),
                     issue: None,

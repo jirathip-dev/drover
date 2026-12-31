@@ -1,10 +1,11 @@
+use super::machines::Running;
 use super::{
     auto_adopt_candidates_trusted, is_first_impl_candidate, match_default_branch_pr, match_eligible_pr_for_entry,
     sync_snapshot_entry, DriveReport, LaneCtx, PrSnapshot,
 };
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, Store};
-use crate::flow::next_pre_impl_stage;
+use crate::flow::{next_pre_impl_stage, takes_place};
 use crate::host::RepoHost;
 use crate::model::{claim_wait_reason, HostPr, IssueStage, QueueEntry};
 use crate::records::pr_match::{default_impl_branch, linked_pr, match_pr_for_issue};
@@ -186,6 +187,14 @@ impl PrSnapshot<'_> {
     }
 }
 
+fn count_released(entry: &QueueEntry, running: &Running, snapshot_entries: &mut [QueueEntry], in_flight: &mut usize) {
+    let before = snapshot_entries.iter().find(|e| e.issue == entry.issue);
+    if let Some(before) = before.filter(|e| e.has_claim() && !entry.has_claim()) {
+        *in_flight += usize::from(takes_place(entry, false) && !takes_place(before, running.works_on(before)));
+        sync_snapshot_entry(snapshot_entries, entry);
+    }
+}
+
 impl LaneCtx<'_> {
     pub(super) fn end_claimed_lane(
         &self,
@@ -214,11 +223,14 @@ impl LaneCtx<'_> {
         entry: &mut QueueEntry,
         open_ask: bool,
         prs: &mut PrSnapshot<'_>,
+        running: &Running,
         snapshot_entries: &mut [QueueEntry],
+        in_flight: &mut usize,
         actor: &str,
         report: &mut DriveReport,
     ) -> Result<bool> {
         let (Some(by), Some(until)) = (entry.claimed_by.clone(), entry.claimed_until) else {
+            count_released(entry, running, snapshot_entries, in_flight);
             return Ok(false);
         };
         let now = Store::now_ts();
@@ -257,6 +269,7 @@ impl LaneCtx<'_> {
             return Ok(true);
         };
         *entry = updated;
+        count_released(entry, running, snapshot_entries, in_flight);
         sync_snapshot_entry(snapshot_entries, entry);
         let outcome = if settle {
             "the issue is closed on the host"
@@ -278,3 +291,6 @@ impl LaneCtx<'_> {
             .with(|s| s.queue_save_drive_wait(entry, entry.stage, &expected, false, false))
     }
 }
+
+#[cfg(test)]
+mod tests;

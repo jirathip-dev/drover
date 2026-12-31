@@ -1,5 +1,6 @@
-use crate::config::Config;
+use crate::config::{runners::RunnerName, Config};
 use crate::lockfile::{lock_within, LockGuard};
+use crate::model::{Place, RunsOn};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
@@ -7,14 +8,19 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod holder;
 mod launch;
 mod shells;
 #[cfg(test)]
 mod tests;
+mod turns;
 
-pub use launch::{run, run_shim};
+pub use launch::{run, run_shim, wraps_tools, Call};
+pub use turns::{share_turns, TakenBack, Turns, CHECK, TURN_WAIT};
 
 pub const WAIT: &str = "waiting for heavy command capacity";
+/// Starts what a wrapper prints when the heavy command did not run or its result is lost.
+pub const NO_RESULT: &str = "drover: infrastructure error, not a result of the command";
 const PRIORITY_BURST: u8 = 2;
 
 #[derive(Clone, Debug)]
@@ -23,6 +29,7 @@ pub struct Pool {
     limit: usize,
     config: Option<PathBuf>,
     repo: String,
+    host: RunsOn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +42,12 @@ pub struct Command {
     pub queued_at: i64,
     pub started_at: Option<i64>,
     pub wait_secs: i64,
+    /// The machine the command runs on or waits for.
+    #[serde(default)]
+    pub runs_on: RunsOn,
+    /// Why a command that may run on another machine runs on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fell_back: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -54,11 +67,16 @@ impl Command {
     fn priority(&self) -> bool {
         matches!(self.role.as_str(), "check" | "fix")
     }
+
+    /// Whether the command holds one of this host's slots. One on another machine never does.
+    pub fn holds_slot(&self) -> bool {
+        self.started_at.is_some() && self.runs_on.place == Place::Host
+    }
 }
 
 impl Queue {
     fn next(&self, limit: usize) -> Option<usize> {
-        if self.entries.iter().filter(|e| e.command.started_at.is_some()).count() >= limit {
+        if self.entries.iter().filter(|e| e.command.holds_slot()).count() >= limit {
             return None;
         }
         let mut pending = self.entries.iter().filter(|e| e.command.started_at.is_none());
@@ -104,6 +122,7 @@ impl Queue {
 
 pub struct Permit {
     lease: File,
+    holder: PathBuf,
     nonce: String,
     slot: usize,
 }
@@ -134,7 +153,7 @@ impl Pool {
             Err(TryLockError::WouldBlock) => Ok(true),
             Ok(()) => {
                 drop(LockGuard::new(file));
-                Ok(false)
+                Ok(self.leader(&entry.nonce).map_or(true, |leader| leader.is_some()))
             }
             Err(TryLockError::Error(err)) => Err(err.into()),
         }
@@ -150,6 +169,8 @@ impl Pool {
         for entry in entries {
             if self.live(&entry)? {
                 q.entries.push(entry);
+            } else {
+                self.forget(&entry);
             }
         }
         if q.entries.is_empty() {
@@ -158,13 +179,12 @@ impl Pool {
         Ok(q)
     }
 
-    fn locked<T>(&self, update: impl FnOnce(&mut Queue) -> Result<(T, bool)>) -> Result<T> {
+    fn try_locked<T>(&self, update: impl FnOnce(&mut Queue) -> Result<(T, bool)>) -> Result<Option<T>> {
         fs::create_dir_all(&self.root)?;
         let lock = open_lock(&self.root.join("admission.lock"))?;
-        ensure!(
-            lock_within(&lock, Duration::from_millis(500))?,
-            "heavy admission lock busy"
-        );
+        if !lock_within(&lock, Duration::from_millis(500))? {
+            return Ok(None);
+        }
         let _guard = LockGuard::new(lock);
         let mut queue = self.read_queue()?;
         let (result, changed) = update(&mut queue)?;
@@ -173,28 +193,39 @@ impl Pool {
             fs::write(&tmp, serde_json::to_vec(&queue)?)?;
             fs::rename(tmp, self.root.join("queue.json"))?;
         }
-        Ok(result)
+        Ok(Some(result))
+    }
+
+    fn locked<T>(&self, update: impl FnOnce(&mut Queue) -> Result<(T, bool)>) -> Result<T> {
+        self.try_locked(update)?.context("heavy admission lock busy")
+    }
+
+    fn permit(&self, slot: usize, nonce: String) -> Result<Permit> {
+        let lease = open_lock(&self.slot(slot))?;
+        lease.try_lock().map_err(|e| anyhow!("reserving heavy command: {e}"))?;
+        Ok(Permit {
+            lease,
+            holder: self.holder(&nonce),
+            nonce,
+            slot,
+        })
+    }
+
+    fn enter(&self, q: &mut Queue, command: Command) -> Result<Permit> {
+        let slot = (0..=q.entries.len())
+            .find(|n| q.entries.iter().all(|e| e.slot != *n))
+            .context("no heavy lease identifier")?;
+        let permit = self.permit(slot, nonce()?)?;
+        q.entries.push(Entry {
+            slot,
+            nonce: permit.nonce.clone(),
+            command,
+        });
+        Ok(permit)
     }
 
     fn register(&self, command: Command) -> Result<Permit> {
-        self.locked(|q| {
-            let slot = (0..=q.entries.len())
-                .find(|n| q.entries.iter().all(|e| e.slot != *n))
-                .context("no heavy lease identifier")?;
-            let file = open_lock(&self.slot(slot))?;
-            file.try_lock().map_err(|e| anyhow!("reserving heavy command: {e}"))?;
-            let permit = Permit {
-                lease: file,
-                nonce: nonce()?,
-                slot,
-            };
-            q.entries.push(Entry {
-                slot,
-                nonce: permit.nonce.clone(),
-                command,
-            });
-            Ok((permit, true))
-        })
+        self.locked(|q| Ok((self.enter(q, command)?, true)))
     }
 
     fn command(&self, role: &str, issue: Option<u64>, tool: &str) -> Command {
@@ -207,6 +238,8 @@ impl Pool {
             queued_at: crate::schedule::now_ts(),
             started_at: None,
             wait_secs: 0,
+            runs_on: self.host.clone(),
+            fell_back: None,
         }
     }
 
@@ -225,16 +258,26 @@ impl Pool {
     }
 
     fn acquire(&self, command: Command, timeout: Duration) -> Result<Option<Permit>> {
+        self.acquire_while(command, timeout, &|| self.current_limit())
+    }
+
+    fn acquire_while(
+        &self,
+        command: Command,
+        timeout: Duration,
+        limit: &dyn Fn() -> Result<usize>,
+    ) -> Result<Option<Permit>> {
         let permit = self.register(command)?;
         let ready = crate::lockfile::wait_within(timeout, || -> Result<Option<bool>> {
-            let limit = self.current_limit()?;
+            let limit = limit()?;
             if limit == 0 {
                 return Ok(Some(false));
             }
-            self.locked(|q| {
+            let admitted = self.try_locked(|q| {
                 let ready = q.admit(permit.slot, limit, crate::schedule::now_ts());
                 Ok((ready.then_some(true), ready))
-            })
+            })?;
+            Ok(admitted.flatten())
         })?;
         Ok((ready == Some(true)).then_some(permit))
     }
@@ -290,6 +333,7 @@ pub use shells::{bypasses, remember_report, reported};
 pub fn configure(cfg: &mut Config, path: Option<&Path>) {
     let limit = cfg.heavy_cap();
     let command_mode = cfg.command_mode();
+    let host = cfg.machine(RunnerName::Local);
     for (name, repo) in &mut cfg.repo {
         repo.command_pool = (command_mode && repo.heavy).then(|| Pool {
             root: cfg.state_db.with_extension("heavy"),
@@ -297,6 +341,7 @@ pub fn configure(cfg: &mut Config, path: Option<&Path>) {
                 .map(Path::to_path_buf)
                 .or_else(|| repo.command_pool.as_ref()?.config.clone()),
             repo: name.clone(),
+            host: host.clone(),
             limit,
         });
     }

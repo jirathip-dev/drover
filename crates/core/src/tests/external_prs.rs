@@ -1,4 +1,4 @@
-use super::set_pr_head;
+use super::{set_pr_head, test_git as run_git};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{findings_section, WorktreeManager};
@@ -6,12 +6,12 @@ use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 use crate::model::{adopt_pr_option, IssueStage, StageVerdict, UpdateConflict, START_FRESH_PR_OPTION};
+use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::{FakeLaneRunner, LaneRunner};
 use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -134,16 +134,9 @@ fn harness(
         },
     );
     let host = FakeHost::new();
-    let host_for_factory = host.clone();
     let lanes = Arc::new(FakeLaneRunner::new());
     let worktrees = Arc::new(RecordingWorktree::new());
-    let svc = DroverService::with_components(
-        cfg,
-        Store::open_memory()?,
-        lanes.clone(),
-        worktrees.clone(),
-        Arc::new(move |_| Ok(Box::new(host_for_factory.clone()))),
-    );
+    let svc = crate::tests::service_on(cfg, Store::open_memory()?, lanes.clone(), worktrees.clone(), &host);
     Ok((svc, host, lanes, worktrees))
 }
 
@@ -646,64 +639,29 @@ fn a_tracked_pr_from_a_protected_branch_is_dropped() -> Result<()> {
     Ok(())
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", super::test_git_config())
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=Drover Test",
-            "-c",
-            "user.email=test@drover.local",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+fn build_staging_origin(tpl: &Path) -> Result<()> {
+    let (origin, seed) = (tpl.join("origin.git"), tpl.join("seed"));
+    std::fs::create_dir_all(&origin)?;
+    std::fs::create_dir_all(&seed)?;
+    run_git(&origin, &["init", "--bare", "-q"])?;
+    run_git(&seed, &["init", "-q", "-b", "staging"])?;
+    run_git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
+    std::fs::write(seed.join("README.md"), "base\n")?;
+    run_git(&seed, &["add", "README.md"])?;
+    run_git(&seed, &["commit", "-q", "-m", "base"])?;
+    run_git(&seed, &["push", "-q", "origin", "staging"])?;
+    Ok(())
 }
 
-fn init_bare_staging_origin(prefix: &str) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
-    static TPL: std::sync::OnceLock<std::result::Result<(PathBuf, PathBuf), String>> = std::sync::OnceLock::new();
-    let (tpl_origin, tpl_seed) = TPL
-        .get_or_init(|| {
-            let build = || -> Result<(PathBuf, PathBuf)> {
-                let tpl = std::env::temp_dir().join(format!("drover-ext-pr-tpl-{}", std::process::id()));
-                drop(std::fs::remove_dir_all(&tpl));
-                let origin = tpl.join("origin.git");
-                let seed = tpl.join("seed");
-                std::fs::create_dir_all(&origin)?;
-                std::fs::create_dir_all(&seed)?;
-                run_git(&origin, &["init", "--bare", "-q"])?;
-                run_git(&seed, &["init", "-q", "-b", "staging"])?;
-                run_git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
-                std::fs::write(seed.join("README.md"), "base\n")?;
-                run_git(&seed, &["add", "README.md"])?;
-                run_git(&seed, &["commit", "-q", "-m", "base"])?;
-                run_git(&seed, &["push", "-q", "origin", "staging"])?;
-                Ok((origin, seed))
-            };
-            build().map_err(|e| format!("{e:#}"))
-        })
-        .as_ref()
-        .map_err(|e| anyhow!("{e}"))?;
-
-    let tmp = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+fn init_bare_staging_origin(prefix: &str) -> Result<(ScratchDir, PathBuf, PathBuf, PathBuf)> {
+    let shared = super::shared_fixture("staging-origin", include_str!("external_prs.rs"), build_staging_origin)?;
+    let tpl_origin = shared.join("origin.git");
+    let tmp = ScratchDir::new(prefix)?;
     let origin = tmp.join("origin.git");
     let seed = tmp.join("seed");
     let work = tmp.join("work");
-    super::copy_dir_all(tpl_origin, &origin)?;
-    super::copy_dir_all(tpl_seed, &seed)?;
+    super::copy_dir_all(&tpl_origin, &origin)?;
+    super::copy_dir_all(&shared.join("seed"), &seed)?;
     std::fs::create_dir_all(&work)?;
     let cfg_path = seed.join(".git/config");
     let cfg_text = std::fs::read_to_string(&cfg_path)?;
@@ -716,7 +674,7 @@ fn init_bare_staging_origin(prefix: &str) -> Result<(PathBuf, PathBuf, PathBuf, 
 
 #[test]
 fn worktree_checkout_from_adopted_head_branch_fast_forwards_push_cleanly() -> Result<()> {
-    let (tmp, origin, seed, work) = init_bare_staging_origin("drover-adopt-wt")?;
+    let (_tmp, origin, seed, work) = init_bare_staging_origin("drover-adopt-wt")?;
 
     run_git(&seed, &["checkout", "-q", "-b", "ext/agent-42"])?;
     std::fs::write(seed.join("outside.txt"), "from outside agent\n")?;
@@ -757,7 +715,6 @@ fn worktree_checkout_from_adopted_head_branch_fast_forwards_push_cleanly() -> Re
     let paths2 = crate::worktree::ensure_issue_worktree(&work, "demo", &cfg, 42, "ext/agent-42")?;
     assert_eq!(run_git(&paths2.worktree, &["rev-parse", "HEAD"])?, followup_sha);
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -878,7 +835,7 @@ fn fork_pr_is_rejected_by_adoption_auto_adopt_and_decide() -> Result<()> {
 
 #[test]
 fn run_checks_refuses_when_checked_out_head_mismatches_pr_head_sha() -> Result<()> {
-    let (tmp, origin, _seed, work) = init_bare_staging_origin("drover-head-mismatch")?;
+    let (_tmp, origin, _seed, work) = init_bare_staging_origin("drover-head-mismatch")?;
 
     let mut cfg = Config::default();
     cfg.repo.insert(
@@ -893,13 +850,12 @@ fn run_checks_refuses_when_checked_out_head_mismatches_pr_head_sha() -> Result<(
         },
     );
     let host = FakeHost::new();
-    let host_factory = host.clone();
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         Arc::new(FakeLaneRunner::new()),
         Arc::new(crate::drive::GitWorktreeManager { work_dir: work }),
-        Arc::new(move |_| Ok(Box::new(host_factory.clone()))),
+        &host,
     );
     let issue = host.create_issue("Missing remote branch", "", &[])?;
     let pr = host.create_pr("Unpushed branch", "Fixes #1", "ext/missing-branch", "staging")?;
@@ -925,7 +881,6 @@ fn run_checks_refuses_when_checked_out_head_mismatches_pr_head_sha() -> Result<(
         entry.waiting
     );
 
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -1121,9 +1076,7 @@ impl WorktreeManager for HookedPrepareWorktree {
         Ok(PathBuf::from(format!("/tmp/test-wt/{repo}/issue-{issue}")))
     }
 
-    fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, repo: &str, _: &RepoConfig, job: &str) -> Result<PathBuf> {
         Ok(PathBuf::from(format!("/tmp/test-wt/{repo}/job-{job}")))
@@ -1206,13 +1159,12 @@ fn concurrent_adoption_during_impl_prep_aborts_stale_spawn_and_saves() -> Result
         }
     }));
     let lanes = Arc::new(FakeLaneRunner::new());
-    let host_factory = host.clone();
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         lanes.clone(),
         worktrees,
-        Arc::new(move |_| Ok(Box::new(host_factory.clone()))),
+        &host,
     ));
     if let Ok(mut guard) = svc_slot.lock() {
         *guard = Some(Arc::downgrade(&svc));
@@ -1239,7 +1191,7 @@ fn concurrent_adoption_during_impl_prep_aborts_stale_spawn_and_saves() -> Result
 }
 
 struct RealGitHarness {
-    tmp: PathBuf,
+    _tmp: ScratchDir,
     seed: PathBuf,
     work: PathBuf,
     rcfg: RepoConfig,
@@ -1270,17 +1222,16 @@ fn real_git_harness(
     let mut cfg = Config::default();
     cfg.repo.insert("demo".into(), rcfg.clone());
     let host = FakeHost::new();
-    let host_factory = host.clone();
     let lanes = Arc::new(FakeLaneRunner::new());
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         lanes.clone(),
         Arc::new(crate::drive::GitWorktreeManager { work_dir: work.clone() }),
-        Arc::new(move |_| Ok(Box::new(host_factory.clone()))),
+        &host,
     );
     Ok(RealGitHarness {
-        tmp,
+        _tmp: tmp,
         seed,
         work,
         rcfg,
@@ -1377,7 +1328,6 @@ fn review_verify_checks_and_fix_refuse_wrong_or_dirty_checkout() -> Result<()> {
     assert_waiting_contains(&h.svc, issue.number, &["refused checks:", "uncommitted changes"])?;
 
     verify_and_fix_checkout_refusal(&h, issue.number, &wt)?;
-    drop(std::fs::remove_dir_all(&h.tmp));
     Ok(())
 }
 
@@ -1523,7 +1473,6 @@ fn auto_adopt_body_only_pr_enforces_update_before_review_and_serialize_overlaps(
     assert_waiting_contains(&h.svc, i2, &["#1", "shared.txt"])?;
     assert!(!h.lanes.list_lanes(Some("demo"))?.iter().any(|l| l.issue == Some(i2)));
 
-    drop(std::fs::remove_dir_all(&h.tmp));
     Ok(())
 }
 
@@ -1750,13 +1699,12 @@ fn seed_tracked_pr_with_stale_workflow() -> Result<(DroverService, FakeHost, u64
         .notes
         .insert("architect".into(), "keep unrelated architect note".into());
     store.queue_save_drive(&entry)?;
-    let host_clone = host.clone();
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         store,
         Arc::new(FakeLaneRunner::new()),
         Arc::new(RecordingWorktree::new()),
-        Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
+        &host,
     );
     Ok((svc, host, issue.number, old_pr))
 }

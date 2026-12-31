@@ -1,9 +1,9 @@
 mod guards;
+mod premerge;
 mod recheck;
 mod rig;
 
-use crate::config::runners::RunnerName;
-use crate::config::ProviderKind;
+use crate::config::{runners::RunnerName, ProviderKind};
 use crate::db::Store;
 use crate::drive::batch::host_fault;
 use crate::host::RepoHost;
@@ -259,7 +259,7 @@ fn unset_and_one_keep_the_events_of_today() -> Result<()> {
     let mut unset = solo_story(None)?;
     assert_eq!(unset, solo_story(Some(1))?);
     assert!(unset.iter().all(|k| !k.starts_with("batch")), "{unset:?}");
-    unset.retain(|k| k != "queued" && k != "review-verdict");
+    unset.retain(|k| !["queued", "review-verdict", "bugs-imported"].contains(&k.as_str()));
     let solo = ["checks-started", "checks-pass"];
     assert_eq!(unset, [&solo[..], &solo, &["merged", "merged"]].concat());
     Ok(())

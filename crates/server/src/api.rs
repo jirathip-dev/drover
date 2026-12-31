@@ -1,7 +1,6 @@
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -9,13 +8,12 @@ use drover_core::push::apns::{ApnsEnv, ApnsToken, TokenFilter, TokenKind};
 use drover_core::DroverService;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
+
+mod lane_tail;
 
 pub(crate) const DEFAULT_JOB_WATCH_POLL: Duration = Duration::from_secs(1);
 
@@ -26,6 +24,7 @@ pub struct AppState {
     pub ui_dir: Option<PathBuf>,
     pub(crate) kicks: Arc<crate::kick::Kicks>,
     pub(crate) job_watch_poll: Duration,
+    pub(crate) shutdown: crate::shutdown::Shutdown,
 }
 
 impl AppState {
@@ -132,7 +131,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/queue/{repo}/{issue}/unclaim", post(queue_unclaim))
         .route("/api/v1/lanes", get(lanes_list))
-        .route("/api/v1/lanes/{name}/tail", get(lane_tail))
+        .route("/api/v1/lanes/{name}/tail", get(lane_tail::lane_tail))
         .route("/api/v1/lanes/{name}/stop", post(lane_stop))
         .route("/api/v1/lanes/{name}/kill", post(lane_kill))
         .route("/api/v1/needs-you", get(needs_you))
@@ -159,7 +158,7 @@ pub fn router() -> Router<AppState> {
             "/api/v1/push/apns/activity",
             post(apns_activity_register).delete(apns_activity_unregister),
         )
-        .route("/api/v1/stream", get(stream))
+        .route("/api/v1/stream", get(crate::stream::stream))
 }
 
 #[derive(Deserialize, Default)]
@@ -246,11 +245,6 @@ struct QueueUnclaimBody {
     #[serde(default)]
     force: bool,
     actor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct TailQuery {
-    lines: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -548,14 +542,6 @@ async fn lanes_list(
     call_ok(&st, move |svc| svc.list_lanes(q.repo.as_deref())).await
 }
 
-async fn lane_tail(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<TailQuery>) -> JsonRes {
-    call_ok(&st, move |svc| {
-        let tail = svc.read_lane_tail(&name, q.lines.unwrap_or(120))?;
-        Ok(json!({ "name": name, "tail": tail }))
-    })
-    .await
-}
-
 async fn lane_control(
     st: AppState,
     name: String,
@@ -847,14 +833,6 @@ async fn drive_now(
 ) -> JsonRes<Vec<drover_core::drive::DriveReport>> {
     let repo = body.and_then(|b| b.0.repo);
     mut_ok(&st, move |svc| svc.drive_now(repo.as_deref(), "http")).await
-}
-
-async fn stream(State(st): State<AppState>) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
-    let rx = st.events_tx.subscribe();
-    let initial = tokio_stream::once(Ok(Event::default().event("update").data("init")));
-    let updates =
-        BroadcastStream::new(rx).filter_map(|res| res.ok().map(|()| Ok(Event::default().event("update").data("tick"))));
-    Sse::new(initial.chain(updates)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
 }
 
 pub(crate) fn hooks_only_router() -> Router<AppState> {

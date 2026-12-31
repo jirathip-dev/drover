@@ -2,7 +2,7 @@ use super::{with_ratchet, Check, Held, Ran};
 use crate::config::RepoConfig;
 use crate::db::StoreAccess;
 use crate::drive::remote::ReadingLab;
-use crate::model::RemotePass;
+use crate::model::{Failed, RemotePass};
 use crate::process::{Clock, Stop};
 use crate::ratchet::check::Lab;
 use crate::worktree::{manager::WorktreeManager, Bounds};
@@ -21,6 +21,7 @@ impl Check {
             limit: clock.map(Clock::left).transpose()?,
             stop,
             hold: None,
+            keep: None,
         };
         worktrees.confirm_base(cfg, &self.cwd, &bounds)
     }
@@ -51,8 +52,9 @@ impl Check {
         if lab.is_some_and(|l| l.must_measure) {
             return Ok(Ran::Held(Held::Here(pass)));
         }
+        outcome.host_worked()?;
         let (ok, tail) = with_ratchet(&outcome, tail.into());
-        Ok(Self::done(cfg, ok, &tail, Vec::new(), Some(outcome), Some(pass)))
+        Ok(Self::done(cfg, ok, &tail, Failed::default(), Some(outcome), Some(pass)))
     }
 
     pub(super) fn lab(
@@ -81,3 +83,6 @@ impl Check {
         Ok(Some(lab))
     }
 }
+
+#[cfg(test)]
+mod tests;

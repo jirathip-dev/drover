@@ -1,6 +1,6 @@
 [package]
 name = "drover-har"
-description = "HAR 1.2 capture parsing, secret scrubbing, and deterministic network analysis for Drover's speed-app ratchet"
+description = "Finds secrets in text and cuts them out"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,4 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 drover-laws.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true

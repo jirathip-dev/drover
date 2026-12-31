@@ -1,4 +1,54 @@
+use super::WorkflowState;
 use serde::{Deserialize, Serialize};
+
+/// The step that failed when Drover could not start a lane or a check of one issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LaneStep {
+    Worktree,
+    Lane,
+}
+
+/// How often one step failed in a row, the newest error, and when Drover tries again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneError {
+    pub error: String,
+    pub tries: u32,
+    pub pause_secs: i64,
+    /// Unix timestamp (seconds) before which Drover does not try again.
+    pub retry_at: i64,
+}
+
+impl LaneError {
+    pub fn note(&self, step: LaneStep) -> String {
+        let what = match step {
+            LaneStep::Worktree => "preparing the checkout",
+            LaneStep::Lane => "starting a lane",
+        };
+        format!(
+            "{what} failed (try {}, next after {}s): {}",
+            self.tries, self.pause_secs, self.error
+        )
+    }
+}
+
+impl WorkflowState {
+    pub fn lane_started(&mut self, cloud: bool) {
+        self.stall_retry = None;
+        self.lane_errors.clear();
+        self.cloud_lane = cloud;
+        self.cloud_tried |= cloud;
+        self.cloud_late &= !cloud;
+        self.cloud_unclosed = None;
+        self.stopping = None;
+    }
+
+    pub fn clear_impl_retry(&mut self) {
+        self.impl_attempts = 0;
+        self.impl_retry_after = None;
+        self.impl_started_at = None;
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneInfo {

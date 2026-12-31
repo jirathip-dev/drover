@@ -508,3 +508,33 @@ check_runners = ["runners", "local"]"#;
     }
     Ok(())
 }
+
+#[test]
+fn issue_541_a_claimed_issue_counts_in_the_status_while_a_check_of_it_runs() -> Result<()> {
+    let store = Store::open_memory()?;
+    store.batch_put(&batch("tip", &[2, 3])?)?;
+    let claimed = |issue| QueueEntry {
+        claimed_by: Some("alice".into()),
+        claimed_until: Some(i64::MAX),
+        ..member(issue, "claimed")
+    };
+    let repo = json!({"name": "demo", "provider": "anvil", "slug": "demo", "integration": "staging", "web_url": "",
+        "paused": false, "auto_recovery": true, "recovery_active": false, "in_flight": 0, "effective_cap": 4,
+        "configured_cap": 4, "queued": 4, "open_asks": 0});
+    for (on, taken) in [
+        (vec![], 0),
+        (vec![running("demo", 1, "local", None)?], 1),
+        (vec![running("demo", 2, "local", Some("tip"))?], 2),
+        (vec![running("other", 1, "local", None)?], 0),
+    ] {
+        let mut snapshot: StatusSnapshot = serde_json::from_value(json!({
+            "now": 1, "repos": [repo], "active_lanes": [], "open_asks": [], "recent_events": [],
+            "queue_items": [claimed(1), claimed(2), claimed(3), claimed(4)],
+            "heavy": {"active": 0, "max": 4, "holders": []},
+        }))?;
+        let running = Running::load(&store, on, Arc::default())?;
+        show(&mut snapshot, &toml::from_str::<Config>(CONFIG)?, &running, None);
+        assert!(snapshot.repos.iter().all(|r| r.limit.in_flight == taken), "{taken}");
+    }
+    Ok(())
+}

@@ -5,16 +5,12 @@ use super::*;
 use crate::config::outbound::{Linux, Provider, Route};
 use crate::config::{Config, RepoConfig};
 use crate::db::outbound::{Check, MirrorTip, MIRROR_RECEIPT_TTL_SECS};
-use crate::db::{Store, StoreAccess};
-use crate::host::RepoHost;
-use crate::model::{AskRecord, HostIssue, QueueEntry};
+use crate::db::Store;
 use crate::service_api::ServiceApi;
+use crate::test_service::TestService;
 use crate::test_support::{checks, config, gate, mirror, repo, route, tip, Script, Source, FORGE, SHA, VALIDATED_DB};
-use anyhow::{anyhow, bail, Context};
-use drover_base::schedule::Schedule;
+use anyhow::Context;
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
 
 const OTHER: &str = "0000000000000000000000000000000000000001";
 
@@ -22,98 +18,6 @@ fn github() -> Linux {
     Linux {
         workflow: "pilot.yml".into(),
         daily_limit: 1,
-    }
-}
-
-struct TestService {
-    store: Mutex<Store>,
-    config: RwLock<Arc<Config>>,
-    schedule: Arc<Schedule>,
-}
-
-impl TestService {
-    fn open(config: Config) -> Result<Self> {
-        let store = if config.state_db.as_os_str() == ":memory:" {
-            Store::open_memory()?
-        } else {
-            Store::open(&config.state_db)?
-        };
-        Ok(Self {
-            store: Mutex::new(store),
-            config: RwLock::new(Arc::new(config)),
-            schedule: Arc::default(),
-        })
-    }
-
-    fn replace_config(&self, config: Config) -> Result<()> {
-        *self.config.write().map_err(|_| anyhow!("config lock poisoned"))? = Arc::new(config);
-        Ok(())
-    }
-}
-
-impl ServiceApi for TestService {
-    fn with_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
-        f(&*self.store.lock().map_err(|_| anyhow!("store lock poisoned"))?)
-    }
-    fn with_read_store<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
-        self.with_store(f)
-    }
-    fn store_access(&self) -> StoreAccess<'_> {
-        StoreAccess::Locked(&self.store)
-    }
-    fn read_cfg(&self) -> Result<Arc<Config>> {
-        Ok(Arc::clone(
-            &*self.config.read().map_err(|_| anyhow!("config lock poisoned"))?,
-        ))
-    }
-    fn scheduling_snapshot(&self) -> Result<(Arc<Config>, Arc<Schedule>)> {
-        Ok((self.read_cfg()?, Arc::clone(&self.schedule)))
-    }
-    fn append_event(&self, repo: &str, issue: Option<u64>, kind: &str, actor: &str, data: &Value) -> Result<()> {
-        self.with_store(|s| s.append_event(repo, issue, kind, actor, data).map(drop))
-    }
-    fn host(&self, _: &str) -> Result<Arc<dyn RepoHost>> {
-        bail!("not an outbound call")
-    }
-    fn list_issues(&self, _: &str, _: bool) -> Result<Vec<HostIssue>> {
-        bail!("not an outbound call")
-    }
-    fn create_issue(&self, _: &str, _: &str, _: &str, _: &[String], _: bool, _: &str) -> Result<HostIssue> {
-        bail!("not an outbound call")
-    }
-    fn queue_add(&self, _: &str, _: u64, _: &str) -> Result<QueueEntry> {
-        bail!("not an outbound call")
-    }
-    fn queue_add_front_known(
-        &self,
-        _: &str,
-        _: u64,
-        _: Option<&str>,
-        _: Option<&str>,
-        _: &[String],
-        _: &str,
-    ) -> Result<QueueEntry> {
-        bail!("not an outbound call")
-    }
-    fn create_ask(&self, _: &str, _: Option<u64>, _: &str, _: &str, _: &[String], _: &str) -> Result<AskRecord> {
-        bail!("not an outbound call")
-    }
-    fn create_ask_with_state(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &[String],
-        _: &str,
-        _: &str,
-        _: impl FnOnce(&str) -> Value,
-    ) -> Result<AskRecord> {
-        bail!("not an outbound call")
-    }
-    fn announce_ask(&self, _: &AskRecord) {}
-    fn kick(&self, _: Option<&str>, _: &str) {}
-    fn prepare_job_worktree(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-        bail!("not an outbound call")
     }
 }
 
@@ -818,35 +722,14 @@ fn snapshot_receipt_needs_the_local_command_and_matching_anvil_result() -> Resul
 #[cfg(unix)]
 mod snapshot {
     use super::*;
+    use drover_store::test_support::test_git;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
-    struct Sandbox(PathBuf);
-    impl Drop for Sandbox {
-        fn drop(&mut self) {
-            drop(fs::remove_dir_all(&self.0));
-        }
-    }
-
+    struct Sandbox(drover_base::scratch::ScratchDir);
     fn git(dir: &Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-            ])
-            .args(args)
-            .current_dir(dir)
-            .output()?;
-        ensure!(out.status.success(), "git fixture setup failed for {args:?}");
-        Ok(String::from_utf8(out.stdout)?.trim().into())
+        test_git(dir, &[&["-c", "core.hooksPath=/dev/null"], args].concat())
     }
 
     struct Fixture {
@@ -859,8 +742,7 @@ mod snapshot {
 
     impl Fixture {
         fn new(name: &str) -> Result<Self> {
-            let path = std::env::temp_dir().join(format!("drover-snapshot-{name}-{}", std::process::id()));
-            fs::create_dir(&path)?;
+            let path = drover_base::scratch::ScratchDir::new(&format!("snapshot-{name}"))?;
             let tmp = Sandbox(path);
             let root = tmp.0.join("clone");
             let lanes = tmp.0.join("lanes");

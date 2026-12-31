@@ -1,0 +1,7 @@
+about = "a full test run, also one with failing tests, leaves no drover-* or drv-* entry in the temp folder (#429)"
+fix = "make the named test's folder with drover_base::scratch::ScratchDir, which removes it, and share a template between tests with drover_store::test_support::shared_fixture"
+budget_secs = 1800
+when = "nightly"
+setup = ["rust"]
+run = "ci/test-leftovers.sh {tool:cargo-nextest}"
+paths = ["crates/**", "Cargo.lock", "ci/test-leftovers.sh"]

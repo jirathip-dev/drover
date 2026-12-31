@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+mod branches;
+
 const REFUSAL_CHARS: usize = 200;
 
 #[derive(Deserialize)]
@@ -77,6 +79,13 @@ impl AnvilHost {
             repo,
             timeout: Duration::from_secs(cfg.timeout_secs.max(5)),
         })
+    }
+
+    /// The same host with at least `limit` for each call.
+    #[must_use]
+    pub fn patient(self, limit: Duration) -> Self {
+        let timeout = self.timeout.max(limit);
+        Self { timeout, ..self }
     }
 
     #[must_use]
@@ -169,6 +178,7 @@ impl AnvilHost {
             draft: p.draft.unwrap_or(false),
             url: format!("{}/pulls/{}", self.web_base, p.number),
             author,
+            own_login: false,
             created_at: parse_timestamp(&p.created_at),
             updated_at: parse_timestamp(&p.updated_at),
             merged_at: known_time(&p.merged_at),
@@ -495,7 +505,7 @@ fn merge_failure(pr_number: u64, status: u16, body: &str) -> anyhow::Error {
     }
     if status == 409 && said("code") == "merge_conflict" {
         let reason = format!("Anvil reported a Git merge conflict for PR #{pr_number}");
-        return MergeRefused { reason, refresh: true }.into();
+        return MergeRefused::new(reason, true).into();
     }
     let action = match status {
         404 | 405 => "check Anvil supports merge-reviewed",
@@ -505,9 +515,17 @@ fn merge_failure(pr_number: u64, status: u16, body: &str) -> anyhow::Error {
     let reason = format!("Anvil merge refused (HTTP {status}), {action}{detail}");
     if (400..500).contains(&status) {
         let refresh = status == 409;
-        MergeRefused { reason, refresh }.into()
+        MergeRefused::new(reason, refresh).into()
     } else {
         MergeDeferred(reason).into()
+    }
+}
+
+fn classify_state(raw: &str) -> CheckState {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pass" | "success" => CheckState::Pass,
+        "pending" | "running" | "queued" | "in_progress" => CheckState::Pending,
+        _ => CheckState::Fail,
     }
 }
 
@@ -519,11 +537,7 @@ fn parse_check_runs(runs: &[Value]) -> Vec<CheckRunInfo> {
         };
         let stamp = run.get("updated_at").map_or(0, parse_timestamp);
         let raw_state = run.get("state").and_then(Value::as_str).unwrap_or("");
-        let state = match raw_state {
-            "fail" | "failure" | "error" => CheckState::Fail,
-            "pass" | "success" => CheckState::Pass,
-            _ => CheckState::Pending,
-        };
+        let state = classify_state(raw_state);
         let replace = latest.get(name).is_none_or(|(prev, _)| stamp >= *prev);
         if replace {
             latest.insert(
@@ -567,20 +581,6 @@ fn check_state(runs: &[Value]) -> CheckState {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{check_state, parse_check_runs};
-    use crate::model::CheckState;
-    use serde_json::json;
-
-    #[test]
-    fn check_state_requires_drover_checks_context() {
-        let foreign = vec![json!({"name": "ci", "state": "pass", "updated_at": 10})];
-        assert_eq!(check_state(&foreign), CheckState::None);
-        let both = vec![
-            json!({"name": "ci", "state": "pass", "updated_at": 10}),
-            json!({"name": "drover/checks", "state": "pass", "updated_at": 12}),
-        ];
-        assert_eq!(check_state(&both), CheckState::Pass);
-        assert_eq!(parse_check_runs(&both).len(), 2);
-    }
-}
+mod patience;
+#[cfg(test)]
+mod tests;

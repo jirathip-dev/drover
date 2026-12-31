@@ -9,15 +9,24 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+mod fault;
 mod group;
+mod login;
+mod open_files;
 mod pipe;
 pub mod running;
+mod words;
 
+pub use fault::{is_host_fault, text_of, HostFault};
+pub use login::{login_shell, LOGIN, SAVED_ANSWERS};
+pub use open_files::raise_open_files;
 use pipe::Pipe;
 use rustix::process::Pid;
+pub use words::{last_words, Ends};
 
 const POLL: Duration = Duration::from_millis(50);
 const WHOLE_SECOND: Duration = Duration::from_secs(1);
+const LAST_WORDS: Duration = Duration::from_secs(5);
 
 pub(crate) const WAITING_ENV: &str = "DROVER_CHECK_WAITING";
 
@@ -104,6 +113,18 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// Drover ends, and the command goes on without it.
+#[derive(Debug)]
+pub struct Left;
+
+impl std::fmt::Display for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("left running")
+    }
+}
+
+impl std::error::Error for Left {}
+
 pub type Stop = Rc<dyn Fn() -> bool>;
 
 pub fn go_on(stop: Option<&dyn Fn() -> bool>) -> Result<()> {
@@ -121,6 +142,7 @@ pub fn call_until<T: Send + 'static>(
         group: false,
         grace: false,
         stop,
+        leave: None,
     };
     let (ended, result) = mpsc::channel();
     let start = Instant::now();
@@ -138,7 +160,7 @@ pub fn call_until<T: Send + 'static>(
 }
 
 pub fn unless_stopped(err: anyhow::Error) -> Result<anyhow::Error> {
-    if err.is::<Stopped>() || err.is::<running::Unsettled>() {
+    if err.is::<Stopped>() || err.is::<Left>() || err.is::<running::Unsettled>() {
         Err(err)
     } else {
         Ok(err)
@@ -150,6 +172,7 @@ struct Until<'a> {
     group: bool,
     grace: bool,
     stop: Option<&'a dyn Fn() -> bool>,
+    leave: Option<&'a dyn Fn() -> bool>,
 }
 
 impl Until<'_> {
@@ -164,12 +187,41 @@ impl Until<'_> {
     }
 }
 
+struct Meter {
+    start: Instant,
+    looked: Instant,
+    waited: Duration,
+}
+
+impl Meter {
+    fn start(start: Instant) -> Self {
+        Self {
+            start,
+            looked: start,
+            waited: Duration::ZERO,
+        }
+    }
+
+    fn worked(&mut self, limit: Limit, waiting: Option<&Path>) -> Duration {
+        let since = std::mem::replace(&mut self.looked, Instant::now());
+        let allowed = limit.waits.saturating_sub(self.waited);
+        if !allowed.is_zero() && waiting.is_some_and(Path::exists) {
+            let more = self.looked.saturating_duration_since(since).min(allowed);
+            self.waited = self.waited.saturating_add(more);
+            WAITED.set(WAITED.get().saturating_add(more));
+        }
+        self.start.elapsed().saturating_sub(self.waited)
+    }
+}
+
 #[derive(Debug)]
 enum Stderr {
     Capture,
     Discard,
+    Files(File, File),
     Hold(File),
     Only(usize),
+    Tail(usize),
 }
 
 pub fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Output> {
@@ -181,23 +233,25 @@ pub fn run_group(cmd: &mut Command, timeout: Duration) -> Result<Output> {
 }
 
 pub fn run_group_stdout(cmd: &mut Command, timeout: Duration, stdin: Stdio) -> Result<Output> {
-    group_stdout(cmd, timeout, stdin, false, None)
+    group_stdout(cmd, timeout, stdin, Stderr::Discard, false, None)
 }
 
-/// Like `run_group_stdout`, for a command that gets time to clean up when `timeout` or `stop` ends it.
+/// Like `run_group_stdout`, for a command that gets time to clean up when `timeout` or `stop` ends it. It also keeps the whole lines in the last `keep` bytes of stderr.
 pub fn run_group_stdout_until(
     cmd: &mut Command,
     timeout: Duration,
     stdin: Stdio,
+    keep: usize,
     stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Output> {
-    group_stdout(cmd, timeout, stdin, true, stop)
+    group_stdout(cmd, timeout, stdin, Stderr::Tail(keep), true, stop)
 }
 
 fn group_stdout(
     cmd: &mut Command,
     timeout: Duration,
     stdin: Stdio,
+    err: Stderr,
     grace: bool,
     stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Output> {
@@ -207,8 +261,9 @@ fn group_stdout(
         group: true,
         grace,
         stop,
+        leave: None,
     };
-    spawn_and_wait(cmd, &until, Stderr::Discard)
+    spawn_and_wait(cmd, &until, err)
 }
 
 pub fn run_until(cmd: &mut Command, limit: impl Into<Limit>, stdin: Stdio, stop: &dyn Fn() -> bool) -> Result<Output> {
@@ -233,8 +288,65 @@ pub fn run_holding(
         group: true,
         grace: true,
         stop: Some(stop),
+        leave: None,
     };
     spawn_and_wait(cmd, &until, held.map_or(Stderr::Capture, Stderr::Hold))
+}
+
+pub(crate) fn run_attached(cmd: &mut Command, stop: &dyn Fn() -> bool) -> Result<ExitStatus> {
+    let until = Until {
+        limit: Duration::MAX.into(),
+        group: true,
+        grace: true,
+        stop: Some(stop),
+        leave: None,
+    };
+    let mut child = cmd.process_group(0).spawn()?;
+    let (_open, no_stdout) = mpsc::channel();
+    Ok(wait(&mut child, &no_stdout, Instant::now(), &until, None)?.0)
+}
+
+/// Runs `cmd` for as long as it takes and passes its output on line by line, with `shown.0` replaced by `shown.1`. When `stop` ends it, it gets time to clean up.
+pub fn run_passing_on(cmd: &mut Command, shown: (&str, &str), stop: &dyn Fn() -> bool) -> Result<ExitStatus> {
+    let until = Until {
+        limit: Duration::MAX.into(),
+        group: true,
+        grace: true,
+        stop: Some(stop),
+        leave: None,
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.process_group(0).spawn()?;
+    let passed = [
+        pipe::pass_on(child.stdout.take(), std::io::stdout(), shown),
+        pipe::pass_on(child.stderr.take(), std::io::stderr(), shown),
+    ];
+    let (_open, no_stdout) = mpsc::channel();
+    let status = wait(&mut child, &no_stdout, Instant::now(), &until, None)?.0;
+    for all in passed {
+        drop(all.recv_timeout(LAST_WORDS));
+    }
+    Ok(status)
+}
+
+/// Like `run_until`, with the output in two files. When `leave` is true it returns the error `Left`, and `cmd` goes on.
+pub fn run_kept(
+    cmd: &mut Command,
+    limit: impl Into<Limit>,
+    stdin: Stdio,
+    (out, err): (File, File),
+    stop: &dyn Fn() -> bool,
+    leave: &dyn Fn() -> bool,
+) -> Result<ExitStatus> {
+    cmd.stdin(stdin);
+    let until = Until {
+        limit: limit.into(),
+        group: true,
+        grace: true,
+        stop: Some(stop),
+        leave: Some(leave),
+    };
+    Ok(spawn_and_wait(cmd, &until, Stderr::Files(out, err))?.status)
 }
 
 pub fn run_ok(cmd: &mut Command, timeout: Duration, what: &str) -> Result<String> {
@@ -249,11 +361,6 @@ pub fn run_ok(cmd: &mut Command, timeout: Duration, what: &str) -> Result<String
 pub fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Result<(Output, std::io::Result<()>)> {
     let (child, written) = spawn_feeding(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()), input)?;
     Ok((child.wait_with_output()?, written))
-}
-
-pub fn feed_stdin(cmd: &mut Command, input: &[u8]) -> Result<(ExitStatus, std::io::Result<()>)> {
-    let (mut child, written) = spawn_feeding(cmd.stdout(Stdio::null()).stderr(Stdio::null()), input)?;
-    Ok((child.wait()?, written))
 }
 
 fn spawn_feeding(cmd: &mut Command, input: &[u8]) -> Result<(Child, std::io::Result<()>)> {
@@ -273,6 +380,7 @@ fn run(cmd: &mut Command, timeout: Duration, group: bool, err: Stderr) -> Result
         group,
         grace: false,
         stop: None,
+        leave: None,
     };
     spawn_and_wait(cmd, &until, err)
 }
@@ -281,8 +389,10 @@ fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<O
     let (out_to, err_to, keep) = match err {
         Stderr::Capture => (Stdio::piped(), Stdio::piped(), None),
         Stderr::Discard => (Stdio::piped(), Stdio::null(), None),
+        Stderr::Files(out, err) => (out.into(), err.into(), None),
         Stderr::Hold(file) => (Stdio::piped(), file.into(), None),
         Stderr::Only(keep) => (Stdio::null(), Stdio::piped(), Some(keep)),
+        Stderr::Tail(keep) => (Stdio::piped(), Stdio::piped(), Some(keep)),
     };
     cmd.stdout(out_to).stderr(err_to);
     if until.group {
@@ -295,7 +405,11 @@ fn spawn_and_wait(cmd: &mut Command, until: &Until<'_>, err: Stderr) -> Result<O
     let stderr = Pipe::drain(child.stderr.take(), keep);
     let start = Instant::now();
     let before = WAITED.get();
-    let (status, stdout_bytes) = wait(&mut child, &stdout.read, start, until, waiting.as_deref())?;
+    let ended = wait(&mut child, &stdout.read, start, until, waiting.as_deref());
+    if ended.as_ref().is_err_and(anyhow::Error::is::<Left>) {
+        std::thread::spawn(move || child.wait());
+    }
+    let (status, stdout_bytes) = ended?;
     let waited = WAITED.get().saturating_sub(before);
     let left = || {
         let worked = start.elapsed().saturating_sub(waited);
@@ -335,20 +449,15 @@ fn wait(
 ) -> Result<(ExitStatus, Option<std::io::Result<Vec<u8>>>)> {
     let mut stdout_bytes = None;
     let mut poll = Duration::from_millis(1);
-    let (mut waited, mut looked) = (Duration::ZERO, start);
+    let mut meter = Meter::start(start);
     loop {
-        if let Some(status) = child.try_wait()? {
-            end_group(child, until)?;
+        if let Some(status) = ended(child, until)? {
             return Ok((status, stdout_bytes));
         }
-        let since = std::mem::replace(&mut looked, Instant::now());
-        let allowed = until.limit.waits.saturating_sub(waited);
-        if !allowed.is_zero() && waiting.is_some_and(Path::exists) {
-            let more = looked.saturating_duration_since(since).min(allowed);
-            waited = waited.saturating_add(more);
-            WAITED.set(WAITED.get().saturating_add(more));
+        if until.leave.is_some_and(|leave| leave()) {
+            return Err(Left.into());
         }
-        let elapsed = start.elapsed().saturating_sub(waited);
+        let elapsed = meter.worked(until.limit, waiting);
         if let Some(over) = until.over(elapsed) {
             end(child, until)?;
             return Err(over);
@@ -366,11 +475,16 @@ fn wait(
     }
 }
 
-fn end_group(child: &Child, until: &Until<'_>) -> Result<()> {
+fn ended(child: &mut Child, until: &Until<'_>) -> Result<Option<ExitStatus>> {
     if !until.group {
-        return Ok(());
+        return Ok(child.try_wait()?);
     }
-    group::kill(Pid::from_child(child), || Ok(true)).map_err(|err| unended(&err))
+    let first = Pid::from_child(child);
+    if !group::has_ended(first).map_err(|err| unended(&err))? {
+        return Ok(None);
+    }
+    let status = group::end_own(first, || Ok(child.try_wait()?));
+    status.map(Some).map_err(|err| unended(&err))
 }
 
 fn unended(err: &anyhow::Error) -> anyhow::Error {
@@ -378,24 +492,23 @@ fn unended(err: &anyhow::Error) -> anyhow::Error {
 }
 
 fn end(child: &mut Child, until: &Until<'_>) -> Result<()> {
-    let group = Pid::from_child(child);
+    let first = Pid::from_child(child);
     if until.group && until.grace {
-        group::ask_to_stop(group);
-        drop(crate::lockfile::wait_within(group::STOP_GRACE, || {
-            let ended = child.try_wait()?;
-            Ok::<_, anyhow::Error>(ended.filter(|_| group::is_gone(group).unwrap_or(false)))
-        }));
+        group::wind_down(first).map_err(|err| unended(&err))?;
     }
-    let reaped = || {
+    let collect = || {
+        if group::has_ended(first)? {
+            return Ok(child.try_wait()?);
+        }
         drop(child.kill());
-        Ok(child.try_wait()?.is_some())
+        Ok(None)
     };
-    if until.group {
-        group::kill(group, reaped)
+    let ended = if until.group {
+        group::end_own(first, collect)
     } else {
-        group::reap(group, reaped)
-    }
-    .map_err(|err| unended(&err))
+        group::reap(first, collect)
+    };
+    ended.map(drop).map_err(|err| unended(&err))
 }
 
 pub fn path_eq_or_inside(candidate: &Path, root: &Path) -> bool {

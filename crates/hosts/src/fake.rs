@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod forward;
+pub use crate::host_calls;
+
 fn now_ts() -> i64 {
     i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())).unwrap_or(0)
 }
@@ -51,6 +54,7 @@ pub struct FakeState {
     pub fail_create_issue: BTreeSet<String>,
     pub fail_issue_title: Option<String>,
     pub fail_list_prs: bool,
+    pub fail_list_issues: bool,
     pub fail_edit_issue: BTreeSet<u64>,
     pub fail_update_pr: BTreeSet<u64>,
     pub busy_update_pr: u32,
@@ -72,6 +76,7 @@ pub struct FakeState {
     pub fail_commit_status: bool,
     pub fail_merge: Option<String>,
     pub pr_checks_calls: usize,
+    pub fail_pr_checks: bool,
     pub list_prs_limit: Option<usize>,
     pub fail_create_pr: bool,
     pub fail_comment_lists: bool,
@@ -125,12 +130,15 @@ impl RepoHost for FakeHost {
 
     fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
         self.with_state(|s| {
-            s.issues
+            if s.fail_list_issues {
+                return Err(anyhow!("host unavailable listing issues"));
+            }
+            Ok(s.issues
                 .values()
                 .filter(|i| !open_only || i.state == "open")
                 .cloned()
-                .collect()
-        })
+                .collect())
+        })?
     }
 
     fn get_issue(&self, number: u64) -> Result<HostIssue> {
@@ -348,7 +356,8 @@ impl RepoHost for FakeHost {
                 mergeable: true,
                 draft: false,
                 url: format!("https://fake.local/repo/pulls/{n}"),
-                author: None,
+                author: Some("owner".into()),
+                own_login: true,
                 created_at: now_ts(),
                 updated_at: now_ts(),
                 merged_at: None,
@@ -443,7 +452,7 @@ impl RepoHost for FakeHost {
         self.with_state(|s| {
             s.pr_checks_calls += 1;
             if let Some(runs) = s.check_runs.get(&pr.head_sha) {
-                return evaluate_check_runs(runs, &[]);
+                return evaluate_check_runs(runs);
             }
             s.checks.get(&pr.head_sha).copied().unwrap_or(CheckState::None)
         })
@@ -452,14 +461,17 @@ impl RepoHost for FakeHost {
     fn pr_check_runs(&self, pr: &HostPr) -> Result<Vec<CheckRunInfo>> {
         self.with_state(|s| {
             s.pr_checks_calls += 1;
+            if s.fail_pr_checks {
+                return Err(anyhow!("host unavailable reading the checks of PR #{}", pr.number));
+            }
             if let Some(runs) = s.check_runs.get(&pr.head_sha) {
-                return runs.clone();
+                return Ok(runs.clone());
             }
             if let Some(runs) = &pr.checks {
-                return runs.clone();
+                return Ok(runs.clone());
             }
-            drover_runs(s.checks.get(&pr.head_sha).copied())
-        })
+            Ok(drover_runs(s.checks.get(&pr.head_sha).copied()))
+        })?
     }
 
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, _description: &str) -> Result<()> {
@@ -507,18 +519,22 @@ impl RepoHost for FakeHost {
             Some(format!("PR #{pr_number} is not open (state=merged)"))
         })?;
         if let Some(reason) = meanwhile {
-            return Err(MergeRefused { reason, refresh: false }.into());
+            return Err(MergeRefused::new(reason, false).into());
         }
         if let Some(reason) = self.with_state(|s| s.refuse_merge.clone())? {
-            return Err(MergeRefused { reason, refresh: false }.into());
+            return Err(MergeRefused::new(reason, false).into());
         }
         if let Some(reason) = self.with_state(|s| s.stale_merge.clone())? {
-            return Err(MergeRefused { reason, refresh: true }.into());
+            return Err(MergeRefused::new(reason, true).into());
         }
         if let Some(err) = self.with_state(|s| s.fail_merge.clone())? {
             return Err(anyhow!("{err}"));
         }
         self.with_state(|s| {
+            if let (Some(origin), Some(commit)) = (&s.origin, s.merge_commits.get(&pr_number)) {
+                let base = origin.join("refs/heads").join(&target.base);
+                std::fs::write(base, format!("{commit}\n"))?;
+            }
             if let Some(pr) = s.prs.get_mut(&pr_number).filter(|_| !s.merge_shows_late) {
                 pr.state = "merged".into();
                 if let Some(base) = s.merge_lands_on.clone() {

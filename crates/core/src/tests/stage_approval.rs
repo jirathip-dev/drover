@@ -3,10 +3,10 @@ use crate::config::RepoConfig;
 use crate::drive::WorktreeManager;
 use crate::host::RepoHost;
 use crate::model::IssueStage;
+use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::Result;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,24 +15,13 @@ struct DirWorktree {
 }
 
 impl WorktreeManager for DirWorktree {
-    fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(self.dir.clone())
-    }
+    crate::folders!(self, _ => self.dir.clone());
 
-    fn run_checks(&self, _cwd: &Path, _check_cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
-
-    fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
-        Ok(self.dir.clone())
-    }
+    crate::checks_pass!();
 }
 
-fn tmpdir(name: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("drv-approval-{}-{name}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+fn tmpdir(name: &str) -> Result<ScratchDir> {
+    Ok(ScratchDir::new(&format!("approval-{name}"))?)
 }
 
 fn roles(items: &[&str]) -> Vec<String> {
@@ -108,6 +97,28 @@ fn architect_runs_before_design_when_listed_first_and_waits_for_approval_with_mo
     let reports = answer_stage(&svc, n, "architect", "Approve and continue")?;
     assert!(acted(&reports, "spawned design lane"), "{reports:?}");
     assert!(last_prompt(&lanes, "design")?.contains("Plan: a board module."));
+    Ok(())
+}
+
+#[test]
+fn bug_197_the_approval_ask_shows_no_secret_and_the_impl_lane_gets_the_whole_notes() -> Result<()> {
+    let dir = tmpdir("secret")?;
+    let (svc, lanes, n) = queued_board(&dir, &["design", "impl", "rev"])?;
+    svc.drive_now(Some("demo"), "test")?;
+    let notes = format!(
+        "Design: a grid.\nLog in with {}.",
+        concat!("ghp_", "1234567890abcdef1234")
+    );
+    finish(&lanes, &format!("drv-demo-{n}-design"), &notes)?;
+    svc.drive_now(Some("demo"), "test")?;
+    let ask = stage_ask(&svc, n, "design")?.question;
+    assert!(
+        ask.contains("Design: a grid.") && ask.contains("`drover held 1`"),
+        "{ask}"
+    );
+    assert!(!ask.contains("1234567890"), "the ask shows the secret");
+    answer_stage(&svc, n, "design", "1")?;
+    assert!(last_prompt(&lanes, "impl")?.contains(&notes));
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
@@ -143,7 +154,6 @@ fn feedback_reruns_the_stage_with_it_and_approval_then_starts_impl() -> Result<(
     assert!(impl_prompt.contains("Design: list on phones."), "{impl_prompt}");
     assert!(!impl_prompt.contains("Owner feedback"), "{impl_prompt}");
     assert!(!entry(&svc, n)?.workflow.notes.contains_key("design-feedback"));
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 

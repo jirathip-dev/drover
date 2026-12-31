@@ -1,15 +1,30 @@
+mod allowed_hosts;
+mod auto_answer;
 pub mod backup;
 mod bundle;
 pub mod cloud;
+mod heavy;
 pub mod labels;
+pub mod lane_names;
+mod names;
 pub mod outbound;
+mod playbook;
+pub mod ratchet;
+mod remote;
+pub mod resolve;
 pub mod rounds;
 pub mod runners;
+mod token;
 
+pub use crate::config::auto_answer::AutoAnswer;
 pub use crate::config::backup::BackupConfig;
 pub use crate::config::bundle::BundleConfig;
 use crate::config::cloud::CloudConfig;
+pub use crate::config::names::{scrub_names, OutsideMask, PRIVATE_NAMES_ENV};
+pub use crate::config::playbook::Playbook;
+pub use crate::config::remote::RemoteHostConfig;
 use crate::config::runners::{RunnerConfig, RunnerName};
+use crate::config::token::read_private_file;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -184,16 +199,6 @@ impl WebhookConfig {
     }
 }
 
-fn read_private_file(key: &str, file: &Path) -> Result<String> {
-    let path = expand_tilde(file);
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("reading {key} {}", path.display()))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("{key} {} is empty", path.display()));
-    }
-    Ok(trimmed.to_string())
-}
-
 pub fn parse_without_values<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     toml::from_str(raw).map_err(|err| {
         let said = err.message();
@@ -278,23 +283,6 @@ impl Default for ScheduledJobConfig {
     }
 }
 
-/// A ratchet job issue's playbook. `perf`: its PR's baseline is the `ratchet` check part's row (`NO_BASELINE` without one). `refactor`: behaviour kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Playbook {
-    Perf,
-    Refactor,
-}
-
-impl Playbook {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Perf => "perf",
-            Self::Refactor => "refactor",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_state_db")]
@@ -305,6 +293,9 @@ pub struct Config {
     pub shed_socket: PathBuf,
     #[serde(default = "default_bind")]
     pub bind: String,
+    /// Host names `drover serve` answers to besides `localhost` and IP addresses, such as a reverse proxy's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
     /// Heavy build slots shared by every `heavy = true` repo: building impl/fix lanes and check runs of heavy repos past this many wait with `heavy build slot busy` (default: 2; `0` pauses heavy builds, as `max_heavy = 0` always did). Read through [`Config::heavy_cap`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_heavy_in_flight: Option<usize>,
@@ -589,41 +580,6 @@ impl PushConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemoteHostConfig {
-    /// Explicit host check names that must pass before merging on host-CI repos (GitHub/Azure).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_checks: Vec<String>,
-    /// Extra repo-relative CI/policy paths that require owner approval before merging on host-CI repos.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub protected_ci_paths: Vec<String>,
-    /// Authors whose PRs Drover may adopt on remote hosts (in addition to repo slug owner and agent).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trusted_authors: Vec<String>,
-    /// Have Drover leak-scan, push, and open PRs after impl/fix lanes finish (default: true on GitHub/Azure, false on Anvil/Forgejo).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drover_push: Option<bool>,
-    /// Seconds to cache remote host GET/GraphQL reads before revalidating with `ETag` (default: 15).
-    #[serde(default = "default_poll_ttl_secs")]
-    pub poll_ttl_secs: u64,
-    /// Per-request HTTP timeout in seconds when talking to this repo's host (default: 15).
-    #[serde(default = "default_host_timeout_secs")]
-    pub host_timeout_secs: u64,
-}
-
-impl Default for RemoteHostConfig {
-    fn default() -> Self {
-        Self {
-            required_checks: Vec::new(),
-            protected_ci_paths: Vec::new(),
-            trusted_authors: Vec::new(),
-            drover_push: None,
-            poll_ttl_secs: default_poll_ttl_secs(),
-            host_timeout_secs: default_host_timeout_secs(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub provider: ProviderKind,
     /// Repo name on Anvil, or `owner/repo` on GitHub / Forgejo.
@@ -649,9 +605,9 @@ pub struct RepoConfig {
     /// Command that resolves and stages conflicted generated files when Drover merges `integration` into a PR. Unset sends every conflict to a fix lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolve_cmd: Option<String>,
-    /// Seconds one `resolve_cmd` run may take before it counts as failed (default: 300).
-    #[serde(default = "default_resolve_timeout_secs")]
-    pub resolve_timeout_secs: u64,
+    /// Time limit and files of `resolve_cmd` (flattened into `[repo.<name>]`).
+    #[serde(flatten, default)]
+    pub rebuild: resolve::RebuildConfig,
     /// Where this repo's PR check runs, first choice first: `local`, `runners` or a `[check_runner.<name>]`. Empty is `["local"]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_runners: Vec<RunnerName>,
@@ -736,12 +692,6 @@ pub struct RepoConfig {
     /// Max scheduled job lanes running at once for this repo (default: 1). Due jobs past the cap wait their turn.
     #[serde(default = "default_max_job_lanes")]
     pub max_job_lanes: usize,
-    /// The most one ratchet measure run may take, in minutes (a metric's `budget_secs` is capped by it).
-    #[serde(default = "default_ratchet_measure_max_minutes")]
-    pub ratchet_measure_max_minutes: u64,
-    /// The most all of one PR check's ratchet measure runs may take together, in minutes; past it the part fails.
-    #[serde(default = "default_ratchet_check_max_minutes")]
-    pub ratchet_check_max_minutes: u64,
     /// Default ACP agent for impl/fix lanes (e.g. `claude`, `codex`, or `antigravity-acp`).
     #[serde(default = "default_agent")]
     pub agent: String,
@@ -763,6 +713,9 @@ pub struct RepoConfig {
     /// Names that must never appear in this repo's public output (client and employer names). Given to check runs and lanes as `$DROVER_PRIVATE_NAMES` (one per line), scrubbed from stored check and lane logs, never shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_names: Vec<String>,
+    /// Files on this host with more of these names, one per line. Read each time the names are needed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_names_files: Vec<PathBuf>,
     /// Extra variables for this repo's check runs and lanes (`[repo.<name>.env]`). Never shown.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -775,7 +728,7 @@ pub struct RepoConfig {
     /// Extra draft PR authors eligible for automatic adoption on first `impl` spawn (in addition to the repo slug owner and configured `agent`). Unset uses the default known-agent list; `[]` disables extra draft authors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_adopt_draft_authors: Option<Vec<String>>,
-    /// Remote host CI, quarantine, push, and polling settings (flattened into `[repo.<name>]`).
+    /// Remote host CI, quarantine, push, polling and build machine settings (flattened into `[repo.<name>]`).
     #[serde(flatten, default)]
     pub remote: RemoteHostConfig,
     /// Issue bundling settings (flattened into `[repo.<name>]`).
@@ -784,6 +737,9 @@ pub struct RepoConfig {
     /// Review and fix round settings (flattened into `[repo.<name>]`).
     #[serde(flatten, default)]
     pub rounds: rounds::RoundsConfig,
+    /// How long the ratchet part of a check may measure (flattened into `[repo.<name>]`).
+    #[serde(flatten, default)]
+    pub ratchet: ratchet::RatchetLimits,
 }
 
 impl Default for RepoConfig {
@@ -798,7 +754,7 @@ impl Default for RepoConfig {
             integration: default_integration(),
             check_cmd: None,
             resolve_cmd: None,
-            resolve_timeout_secs: default_resolve_timeout_secs(),
+            rebuild: resolve::RebuildConfig::default(),
             check_runners: Vec::new(),
             max_in_flight: default_cap(),
             max_rounds: rounds::default_max_rounds(),
@@ -830,8 +786,6 @@ impl Default for RepoConfig {
             ci_flaky_retries: default_flaky_retries(),
             job: BTreeMap::new(),
             max_job_lanes: default_max_job_lanes(),
-            ratchet_measure_max_minutes: default_ratchet_measure_max_minutes(),
-            ratchet_check_max_minutes: default_ratchet_check_max_minutes(),
             agent: default_agent(),
             model: None,
             effort: None,
@@ -840,6 +794,7 @@ impl Default for RepoConfig {
             review_model: None,
             review_effort: None,
             private_names: Vec::new(),
+            private_names_files: Vec::new(),
             env: BTreeMap::new(),
             mcp: Vec::new(),
             hook_secret: None,
@@ -847,16 +802,9 @@ impl Default for RepoConfig {
             remote: RemoteHostConfig::default(),
             bundle: BundleConfig::default(),
             rounds: rounds::RoundsConfig::default(),
+            ratchet: ratchet::RatchetLimits::default(),
         }
     }
-}
-
-fn default_poll_ttl_secs() -> u64 {
-    15
-}
-
-fn default_host_timeout_secs() -> u64 {
-    15
 }
 
 impl RepoConfig {
@@ -954,55 +902,6 @@ impl RepoConfig {
             }
         }
     }
-
-    #[must_use]
-    pub fn private_names_env(&self) -> String {
-        self.private_names
-            .iter()
-            .map(|n| n.trim())
-            .filter(|n| !n.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[must_use]
-    pub fn lane_env(&self) -> BTreeMap<String, String> {
-        let mut env = self.env.clone();
-        let names = self.private_names_env();
-        if !names.is_empty() {
-            env.insert(PRIVATE_NAMES_ENV.to_string(), names);
-        }
-        env
-    }
-
-    #[must_use]
-    pub fn scrub(&self, text: &str) -> String {
-        scrub_names(text, &self.private_names)
-    }
-
-    #[must_use]
-    pub fn holds_private_name(&self, text: &str) -> bool {
-        let text = text.to_lowercase();
-        let edge = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
-        self.private_names
-            .iter()
-            .map(|n| n.trim().to_lowercase())
-            .filter(|n| !n.is_empty())
-            .any(|name| {
-                text.match_indices(&name).any(|(at, hit)| {
-                    let (before, rest) = text.split_at(at);
-                    let after = rest.strip_prefix(hit).unwrap_or_default();
-                    edge(before.chars().next_back()) && edge(after.chars().next())
-                })
-            })
-    }
-
-    pub(crate) fn load_token(&self) -> Result<Option<String>> {
-        self.token_file
-            .as_deref()
-            .map(|file| read_private_file("token_file", file))
-            .transpose()
-    }
 }
 
 impl Default for Config {
@@ -1012,6 +911,7 @@ impl Default for Config {
             work_dir: default_work_dir(),
             shed_socket: default_shed_socket(),
             bind: default_bind(),
+            allowed_hosts: Vec::new(),
             max_heavy_in_flight: None,
             heavy_commands: false,
             heavy_shells: Vec::new(),
@@ -1057,8 +957,9 @@ impl Config {
         let raw = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
         let parsed: Self = parse_without_values(&raw).with_context(|| format!("parsing config {}", path.display()))?;
         let mut cfg = parsed.checked()?;
+        let path = std::path::absolute(path)?;
+        crate::heavy::commands::share_turns(&mut cfg, &path);
         if cfg.heavy_commands {
-            let path = std::path::absolute(path)?;
             crate::heavy::commands::configure(&mut cfg, Some(&path));
         }
         Ok(cfg)
@@ -1080,12 +981,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.heavy_commands && !self.state_db.is_absolute() {
-            return Err(anyhow!("heavy_commands requires an absolute state_db"));
-        }
-        if let Some(shell) = self.heavy_shells.iter().find(|s| !s.is_absolute()) {
-            return Err(anyhow!("heavy_shells needs absolute paths, not `{}`", shell.display()));
-        }
+        heavy::validate(self)?;
         if self.mirror_watch_timeout_secs == 0 {
             return Err(anyhow!("mirror_watch_timeout_secs must be greater than 0"));
         }
@@ -1098,6 +994,9 @@ impl Config {
         self.push.apns.validate()?;
         crate::config::runners::validate(self)?;
         crate::config::cloud::validate(self)?;
+        allowed_hosts::validate(&self.allowed_hosts)?;
+        lane_names::validate(self.repo.keys())?;
+        names::validate(self)?;
         let mut seen_job_lanes: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, r) in &self.repo {
             for m in &r.mirror {
@@ -1119,12 +1018,8 @@ impl Config {
             if r.batch_max == Some(0) {
                 anyhow::bail!("repo.{name}.batch_max must be at least 1 (1 or unset turns batching off)");
             }
-            if r.resolve_cmd.as_ref().is_some_and(|cmd| cmd.trim().is_empty()) {
-                anyhow::bail!("repo.{name}.resolve_cmd is empty; remove it to send conflicts to a fix lane");
-            }
-            if r.resolve_timeout_secs == 0 {
-                anyhow::bail!("repo.{name}.resolve_timeout_secs must be greater than 0");
-            }
+            resolve::validate(name, r)?;
+            auto_answer::validate(name, r)?;
             validate_repo_jobs(name, r, &mut seen_job_lanes)?;
         }
         if let Some(r) = &self.ui_sync_repo {
@@ -1154,12 +1049,10 @@ impl Config {
     /// Change the config file at `path`, or a new one, while no other Drover process can write it.
     pub fn edit(path: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
         let _guard = crate::config_file::lock(path)?;
-        let mut cfg = if path.exists() {
-            Self::load(path)?
-        } else {
-            Self::default()
-        };
+        let old = path.exists().then(|| Self::load(path)).transpose()?;
+        let mut cfg = old.unwrap_or_default();
         change(&mut cfg);
+        cfg.validate()?;
         crate::config_file::write(path, &toml::to_string_pretty(&cfg)?)
     }
 
@@ -1172,12 +1065,6 @@ impl Config {
 
     pub fn repo(&self, name: &str) -> Result<&RepoConfig> {
         self.repo.get(name).ok_or_else(|| anyhow!("unknown repo `{name}`"))
-    }
-
-    pub fn scrub_all(&self, text: &str) -> String {
-        let mut names: Vec<String> = self.repo.values().flat_map(|r| r.private_names.clone()).collect();
-        names.sort_by_key(|n| std::cmp::Reverse(n.trim().len()));
-        scrub_names(text, &names)
     }
 
     pub fn stuck_lane_limit(&self, repo: &str) -> Option<i64> {
@@ -1279,34 +1166,6 @@ fn validate_repo_jobs<'a>(
     Ok(())
 }
 
-pub const PRIVATE_NAMES_ENV: &str = "DROVER_PRIVATE_NAMES";
-
-#[must_use]
-pub fn scrub_names(text: &str, names: &[String]) -> String {
-    let mut out = text.to_string();
-    for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-        out = replace_ascii_ci(&out, name, "***");
-    }
-    out
-}
-
-fn replace_ascii_ci(hay: &str, needle: &str, with: &str) -> String {
-    let (lower_hay, lower_needle) = (hay.to_ascii_lowercase(), needle.to_ascii_lowercase());
-    let mut out = String::with_capacity(hay.len());
-    let mut last = 0;
-    for (idx, m) in lower_hay.match_indices(&lower_needle) {
-        if let Some(kept) = hay.get(last..idx) {
-            out.push_str(kept);
-        }
-        out.push_str(with);
-        last = idx + m.len();
-    }
-    if let Some(rest) = hay.get(last..) {
-        out.push_str(rest);
-    }
-    out
-}
-
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
@@ -1353,14 +1212,6 @@ fn default_main() -> String {
 
 fn default_cap() -> usize {
     4
-}
-
-fn default_ratchet_measure_max_minutes() -> u64 {
-    30
-}
-
-fn default_ratchet_check_max_minutes() -> u64 {
-    60
 }
 
 fn default_max_job_lanes() -> usize {
@@ -1469,10 +1320,6 @@ fn default_drive_lock_wait_ms() -> u64 {
     30_000
 }
 
-fn default_resolve_timeout_secs() -> u64 {
-    300
-}
-
 fn default_job_kind() -> String {
     "command".into()
 }
@@ -1493,3 +1340,6 @@ impl ScheduledJobConfig {
 fn default_flaky_retries() -> u32 {
     1
 }
+
+#[cfg(test)]
+mod tests;

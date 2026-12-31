@@ -1,8 +1,11 @@
 use super::*;
 use crate::lockfile::wait_within;
-use crate::shed::{is_reapable_terminal, ShedRunner};
-use anyhow::ensure;
+use crate::shed::{is_reapable_terminal, LaneRunner, ShedRunner};
+use crate::test_support::{drover_labels, logs, reply, seed_terminal, turn};
+use anyhow::{anyhow, ensure, Context};
 use serde_json::json;
+use shed_client::fake::Server;
+use shed_client::proto::EventKind;
 use std::process::Stdio;
 
 const ROOT: i32 = 100;
@@ -120,6 +123,136 @@ fn bug_328_only_real_work_beside_the_file_watcher_holds_a_finished_lane() -> Res
         let lane = ShedRunner::map_terminal_among(term, &table(&rows.concat()));
         assert_eq!((lane.is_live(), lane.background), (held, held), "{case}");
         assert_eq!(lane.state, if held { "running" } else { "done" }, "{case}");
+    }
+    Ok(())
+}
+
+fn listed(server: &Server, term: &TerminalInfo, events: Vec<EventKind>) -> Result<(String, bool)> {
+    server.with(|w| {
+        let seen = w.terminal("drv-plush-50-fix").map_err(|e| anyhow!("{e}"))?;
+        (seen.flow, seen.labels) = (term.flow.clone(), term.labels.clone());
+        (seen.reported, seen.session) = (term.reported.clone(), term.session.clone());
+        anyhow::Ok(())
+    })?;
+    logs(server, events);
+    let lanes = ShedRunner::beside(server).list_lanes(None)?;
+    let lane = lanes.first().context("a lane")?;
+    Ok((lane.state.clone(), lane.background))
+}
+
+#[test]
+fn issue_506_what_a_finished_turn_left_counts_the_same_under_the_title_of_an_open_call() -> Result<()> {
+    let server = Server::start()?;
+    seed_terminal(&server, "drv-plush-50-fix", drover_labels())?;
+    let expired = crate::db::Store::now_ts() - LIMIT_SECS;
+    let child =
+        |pid: i32, ppid: i32, command: &str| json!({"pid": pid, "ppid": ppid, "elapsed_s": 180, "command": command});
+    let docs_mcp = json!([child(401, 400, "node docs-mcp"), child(400, 102, "npm exec docs-mcp")]);
+    let tests = json!([child(301, 300, "cargo nextest run"), child(300, 102, TESTS)]);
+    let none = json!([]);
+    for (role, ended, children, state) in [
+        ("review", recent(), &tests, "done"),
+        ("review", recent(), &none, "done"),
+        ("fix", recent(), &tests, "running"),
+        ("fix", recent(), &none, "running"),
+        ("fix", expired, &tests, "done"),
+        ("fix", expired, &none, "done"),
+        ("fix", recent(), &docs_mcp, "done"),
+    ] {
+        let mut term = lane(role, "running", ended, "Run the tests", &docs(), ROOT)?;
+        let reported = term.reported.as_mut().context("a report")?;
+        reported.children = serde_json::from_value(children.clone())?;
+        let seen = listed(&server, &term, vec![turn(), reply("VERDICT: PASS", "end_turn")])?;
+        assert_eq!(seen, (state.into(), state == "running"), "{role} {ended} {children}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_506_a_lane_that_went_on_after_its_turn_still_works() -> Result<()> {
+    let server = Server::start()?;
+    seed_terminal(&server, "drv-plush-50-fix", drover_labels())?;
+    let call = |id: &str, status: &str| -> Result<EventKind> {
+        let call = json!({"event": "tool_call", "id": id, "title": "Run", "status": status});
+        Ok(serde_json::from_value(call)?)
+    };
+    let text: EventKind = serde_json::from_value(json!({"event": "text", "text": "more"}))?;
+    let (one, two, end) = (
+        call("c1", "pending")?,
+        call("c2", "pending")?,
+        reply("VERDICT: PASS", "end_turn"),
+    );
+    let term = lane("review", "running", recent(), "Run the tests", &json!([]), ROOT)?;
+    for (events, state) in [
+        (vec![turn(), one.clone(), end.clone()], "done"),
+        (vec![turn(), one.clone(), end.clone(), one.clone()], "done"),
+        (
+            vec![end.clone(), call("from before these events", "completed")?],
+            "done",
+        ),
+        (vec![end.clone(), call("from before these events", "failed")?], "done"),
+        (vec![turn(), one.clone(), end.clone(), two], "running"),
+        (vec![turn(), one.clone(), end.clone(), text], "running"),
+        (vec![turn(), one, end.clone(), turn()], "running"),
+        (Vec::new(), "running"),
+    ] {
+        let case = format!("{events:?}");
+        assert_eq!(listed(&server, &term, events)?, (state.into(), false), "{case}");
+    }
+    let mut first = term.clone();
+    first.session = None;
+    assert_eq!(
+        listed(&server, &first, vec![turn(), end])?.0,
+        "running",
+        "the first turn"
+    );
+    Ok(())
+}
+
+#[test]
+fn issue_506_a_long_transcript_and_a_second_prompt_are_read_to_their_start() -> Result<()> {
+    let server = Server::start()?;
+    seed_terminal(&server, "drv-plush-50-fix", drover_labels())?;
+    let term = lane("review", "running", recent(), "Run the tests", &json!([]), ROOT)?;
+    let call = |status: &str| -> Result<EventKind> {
+        let call = json!({"event": "tool_call", "id": "hangs", "title": "Run", "status": status});
+        Ok(serde_json::from_value(call)?)
+    };
+    let text: EventKind = serde_json::from_value(json!({"event": "text", "text": "more"}))?;
+    let (hangs, verdict, end) = (call("pending")?, vec![text; 60], reply("VERDICT: PASS", "end_turn"));
+    let first = [vec![turn(), hangs.clone()], verdict.clone()].concat();
+    let nudged = [first.clone(), vec![turn(), end.clone()]].concat();
+    for (case, start, late, state) in [
+        ("a late update", &first, vec![end.clone(), call("in_progress")?], "done"),
+        (
+            "many late updates",
+            &first,
+            [vec![end.clone()], vec![call("in_progress")?; 60]].concat(),
+            "done",
+        ),
+        (
+            "a call that is nowhere",
+            &verdict,
+            vec![end.clone(), hangs.clone()],
+            "running",
+        ),
+        (
+            "two prompts, one reply",
+            &vec![turn(), turn(), hangs.clone()],
+            vec![end.clone()],
+            "running",
+        ),
+        (
+            "two prompts, two replies",
+            &vec![turn(), turn(), hangs],
+            vec![end.clone(); 2],
+            "done",
+        ),
+        ("a nudge after a long turn", &nudged, Vec::new(), "running"),
+        ("both replies after a nudge", &nudged, vec![end], "done"),
+    ] {
+        let events = [start.clone(), late].concat();
+        assert_eq!(listed(&server, &term, events)?.0, state, "{case}");
     }
     Ok(())
 }

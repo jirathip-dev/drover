@@ -12,7 +12,7 @@ pub mod model;
 pub mod time;
 
 use anyhow::Result;
-use drover_laws::merge::MayMerge;
+pub use drover_laws::merge::MayMerge;
 use model::{
     CheckRunInfo, CheckState, HistoryBundle, HostComment, HostConfig, HostIssue, HostPr, ImportSummary, PendingMerge,
     ProviderKind,
@@ -20,8 +20,8 @@ use model::{
 use serde_json::Value;
 
 pub use cache::{invalidate_shared_cache, HostCache};
-pub use http::is_temporary;
-pub use model::{evaluate_check_runs, evaluate_drover_check_runs};
+pub use http::{is_temporary, may_have_arrived};
+pub use model::{evaluate_check_runs, evaluate_drover_check_runs, evaluate_required_checks};
 pub use time::{civil_date, days_from_civil, format_utc_timestamp, parse_rfc3339, parse_timestamp};
 
 pub trait RepoHost: Send + Sync {
@@ -259,6 +259,21 @@ mod tests {
             let error = host.merge_pr(&target, &grant).err().context("the merge was believed")?;
             assert_eq!(error.is::<MergeDeferred>(), open, "{detail}: {error:#}");
             assert_eq!(error.is::<MergeRefused>(), !open, "{detail}: {error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bug_361_anvil_says_when_a_pr_has_nothing_to_merge() -> Result<()> {
+        let (target, grant) = merge_of(7, &"b".repeat(40))?;
+        for (detail, empty) in [
+            ("squashing `drover/issue-12` into staging: no changes to squash", true),
+            ("required check drover/checks failed", false),
+        ] {
+            let (base, _) = serve(move |_| (400, json!({ "error": detail }).to_string()))?;
+            let refused = host_at(ProviderKind::Anvil, base)?.merge_pr(&target, &grant).err();
+            let refused = refused.as_ref().and_then(|e| e.downcast_ref::<MergeRefused>());
+            assert_eq!(refused.map(|r| r.empty), Some(empty), "{detail}");
         }
         Ok(())
     }

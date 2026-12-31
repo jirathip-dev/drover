@@ -7,25 +7,17 @@ use drover_core::pets::fixtures::{pet_zip, png};
 use drover_core::pets::MAX_PET_FILE_BYTES;
 use drover_core::DroverService;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tower::ServiceExt;
 
 struct Site {
-    home: PathBuf,
+    home: drover_core::ScratchDir,
     app: Router,
-}
-
-impl Drop for Site {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.home));
-    }
 }
 
 impl Site {
     fn new(label: &str) -> Result<Self> {
-        let home = std::env::temp_dir().join(format!("drover-pets-api-{label}-{}", std::process::id()));
-        std::fs::create_dir(&home)?;
+        let home = drover_core::ScratchDir::new(&format!("pets-api-{label}"))?;
         let svc = DroverService::open(Config {
             state_db: home.join("drover.db"),
             ..Config::default()

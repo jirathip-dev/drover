@@ -1,9 +1,10 @@
 use super::checks::{HeadWatch, Reservation, Watch, LOOK_EVERY};
+use super::LaneCtx;
 use crate::config::runners::{RunnerName, MAX_RUNNING};
 use crate::config::RepoConfig;
 use crate::lockfile::{self, LockGuard};
 use crate::model::RunningCheck;
-use crate::process::running;
+use crate::process::{go_on, running, Stopped};
 use anyhow::{anyhow, ensure, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -121,18 +122,26 @@ impl Slot {
         self.claims().into_iter().flatten().flatten().collect()
     }
 
-    fn look_back(&self, work_dir: &Path) {
-        let known = match running::end_leftovers(work_dir) {
-            Ok(left) => Leftovers {
-                everywhere: None,
-                repos: left.unsettled,
-            },
-            Err(err) => Leftovers {
-                everywhere: Some(format!("{err:#}")),
-                ..Leftovers::default()
-            },
+    /// Looks for what a Drover that is gone, or a check that could not be ended, left running under `work_dir`. It takes back each check whose note is `wanted` and ends the others. It looks each time and needs no free slot or lease.
+    pub fn look_back(&self, work_dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<running::Taken> {
+        let (known, taken) = match running::end_leftovers(work_dir, wanted) {
+            Ok(left) => (
+                Leftovers {
+                    everywhere: None,
+                    repos: left.unsettled,
+                },
+                left.taken,
+            ),
+            Err(err) => (
+                Leftovers {
+                    everywhere: Some(format!("{err:#}")),
+                    ..Leftovers::default()
+                },
+                Vec::new(),
+            ),
         };
         *self.leftovers.lock().unwrap_or_else(PoisonError::into_inner) = known;
+        taken
     }
 
     fn unsettled(&self, repo: &str) -> Option<String> {
@@ -146,11 +155,8 @@ impl Slot {
         every.or_else(|| Some(cfg.scrub(&self.unsettled(repo)?)))
     }
 
-    /// Counts the running checks. With a `served` work folder it first ends what a Drover that is gone, or a check that could not be ended, left running there. It looks each time and needs no free slot or lease.
-    pub fn accounted(&self, heavy: &mut crate::heavy::HeavySlots, served: Option<&Path>) -> Result<Vec<Reservation>> {
-        if let Some(work_dir) = served {
-            self.look_back(work_dir);
-        }
+    /// Counts the running checks.
+    pub fn accounted(&self, heavy: &mut crate::heavy::HeavySlots) -> Result<Vec<Reservation>> {
         let active = self.current()?;
         for claim in &active {
             claim.account(heavy);
@@ -164,7 +170,7 @@ impl Slot {
 
     pub fn claim(self: &Arc<Self>, claim: Reservation, slots: usize) -> Result<Claimed> {
         let mut local = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        ensure!(!self.stopping(), "check worker shutting down");
+        ensure!(!self.stopping(), Stopped);
         for place in (0..slots).map(|n| (claim.runner, n)) {
             if local.contains_key(&place) {
                 continue;
@@ -204,6 +210,16 @@ impl Slot {
             .unwrap_or_else(PoisonError::into_inner)
             .get(repo)
             .copied()
+    }
+}
+
+impl LaneCtx<'_> {
+    pub(super) fn stopping(&self) -> bool {
+        self.slots.as_ref().is_some_and(|slots| slots.stopping())
+    }
+
+    pub(super) fn go_on(&self) -> Result<()> {
+        go_on(Some(&|| self.stopping()))
     }
 }
 

@@ -1,4 +1,5 @@
 use super::Store;
+use crate::records::mirror::{mirror_address, MirrorPush, OpenPush, StartedPush, FAILED, PUSHED, STARTED};
 use crate::records::outbound::SameTree;
 use anyhow::{ensure, Result};
 use rusqlite::{params, OptionalExtension};
@@ -56,9 +57,9 @@ impl Store {
             .query_row(
                 "SELECT kind='mirror-pushed',json_extract(data,'$.sha'),coalesce(json_extract(data,'$.leak_check'),0),ts
              FROM events WHERE repo=?1 AND kind IN ('mirror-pushed','mirror-drift')
-             AND json_extract(data,'$.remote_url')=?2 AND json_extract(data,'$.branch')=?3
+             AND json_extract(data,'$.remote_url') IN (?2,?4) AND json_extract(data,'$.branch')=?3
              ORDER BY seq DESC LIMIT 1",
-                params![tip.repo, tip.remote, tip.branch],
+                params![tip.repo, tip.remote, tip.branch, mirror_address(tip.remote)],
                 |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, i64>(3)?)),
             )
             .optional()?;
@@ -66,6 +67,89 @@ impl Store {
         Ok(row.and_then(|(pushed, sha, scanned, ts)| {
             (pushed && ts >= fresh && (scanned || !tip.require_scan)).then_some(sha)
         }))
+    }
+
+    /// The last push of `branch` to `remote` when no answer to it is known.
+    pub fn open_mirror_push(&self, repo: &str, remote: &str, branch: &str) -> Result<Option<OpenPush>> {
+        self.unanswered_push(repo, remote, branch, "")
+    }
+
+    fn unanswered_push(&self, repo: &str, remote: &str, branch: &str, again: &str) -> Result<Option<OpenPush>> {
+        let open = self
+            .conn
+            .prepare_cached(
+                "WITH pushes AS (
+                   SELECT seq, ts, kind, json_extract(data, '$.sha') AS sha, json_extract(data, '$.landed') AS landed,
+                     coalesce(json_extract(data, '$.seen_on_remote'), 0) AS seen,
+                     json_extract(data, '$.started') AS started
+                   FROM events
+                   WHERE repo = ?1 AND kind IN (?4, ?5, ?6)
+                     AND json_extract(data, '$.remote_url') IN (?2, ?7) AND json_extract(data, '$.branch') = ?3),
+                 last AS (SELECT seq, sha, ts FROM pushes WHERE kind = ?4 ORDER BY seq DESC LIMIT 1)
+                 SELECT seq, coalesce(sha, ''), ts,
+                   EXISTS (SELECT 1 FROM pushes given WHERE given.started = last.seq AND given.landed IS NOT NULL)
+                 FROM last WHERE NOT EXISTS (
+                   SELECT 1 FROM pushes answer WHERE answer.started = last.seq AND answer.landed IS NULL
+                     AND NOT (answer.seen AND answer.sha = ?8))",
+            )?
+            .query_row(
+                params![
+                    repo,
+                    remote,
+                    branch,
+                    STARTED,
+                    PUSHED,
+                    FAILED,
+                    mirror_address(remote),
+                    again
+                ],
+                |r| {
+                    Ok(OpenPush {
+                        seq: r.get(0)?,
+                        sha: r.get(1)?,
+                        at: r.get(2)?,
+                        given_up: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(open)
+    }
+
+    /// Records the start of `push`. Returns `None` and records nothing while an earlier one of that branch may still run. Seeing the same commit on the mirror does not end that wait, because it may have been there before.
+    pub fn begin_mirror_push<'a>(
+        &self,
+        push: &MirrorPush<'a>,
+        actor: &str,
+        now: i64,
+    ) -> Result<Option<StartedPush<'a>>> {
+        self.in_immediate_tx(|s| {
+            let open = s.unanswered_push(push.repo, push.remote, push.branch, push.sha)?;
+            if open.is_some_and(|open| open.may_run(now)) {
+                return Ok(None);
+            }
+            let started = s.append_event(push.repo, None, STARTED, actor, &push.unsent())?;
+            Ok(Some(StartedPush {
+                push: *push,
+                seq: started.seq,
+            }))
+        })
+    }
+
+    /// Records that the commit of the `open` push is on the mirror. Returns `false` when another push was answered or began since.
+    pub fn mirror_push_seen(&self, push: &MirrorPush<'_>, open: &OpenPush, actor: &str) -> Result<bool> {
+        self.in_immediate_tx(|s| {
+            let last = s.open_mirror_push(push.repo, push.remote, push.branch)?;
+            if last.is_none_or(|last| last.seq != open.seq) {
+                return Ok(false);
+            }
+            let started = StartedPush {
+                push: *push,
+                seq: open.seq,
+            };
+            s.append_event(push.repo, None, PUSHED, actor, &started.seen())?;
+            Ok(true)
+        })
     }
 
     pub fn outbound_deferred(&self, repo: &str, now: i64) -> Result<bool> {
@@ -264,5 +348,79 @@ impl Store {
             ensure!(n == 1, "unrecognized Linux run");
             d.event(db, "done", Some(id), Some(passed), Some(url))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::records::mirror::PushReason;
+
+    const REMOTE: &str = "https://bot:hunter2@git.example.com/o/r.git?token=hunter2";
+    const SSH: &str = "git@git.example.com:o/r.git";
+
+    fn old_event(db: &Store, kind: &str, more: &str) -> Result<()> {
+        let data = format!(r#"{{"remote_url":"{REMOTE}","branch":"main","sha":"abc"{more}}}"#);
+        db.conn.execute(
+            "INSERT INTO events (ts, repo, kind, actor, data) VALUES (1000, 'demo', ?1, 'daemon', ?2)",
+            params![kind, data],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn events_from_before_the_reasons_show_no_text_and_still_match_their_address_only() -> Result<()> {
+        let db = Store::open_memory()?;
+        let failures = |remote| db.mirror_failures("demo", remote, "main").map(|f| f.len());
+        let open = |remote| Ok::<_, anyhow::Error>(db.open_mirror_push("demo", remote, "main")?.is_some());
+        let tip = |remote| {
+            let tip = MirrorTip {
+                repo: "demo",
+                remote,
+                branch: "main",
+                require_scan: false,
+            };
+            db.last_mirror_tip(&tip, 1000)
+        };
+        old_event(&db, STARTED, "")?;
+        assert!(open(REMOTE)? && !open(SSH)?);
+        old_event(
+            &db,
+            FAILED,
+            r#","error":"git push -- https://bot:hunter2'x@git.example.com/o/r.git/info/refs?t=hunter2 failed: Authentication failed""#,
+        )?;
+        assert_eq!((failures(REMOTE)?, failures(SSH)?), (1, 0));
+        old_event(&db, PUSHED, "")?;
+        assert_eq!(
+            (failures(REMOTE)?, tip(REMOTE)?, tip(SSH)?),
+            (0, Some("abc".into()), None)
+        );
+        let drift = json!({ "remote_url": REMOTE, "branch": "main", "sha": "abc" });
+        let new = db.append_event("demo", None, "mirror-drift", "daemon", &drift)?;
+        assert_eq!(tip(REMOTE)?, None);
+
+        let mut shown = db.events_of_kinds("demo", &[STARTED, FAILED, PUSHED])?;
+        shown.extend(db.recent_events(None, 9)?);
+        shown.push(new);
+        assert_eq!(shown.len(), 8);
+        for event in shown {
+            assert!(!event.data.to_string().contains("hunter2"), "{}", event.data);
+            assert_eq!(
+                event.data.get("remote_url"),
+                Some(&json!("https://git.example.com/o/r.git"))
+            );
+            assert_eq!(event.data.get("error"), None);
+            let reason = (event.kind == FAILED).then(|| json!(PushReason::LoginRefused));
+            assert_eq!(event.data.get("reason"), reason.as_ref());
+        }
+        let kept: String = db
+            .conn
+            .query_row("SELECT data FROM events WHERE kind = ?1", [FAILED], |r| r.get(0))?;
+        assert!(kept.contains("Authentication failed"), "a stored event does not change");
+        let stored: String = db
+            .conn
+            .query_row("SELECT data FROM events ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))?;
+        assert!(!stored.contains("hunter2"), "{stored}");
+        Ok(())
     }
 }

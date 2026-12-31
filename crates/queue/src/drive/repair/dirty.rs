@@ -1,28 +1,33 @@
 use super::{idle, unowned, FlowAction, HostPr, IssueStage, Path, QueueEntry};
-use crate::db::ExpectedPrState;
+use crate::db::{ExpectedPrState, FixAttempt};
 use crate::drive::{lane_push, prepare_verified_checkout, CheckoutSpec, DriveReport, LaneCtx, Store, WorktreeManager};
 use crate::flow::{fix_or_escalate, IssueFacts};
 use crate::git::git_with_auth;
-use crate::model::{name_files, PARK_OPTION, RETRY_MERGE_OPTION};
+use crate::model::rounds::{PUBLISH, RECOVER};
+use crate::model::{name_files, EventRecord, PARK_OPTION, RETRY_MERGE_OPTION};
+use crate::worktree::manager::{Deferred, RepoWide};
 use crate::worktree::{
-    broken_checkout, edited_files, is_dirty, merge_parent, pending_operation, shared_changed_files, unpublished_branch,
-    unpushed_commit_times, unpushed_commits,
+    broken_checkout, edited_files, is_dirty, merge_parent, pending_operation, shared_changed_files, unpublished_beyond,
+    unpublished_branch, unpushed_commit_times, unpushed_commits,
 };
 use anyhow::{anyhow, ensure, Result};
 use std::path::PathBuf;
 
 pub(in crate::drive) const WAIT: &str = "update blocked by local edits";
-pub(in crate::drive) const RECOVER: &str = "Resume the interrupted fix in place.";
-pub(in crate::drive) const PUBLISH: &str = "Publish the unpushed commits in place.";
 const PUBLISH_ATTEMPTS: usize = 3;
 const UNPUBLISHED: &str = "local commits are not on the published head";
 
+fn began_with(attempt: &FixAttempt) -> Option<&EventRecord> {
+    let before = attempt.events.get(2);
+    before.filter(|e| matches!(e.kind.as_str(), "update-conflict" | "conflict-resumed"))
+}
+
 fn history(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr) -> Result<()> {
-    let events = ctx.store.with(|s| {
+    let attempt = ctx.store.with(|s| {
         ensure!(!s.has_open_ask(&entry.repo, entry.issue)?, "owner answer pending");
         s.conflict_attempt(entry)
     })?;
-    let [end, start, ..] = events.as_slice() else {
+    let [end, start, ..] = attempt.events.as_slice() else {
         anyhow::bail!("missing fix history")
     };
     let round = start.data.get("round").and_then(serde_json::Value::as_u64);
@@ -41,9 +46,7 @@ fn history(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr) -> Result<()> {
     );
     let recorded = start.data.get("head_sha").and_then(serde_json::Value::as_str);
     let prior = entry.workflow.notes.get(crate::model::notes::LAST_FAILURE_HEAD_NOTE);
-    let conflict = events
-        .get(2)
-        .filter(|e| matches!(e.kind.as_str(), "update-conflict" | "conflict-resumed"));
+    let conflict = began_with(&attempt);
     ensure!(
         recorded.map_or_else(
             || entry.failed_heads.contains(&pr.head_sha)
@@ -135,13 +138,16 @@ fn absent(cwd: &Path) -> bool {
 }
 
 fn unrecorded_merge(ctx: &LaneCtx<'_>, entry: &QueueEntry) -> Result<()> {
-    let events = ctx.store.with(|s| s.conflict_attempt(entry))?;
-    let recovery = events.iter().find(|e| e.kind == "spawn-fix").is_some_and(|e| {
-        e.data
-            .get("reason")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|reason| reason.starts_with(RECOVER))
-    });
+    let attempt = ctx.store.with(|s| s.conflict_attempt(entry))?;
+    if attempt.events.first().is_some_and(|e| e.kind == "conflict-resumed") {
+        return Ok(());
+    }
+    let in_place = |reason: &str| reason.starts_with(RECOVER);
+    let last = attempt.events.iter().find(|e| e.kind == "spawn-fix");
+    let recovery = last
+        .and_then(|e| e.data.get("reason").and_then(serde_json::Value::as_str))
+        .is_some_and(in_place)
+        && (attempt.reason.as_deref().is_none_or(in_place) || began_with(&attempt).is_none());
     ensure!(
         !recovery,
         "the in-place recovery lane left a merge (MERGE_HEAD) that Drover cannot verify; finish or abort it by hand, keeping the edits"
@@ -215,7 +221,13 @@ fn unpublished(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr, cwd: &Path) -
 
 fn publish(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> Result<FlowAction> {
     let entry = &facts.entry;
-    unpublished(ctx, entry, pr, cwd).map_err(|err| anyhow!("{UNPUBLISHED} ({err})"))?;
+    unpublished(ctx, entry, pr, cwd).map_err(|err| {
+        if err.is::<RepoWide>() {
+            err
+        } else {
+            anyhow!("{UNPUBLISHED} ({err})")
+        }
+    })?;
     let tried = ctx
         .store
         .with(|s| s.fix_attempts(&entry.repo, entry.issue, &pr.head_sha, PUBLISH))?;
@@ -248,12 +260,18 @@ fn uses_published_head(action: &FlowAction) -> bool {
     needs_checkout(action) || matches!(action, FlowAction::Merge { .. })
 }
 
-fn stranded(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> bool {
-    !absent(cwd)
-        && facts.entry.workflow.pending_merge.is_none()
-        && matches!(inspect(ctx, &facts.entry, cwd), Ok(Some(false)))
-        && unpushed_commits(ctx.cfg, cwd, &pr.head_branch).unwrap_or(false)
-        && unpublished(ctx, &facts.entry, pr, cwd).is_ok()
+fn stranded(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> Result<bool> {
+    if absent(cwd)
+        || facts.entry.workflow.pending_merge.is_some()
+        || !matches!(inspect(ctx, &facts.entry, cwd), Ok(Some(false)))
+        || !unpushed_commits(ctx.cfg, cwd, &pr.head_branch).unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    match unpublished(ctx, &facts.entry, pr, cwd) {
+        Err(err) if err.is::<RepoWide>() => Err(err),
+        found => Ok(found.is_ok()),
+    }
 }
 
 pub(in crate::drive) fn route(
@@ -261,34 +279,44 @@ pub(in crate::drive) fn route(
     worktrees: &dyn WorktreeManager,
     facts: &IssueFacts,
     action: FlowAction,
-) -> FlowAction {
-    let Some(pr) = facts.pr.as_ref() else { return action };
+) -> Result<FlowAction> {
+    let Some(pr) = facts.pr.as_ref() else {
+        return Ok(action);
+    };
     let resets = matches!(action, FlowAction::Update { .. } | FlowAction::SpawnFix { .. });
     if !resets && !uses_published_head(&action) {
-        return action;
+        return Ok(action);
     }
     let Some(cwd) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, facts.entry.issue) else {
-        return action;
+        return Ok(action);
     };
-    let wait = |err: anyhow::Error| FlowAction::Wait {
-        reason: format!(
-            "{WAIT} on PR #{} at {}: {err}. Inspect git status and preserve the edits before retrying.",
-            pr.number, pr.head_sha
-        ),
+    let wait = |err: anyhow::Error| -> Result<FlowAction> {
+        if err.is::<RepoWide>() {
+            return Err(err);
+        }
+        let reason = if err.is::<Deferred>() {
+            err.to_string()
+        } else {
+            format!(
+                "{WAIT} on PR #{} at {}: {err}. Inspect git status and preserve the edits before retrying.",
+                pr.number, pr.head_sha
+            )
+        };
+        Ok(FlowAction::Wait { reason })
     };
     if !resets {
-        return if stranded(ctx, facts, pr, &cwd) {
-            publish(ctx, facts, pr, &cwd).unwrap_or_else(wait)
+        return if stranded(ctx, facts, pr, &cwd)? {
+            publish(ctx, facts, pr, &cwd).or_else(wait)
         } else {
-            action
+            Ok(action)
         };
     }
     if absent(&cwd) {
-        return missing(ctx, &cwd, &pr.head_branch).map_or_else(wait, |()| action);
+        return missing(ctx, &cwd, &pr.head_branch).map_or_else(wait, |()| Ok(action));
     }
     match inspect(ctx, &facts.entry, &cwd) {
-        Ok(None) => return action,
-        Ok(Some(false)) => return clean(ctx, facts, pr, &cwd, action).unwrap_or_else(wait),
+        Ok(None) => return Ok(action),
+        Ok(Some(false)) => return clean(ctx, facts, pr, &cwd, action).or_else(wait),
         Ok(Some(true)) => {
             if let Err(err) = verify(ctx, &facts.entry, pr, &cwd) {
                 return wait(err);
@@ -305,16 +333,16 @@ pub(in crate::drive) fn route(
         format!(" Check overlapping files for conflicts: {}.", files.join(", "))
     };
     let reason = format!("{RECOVER} Inspect git status and both staged and unstaged diffs, including untracked files. Preserve all existing edits. Resolve the prior findings and integrate {base} safely.{overlap} Never reset, stash, overwrite or discard work. Stop if ownership or HEAD changes or any edit is unclear.");
-    fix_or_escalate(
+    Ok(fix_or_escalate(
         facts,
         pr,
         reason,
         "has unfinished edits and needs an integration update",
-    )
+    ))
 }
 
 fn resumed_merge_ended(ctx: &LaneCtx<'_>, entry: &QueueEntry) -> Result<bool> {
-    let events = ctx.store.with(|s| s.conflict_attempt(entry))?;
+    let events = ctx.store.with(|s| s.conflict_attempt(entry))?.events;
     let [end, start, conflict] = events.as_slice() else {
         return Ok(false);
     };
@@ -404,6 +432,32 @@ pub(in crate::drive) fn settled(
     Ok(())
 }
 
+pub(in crate::drive) fn all_published(
+    ctx: &LaneCtx<'_>,
+    worktrees: &dyn WorktreeManager,
+    entry: &QueueEntry,
+    pr: &HostPr,
+) -> Result<()> {
+    let Some(cwd) = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue) else {
+        return Ok(());
+    };
+    let local = format!("refs/heads/{}", pr.head_branch);
+    let ahead = |dir: &Path, refs: &[&str]| unpublished_beyond(ctx.cfg, dir, refs, &pr.head_sha);
+    if absent(&cwd) {
+        let repo = cwd.with_file_name("repo.git");
+        ensure!(!repo.join("HEAD").exists() || !ahead(&repo, &[&local])?, UNPUBLISHED);
+        return Ok(());
+    }
+    ensure!(
+        matches!(state(ctx, &cwd)?, State::Plain),
+        "pending merge or broken checkout"
+    );
+    unowned(entry, ctx.lanes, &cwd)?;
+    ensure!(!ahead(&cwd, &["HEAD", &local])?, UNPUBLISHED);
+    ensure!(!is_dirty(ctx.cfg, &cwd)?, "uncommitted local edits");
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "dispatch guard threads lane context, worktrees, entry, expected PR, branch, spec, PR, reason, actor and report"
@@ -448,6 +502,7 @@ pub(in crate::drive) fn fix_checkout(
     };
     match checked {
         Ok(cwd) => Ok(Some(cwd)),
+        Err(err) if err.is::<RepoWide>() => Err(err),
         Err(err) => {
             entry.waiting = Some(format!("refused fix: {err}"));
             entry.updated_at = Store::now_ts();

@@ -5,11 +5,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_drover");
 
 #[test]
 fn a_managed_lane_cannot_read_or_answer_an_intake_ask() -> Result<()> {
-    let dir = std::env::temp_dir()
-        .canonicalize()?
-        .join(format!("drover-intake-cli-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir(&dir)?;
+    let root = drover_core::scratch::ScratchDir::new("cli-intake")?;
+    let dir = root.canonicalize()?;
     let config = format!(
         "state_db=\"{}\"\n[repo.app]\nprovider=\"anvil\"\nslug=\"app\"\n",
         dir.join("state.db").display()
@@ -53,6 +50,19 @@ fn a_managed_lane_cannot_read_or_answer_an_intake_ask() -> Result<()> {
     assert!(!refused.status.success());
     assert!(String::from_utf8(refused.stderr)?.contains("only the owner"));
     assert!(run(false, &["asks", "answer", "q1", "Copy"])?.status.success());
-    std::fs::remove_dir_all(&dir)?;
+
+    let counts = [
+        "asks",
+        "new",
+        "app",
+        "--kind",
+        "lower-counts",
+        "--question",
+        "may they go?",
+    ];
+    assert!(run(false, &counts)?.status.success());
+    let refused = run(true, &["asks", "answer", "q2", "approve"])?;
+    assert!(!refused.status.success() && String::from_utf8(refused.stderr)?.contains("only the owner"));
+    assert!(run(false, &["asks", "answer", "q2", "approve"])?.status.success());
     Ok(())
 }

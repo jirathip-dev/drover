@@ -1,13 +1,19 @@
+mod agent_key;
+mod checked;
 mod claim;
 pub mod events;
+mod failed;
+mod in_flight;
 mod lane;
 mod machines;
-mod merge;
+pub mod merge;
 pub mod notes;
 mod remote_check;
 pub mod report;
 pub mod rounds;
+mod spike;
 pub mod stage;
+pub mod stop;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -17,7 +23,7 @@ use std::sync::Arc;
 
 pub const PARK_OPTION: &str = "Park issue";
 pub const PARK_FOR_INSPECTION_OPTION: &str = "Park issue for owner inspection";
-pub(crate) const PARK_ANSWERS: [&str; 3] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION];
+pub(crate) const PARK_ANSWERS: [&str; 4] = ["Park", PARK_OPTION, PARK_FOR_INSPECTION_OPTION, merge::KEEP_EMPTY_PR];
 pub const ONE_MORE_ROUND_OPTION: &str = "Give one more fix round";
 pub const REBASE_ROUND_OPTION: &str = "Rebase in another fix round";
 pub const ROUND_GRANT_ANSWERS: [&str; 2] = [ONE_MORE_ROUND_OPTION, REBASE_ROUND_OPTION];
@@ -26,9 +32,8 @@ pub const REQUEST_REVISIONS_OPTION: &str = "Request revisions";
 pub const ROUND_GRANT_PHRASES: [&str; 2] = ["more fix round", "another fix round"];
 pub const RETRY_MERGE_OPTION: &str = "Retry after fixing the checkout";
 pub const RETRY_IMPL_OPTION: &str = "Retry impl lane";
-pub const RETRY_STUCK_MERGE_OPTION: &str = "Retry the merge";
-pub const MERGE_ASK_KIND: &str = "merge-stuck";
 pub const RETRY_BODY_OPTION: &str = "Try the PR body again";
+pub const RETRY_CHECK_OPTION: &str = "Run the check again";
 pub const BODY_ASK_KIND: &str = "pr-body-stuck";
 pub(crate) const ADOPT_PR_OPTION_PREFIX: &str = "Adopt PR #";
 pub const START_FRESH_PR_OPTION: &str = "Start fresh (new branch)";
@@ -214,25 +219,21 @@ impl IssueStage {
     }
 }
 
-pub use lane::LaneInfo;
+pub use agent_key::AgentKeyInfo;
+pub use checked::{FailedInput, HostErrors};
+pub use failed::{Failed, FailedCheck};
+pub use in_flight::{InFlight, CAP_WAIT};
+pub use lane::{LaneError, LaneInfo, LaneStep};
 pub use machines::{CheckRun, CheckSlots, Place, RunningCheck, RunsOn, SlotNeed};
-pub use merge::{MergeRetry, MergeTurn};
+pub use merge::{MergeRetry, MergeTurn, MERGE_ASK_KIND, RETRY_STUCK_MERGE_OPTION};
 pub use remote_check::{RemotePass, RunnerSkip};
+pub use spike::{SpikeDecision, SpikeState, SpikeTarget, SPIKE_DROP_OPTION, SPIKE_PROMOTE_OPTION};
+pub use stop::{CloudUnclosed, LaneStop, StopReason};
 
 pub use drover_hosts::model::{
     is_forbidden_head_branch, CheckRunInfo, CheckState, HistoryBundle, HistoryComment, HistoryIssue, HistoryPr,
     HostComment, HostIssue, HostPr, ImportSummary, PendingMerge, ProviderKind,
 };
-
-/// A cloud lane that Drover tried to close and still tracks.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudUnclosed {
-    /// Why the last try failed.
-    pub note: String,
-    /// Drover ended the lane in the middle of its work, so its commits are not a finished result.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stopped: bool,
-}
 
 pub const DEFAULT_CLAIM_TTL_SECS: u64 = 14_400;
 
@@ -386,29 +387,6 @@ impl QueueEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FailedInput {
-    pub pr: u64,
-    pub head: String,
-    pub branch: String,
-    pub base: String,
-    pub body_digest: String,
-    #[serde(default)]
-    pub retried_unchanged: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub refused: Vec<String>,
-}
-
-impl FailedInput {
-    pub fn matches(&self, pr: &HostPr) -> bool {
-        self.pr == pr.number && self.head == pr.head_sha && self.branch == pr.head_branch && self.base == pr.base_branch
-    }
-
-    pub fn tried(&self, digest: &str, fingerprint: &str) -> bool {
-        self.body_digest == digest || self.refused.iter().any(|f| f == fingerprint)
-    }
-}
-
 /// An interrupted lane may need several drive ticks before it can start again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StallRetry {
@@ -431,6 +409,9 @@ pub struct WorkflowState {
     pub checked_input: Option<FailedInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_check: Option<FailedCheck>,
+    /// Host errors in a row that kept the check of one PR head from a result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_errors: Option<HostErrors>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_gate: Option<BodyGate>,
     /// Check runners that could not finish this head's check, each left out until its time.
@@ -467,6 +448,10 @@ pub struct WorkflowState {
     /// Failed tries to merge the current PR head, and when the next one is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_retry: Option<MergeRetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_pr: Option<merge::EmptyPr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_branch: Option<merge::LeftBranch>,
     /// Place in the order of merges: later places wait while this PR can still land.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_turn: Option<MergeTurn>,
@@ -510,17 +495,15 @@ pub struct WorkflowState {
     /// Set while Shed has not confirmed that a cloud lane's commits came back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_unclosed: Option<CloudUnclosed>,
+    /// Set from the decision to close the lane until it is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopping: Option<LaneStop>,
     /// Consecutive times a lower-position fast-path PR consumed a heavy slot or check pass ahead of this waiting item (anti-starvation counter, drover#144). Reset to 0 once this item advances.
     #[serde(default, skip_serializing_if = "is_default")]
     pub heavy_bypasses: u32,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FailedCheck {
-    pub pr: u64,
-    pub gates: Vec<String>,
-    pub fix_rounds: u32,
-    round_counted: bool,
+    /// The steps that keep a lane or a check of this issue from starting, each until it works again.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub lane_errors: BTreeMap<LaneStep, LaneError>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,24 +578,6 @@ impl WorkflowState {
         });
     }
 
-    pub fn merge_landed(&mut self) {
-        self.pending_merge = None;
-        self.merge_retry = None;
-        self.merge_turn = None;
-        self.heavy_bypasses = 0;
-    }
-
-    pub fn record_failed_check(&mut self, pr: u64, round: u32, gates: &[String]) {
-        let mut failed = self.failed_check.take().filter(|f| f.pr == pr).unwrap_or_default();
-        failed.pr = pr;
-        failed.gates = gates.to_vec();
-        if round > 0 && !failed.round_counted {
-            failed.fix_rounds = failed.fix_rounds.saturating_add(1);
-            failed.round_counted = true;
-        }
-        self.failed_check = Some(failed);
-    }
-
     pub fn body_gate_for(&mut self, pr: u64) -> &mut BodyGate {
         let kept = self.body_gate.take().filter(|g| g.pr == pr);
         self.body_gate.insert(kept.unwrap_or(BodyGate {
@@ -624,84 +589,6 @@ impl WorkflowState {
     pub fn failed_own_check(&self, pr: &HostPr) -> bool {
         self.failed_input.as_ref().is_some_and(|f| f.matches(pr))
     }
-
-    pub fn lane_started(&mut self, cloud: bool) {
-        self.stall_retry = None;
-        self.cloud_lane = cloud;
-        self.cloud_tried |= cloud;
-        self.cloud_late &= !cloud;
-        self.cloud_unclosed = None;
-    }
-
-    pub fn clear_impl_retry(&mut self) {
-        self.impl_attempts = 0;
-        self.impl_retry_after = None;
-        self.impl_started_at = None;
-    }
-}
-
-pub const SPIKE_PROMOTE_OPTION: &str = "Promote";
-pub const SPIKE_DROP_OPTION: &str = "Drop";
-
-/// The owner's answer to a finished spike's promote-or-drop ask.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SpikeDecision {
-    Promote,
-    Drop,
-}
-
-impl SpikeDecision {
-    #[must_use]
-    pub fn from_answer(answer: &str) -> Option<Self> {
-        let a = answer.trim().to_ascii_lowercase();
-        if a.starts_with("promote") {
-            Some(Self::Promote)
-        } else if a.starts_with("drop") {
-            Some(Self::Drop)
-        } else {
-            None
-        }
-    }
-}
-
-/// Progress of one spike: its time box, branch, findings note and the owner's decision.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpikeState {
-    /// Wall-clock seconds the spike lane may run before it is told to wrap up.
-    pub timebox_secs: u64,
-    /// The prototype branch, `wip/spike-<slug>`.
-    pub branch: String,
-    /// When the spike lane was spawned (unix seconds).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<i64>,
-    /// When the time-is-up prompt was sent to the lane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wrapup_at: Option<i64>,
-    /// The `## Spike findings` note posted on the issue; set once the spike lane is over.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub findings: Option<String>,
-    /// File names of the mockups drover copied from the spike's worktree, served with its promote-or-drop ask.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<String>,
-    /// The prototype branch's last pushed commit when the note was written.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-    /// The owner's promote-or-drop answer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision: Option<SpikeDecision>,
-    /// Issues a promote filed so far in the spike's own repo, so a retried promote never files one twice.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub filed: Vec<u64>,
-    /// Issues a promote filed in other attached repos, as `<repo>#<number>`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub filed_elsewhere: Vec<String>,
-    /// `findings` is only what was left of the lane's note: its start is missing.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cut_off: bool,
-    /// Posting `findings` on the issue failed, so all or part of it is only here.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unposted: bool,
 }
 
 /// This `head` leaves batches alone; `failed` names the batch whose red check it caused.
@@ -873,15 +760,6 @@ pub struct LandHold {
     pub since: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentKeyInfo {
-    pub name: String,
-    pub created_at: i64,
-    pub revoked_at: Option<i64>,
-    /// The key can list and read over MCP and is refused by every tool that changes something.
-    pub read_only: bool,
-}
-
 /// An open PR on a repo's host not currently tracked by any active `queue_items` row (e.g. a draft or ready PR opened by T3, Claude, Codex, or by hand).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalPrInfo {
@@ -907,10 +785,8 @@ pub struct RepoStatus {
     pub integration: String,
     pub paused: bool,
     pub auto_recovery: bool,
-    pub recovery_active: bool,
-    pub in_flight: usize,
-    pub effective_cap: usize,
-    pub configured_cap: usize,
+    #[serde(flatten)]
+    pub limit: InFlight,
     pub queued: usize,
     pub open_asks: usize,
     pub web_url: String,

@@ -1,18 +1,25 @@
-use crate::model::LaneInfo;
+pub use crate::model::{AccountInfo, LaneInfo};
 use crate::shed::lane_tmp::LaneTmp;
-use crate::shed::{ShedRunner, Transcript, OWNER_LABEL_KEY, OWNER_LABEL_VAL};
+use crate::shed::{
+    FakeLaneRunner, LaneRunner, ShedRunner, SpawnSpec, StillOpen, Transcript, OWNER_LABEL_KEY, OWNER_LABEL_VAL,
+};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use shed_client::fake::{Server, World};
 use shed_client::proto::flow::{Flow, Life};
 use shed_client::proto::{
-    AcpSession, EventKind, Logged, MatchParams, Matched, Method, ReadParams, ReadResult, Reported, RpcError, RunParams,
+    AcpSession, ErrorCode, EventKind, Logged, MatchParams, Matched, Method, ReadParams, ReadResult, Reported, RpcError,
+    RunParams,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+mod fakes;
+mod limits;
+pub use limits::ShedWithLimits;
 
 pub const LIMIT_TEXT: &str = "You've hit your limit · resets 3pm";
 
@@ -23,6 +30,53 @@ pub const KEPT: &str = "cloud: the cloud lane's commits are kept at refs/shed-cl
 
 pub const NOT_COPIED: &str =
     "cloud: vm-1 stays up until its TTL, its commits could not be copied: reading VM branch failed: network";
+
+pub fn lane_spec(name: &str, role: &str, agent: &str) -> SpawnSpec {
+    SpawnSpec {
+        name: name.into(),
+        repo: "demo".into(),
+        issue: 1,
+        role: role.into(),
+        cwd: "/tmp".into(),
+        agent: agent.into(),
+        model: None,
+        effort: None,
+        account: None,
+        prompt: "go".into(),
+        env: BTreeMap::new(),
+        mcp_servers: Vec::new(),
+    }
+}
+
+/// How `spawn_lane` fails when Shed refuses the account because it is at its limit.
+pub fn account_limit(why: &str) -> anyhow::Error {
+    shed_client::Error::Rpc(RpcError::new(ErrorCode::AccountLimited, why)).into()
+}
+
+/// How `spawn_lane` fails when a first prompt fails with `why` and Shed can't close the lane because of `open`.
+pub fn refused_prompt(why: &'static str, open: &str) -> Result<()> {
+    Err(anyhow!(why).context(StillOpen(open.into())))
+}
+
+/// A fake Shed that runs a hook after each start of a lane. An error of the hook fails the start.
+pub struct AfterStart<'a> {
+    inner: FakeLaneRunner,
+    hook: &'a (dyn Fn() -> Result<()> + Sync),
+}
+
+impl<'a> AfterStart<'a> {
+    pub fn new(inner: FakeLaneRunner, hook: &'a (dyn Fn() -> Result<()> + Sync)) -> Self {
+        Self { inner, hook }
+    }
+}
+
+impl LaneRunner for AfterStart<'_> {
+    crate::lane_calls!(self.inner: list_lanes read_lane close_lane send_lane accounts);
+    fn spawn_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
+        let lane = self.inner.spawn_lane(spec)?;
+        (self.hook)().map(|()| lane)
+    }
+}
 
 pub fn drover_labels() -> BTreeMap<String, String> {
     BTreeMap::from([
@@ -142,7 +196,8 @@ pub fn say(said: &Said, note: &str, since: u64) {
 pub(crate) fn logs(server: &Server, events: Vec<EventKind>) {
     server.handle(Method::Read, move |world, value| {
         let asked: ReadParams = serde_json::from_value(value).unwrap_or_default();
-        let logged = events.iter().filter(|_| asked.events).cloned().zip(1..);
+        let skipped = events.len().saturating_sub(asked.n.unwrap_or(usize::MAX));
+        let logged = events.iter().cloned().zip(1..).skip(skipped).filter(|_| asked.events);
         Ok(json!(ReadResult {
             text: world.screen(&asked.name).to_owned(),
             events: logged.map(|(kind, seq)| Logged { seq, kind }).collect(),

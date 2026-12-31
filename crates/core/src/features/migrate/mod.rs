@@ -1,14 +1,16 @@
 use crate::config::RepoConfig;
-use crate::git::{git_command, git_with_auth};
-use crate::host::{build_host, RepoHost};
+use crate::git::{git_command, git_with_auth, refusal};
+use crate::host::{build_host, without_private_names, RepoHost};
 use crate::model::{HistoryBundle, HistoryComment, HistoryIssue, HistoryPr, ImportSummary, ProviderKind};
 use crate::service::DroverService;
 use crate::worktree::ensure_bare;
 use anyhow::{bail, ensure, Context, Result};
-use drover_leakscan::{scan_commits, scan_labeled_texts, ScanReport};
+use drover_leakscan::ScanReport;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+
+mod scan;
 
 #[derive(Debug, Clone)]
 pub struct MoveOptions {
@@ -164,33 +166,6 @@ fn export_history(host: &dyn RepoHost, slug: &str) -> Result<(HistoryBundle, Vec
     Ok((bundle, gaps))
 }
 
-#[must_use]
-pub(crate) fn scan_history_bundle(bundle: &HistoryBundle, private_names: &[String]) -> ScanReport {
-    let mut pairs: Vec<(String, &str)> = Vec::new();
-    for i in &bundle.issues {
-        pairs.push((format!("issue#{}:title", i.number), i.title.as_str()));
-        pairs.push((format!("issue#{}:body", i.number), i.body.as_str()));
-        pairs.extend(
-            i.labels
-                .iter()
-                .map(|l| (format!("issue#{}:label", i.number), l.as_str())),
-        );
-        for (idx, c) in i.comments.iter().enumerate() {
-            pairs.push((format!("issue#{}:comment#{}", i.number, idx + 1), c.body.as_str()));
-        }
-    }
-    for p in &bundle.prs {
-        pairs.push((format!("pr#{}:title", p.number), p.title.as_str()));
-        pairs.push((format!("pr#{}:body", p.number), p.body.as_str()));
-        pairs.push((format!("pr#{}:branch", p.number), p.head_branch.as_str()));
-        pairs.extend(p.labels.iter().map(|l| (format!("pr#{}:label", p.number), l.as_str())));
-        for (idx, c) in p.comments.iter().enumerate() {
-            pairs.push((format!("pr#{}:comment#{}", p.number, idx + 1), c.body.as_str()));
-        }
-    }
-    scan_labeled_texts(pairs.iter().map(|(loc, text)| (loc.as_str(), *text)), private_names)
-}
-
 pub(crate) fn detect_number_collisions(bundle: &HistoryBundle, target: &dyn RepoHost) -> Result<Vec<u64>> {
     let mut existing = BTreeSet::new();
     for i in target.list_all_issues().context("listing the target's issues")? {
@@ -306,34 +281,16 @@ fn moved_refs(bare: &Path) -> Result<Vec<MovedRef>> {
         .collect())
 }
 
-fn scan_refs(bare: &Path, refs: &[MovedRef], private_names: &[String]) -> Result<ScanReport> {
-    let tags = git_with_auth(
-        &RepoConfig::default(),
-        &["for-each-ref", "--format=%(contents)", "refs/tags"],
-        Some(bare),
-    )?;
-    let names: Vec<&str> = refs.iter().map(|r| r.name.as_str()).collect();
-    let texts = [("branch and tag names", names.join("\n")), ("tag-message", tags)];
-    let mut report = scan_labeled_texts(texts.iter().map(|(at, text)| (*at, text.as_str())), private_names);
-    let tips: BTreeSet<&str> = refs.iter().map(|r| r.sha.as_str()).collect();
-    if !tips.is_empty() {
-        let tips: Vec<&str> = tips.into_iter().collect();
-        report.extend(scan_commits(bare, &tips, private_names)?);
-    }
-    Ok(report)
-}
-
 fn push_refs(bare: &Path, target: &RepoConfig, target_url: &str, refs: &[MovedRef]) -> Result<()> {
     for chunk in refs.chunks(PUSH_CHUNK) {
-        let out = git_command(target)?
+        let out = git_command(target, &["push", target_url])?
             .current_dir(bare)
-            .args(["push", target_url])
             .args(chunk.iter().map(|r| format!("{}:{}", r.sha, r.name)))
             .output()
             .context("pushing branches and tags to the target")?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!("pushing branches and tags failed ({}): {}", out.status, stderr.trim());
+            let said = refusal(&out.stderr);
+            bail!("pushing branches and tags failed ({}): {said}", out.status);
         }
     }
     Ok(())
@@ -428,9 +385,9 @@ impl Move<'_> {
     fn run(self) -> Result<MoveReport> {
         let (bundle, gaps) = export_history(self.source_host, &self.source.slug)?;
         let refs = moved_refs(self.bare)?;
-        let private_names = &self.source.private_names;
-        let mut leak_report = scan_history_bundle(&bundle, private_names);
-        leak_report.extend(scan_refs(self.bare, &refs, private_names).context("the leak scan did not finish")?);
+        let private_names = &self.source.all_private_names()?;
+        let mut leak_report = scan::history_bundle(&bundle, &self.target, private_names);
+        leak_report.extend(scan::refs(self.bare, &refs, private_names).context("the leak scan did not finish")?);
         let collisions = detect_number_collisions(&bundle, self.target_host)?;
         let import_summary = if self.opts.apply {
             Some(self.apply(&bundle, &refs, &leak_report, &collisions)?)
@@ -475,11 +432,11 @@ pub(crate) fn run_move(svc: &DroverService, opts: &MoveOptions) -> Result<MoveRe
         Some(&bare),
     )
     .context("refreshing the source branches before the move")?;
-    let (source_host, target_host) = (svc.host(&opts.repo)?, build_host(&target)?);
+    let target_host = without_private_names(build_host(&target)?.into(), &target);
     Move {
         opts,
         source,
-        source_host: source_host.as_ref(),
+        source_host: svc.host(&opts.repo)?.as_ref(),
         target_host: target_host.as_ref(),
         target,
         bare: &bare,
@@ -575,6 +532,7 @@ mod tests {
         fn refused(&self, why: &str) -> Result<()> {
             let error = self.run().err().map_or_default(|e| format!("{e:#}"));
             assert!(error.contains(why), "{error}");
+            assert!(!error.to_lowercase().contains("secretco"), "{error}");
             assert_eq!(self.target_branches()?, "", "nothing was pushed");
             assert!(self.target.list_issues(false)?.is_empty(), "nothing was imported");
             Ok(())
@@ -692,6 +650,34 @@ mod tests {
             }
         })?;
         rig.refused("private-name in pr#3:label")
+    }
+
+    #[test]
+    fn bug_357_a_private_name_in_any_author_stops_the_move() -> Result<()> {
+        let private = || "jane@secretco.example".to_string();
+        let rig = Rig::new()?;
+        rig.source
+            .with_state(|s| s.issues.values_mut().for_each(|i| i.author = Some(private())))?;
+        rig.refused("private-identity in issue-author (2 found, 1 different)")?;
+
+        let rig = Rig::new()?;
+        rig.source.create_pr("Work", "", "work", "staging")?;
+        rig.source
+            .with_state(|s| s.prs.values_mut().for_each(|p| p.author = Some(private())))?;
+        rig.refused("private-identity in pr-author (1 found, 1 different)")?;
+
+        let rig = Rig::new()?;
+        rig.source.with_state(|s| {
+            let comments = s.issue_comments.values_mut().flatten();
+            comments.for_each(|c| c.author = private());
+        })?;
+        rig.refused("private-identity in comment-author (2 found, 1 different)")?;
+
+        let rig = Rig::new()?;
+        let src = rig.dir.join("src");
+        let tagger = "user.email=jane@secretco.example";
+        git(&src, &["-c", tagger, "tag", "-a", "v1", "-m", "first"])?;
+        rig.refused("private-identity in tag-author (1 found, 1 different)")
     }
 
     #[test]

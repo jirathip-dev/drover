@@ -1,5 +1,8 @@
 use super::report::{HousekeepReport, StopReason};
-use super::{disposable, issue_number, merged, only_ignored, real_dir, registration, relative, Held, Inventory};
+use super::{
+    disposable, elsewhere, issue_number, merged, only_ignored, real_dir, registration, relative, scratch, Held,
+    Inventory,
+};
 use crate::git;
 use crate::shed::HeldWorktree;
 use std::fs;
@@ -17,10 +20,11 @@ pub enum Eviction {
     Budget,
     Job,
     Orphan(u64),
-    Har(u64),
     Subagent,
     Output(PathBuf),
     Merged(Vec<PathBuf>),
+    Elsewhere,
+    Scratch(Option<PathBuf>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +54,7 @@ pub struct Trash {
     dir: Option<PathBuf>,
     taken: usize,
     pub(super) moved: Vec<PathBuf>,
+    pub(super) stayed: Vec<PathBuf>,
     locks: Option<Held>,
 }
 
@@ -60,6 +65,7 @@ impl Trash {
             dir: None,
             taken: 0,
             moved: Vec::new(),
+            stayed: Vec::new(),
             locks: None,
         }
     }
@@ -111,11 +117,6 @@ pub fn sweep_leftovers(root: &Path) {
     }
 }
 
-pub(super) fn har_sibling(wt: &Path) -> Option<PathBuf> {
-    let har = crate::har::default_har_dir(wt);
-    (crate::har::is_issue_worktree_dir(wt) && crate::har::is_verified_issue_har_dir(&har)).then_some(har)
-}
-
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -155,24 +156,33 @@ pub fn outputs(base: &Path, wt: &Path) -> Vec<(u64, Candidate)> {
 }
 
 impl Candidate {
-    fn hold(&self, inventory: &Inventory, now: SystemTime) -> Option<String> {
-        match &self.kind {
+    pub(super) fn hold(&self, inventory: &Inventory, now: SystemTime) -> Option<Verdict> {
+        let why = match &self.kind {
+            Eviction::Elsewhere => return elsewhere::refusal(self, inventory, now),
+            Eviction::Merged(_) => return merged::refusal(self, inventory, now),
+            Eviction::Scratch(_) => return scratch::refusal(self, inventory, now),
             Eviction::Output(profile) => cargo_dirs(profile)
                 .any(|dir| crate::disk::usage::has_recent_mtime(&dir, now, super::IDLE.as_secs()) != Some(false))
                 .then(|| "recent build output".into())
                 .or_else(|| inventory.output_hold(&self.base, &self.path)),
             _ => inventory.hold(&self.base, &self.path),
-        }
+        };
+        why.map(Verdict::Held)
     }
 
-    fn bytes(&self) -> u64 {
+    pub(super) fn bytes(&self) -> u64 {
+        if self.kind == Eviction::Elsewhere {
+            return crate::disk::usage::dir_size_bytes(&self.path.join(elsewhere::DEBUG));
+        }
+        if let Eviction::Scratch(Some(output)) = &self.kind {
+            return crate::disk::usage::dir_size_bytes(output);
+        }
         if let Eviction::Output(profile) = &self.kind {
             return cargo_dirs(profile)
                 .map(|dir| crate::disk::usage::dir_size_bytes(&dir))
                 .sum();
         }
-        let har = har_sibling(&self.path).map_or(0, |har| crate::disk::usage::dir_size_bytes(&har));
-        crate::disk::usage::dir_size_bytes(&self.path).saturating_add(har)
+        crate::disk::usage::dir_size_bytes(&self.path)
     }
 
     /// Move a candidate that belongs to no merged issue aside, under its Cargo locks.
@@ -182,13 +192,10 @@ impl Candidate {
 
     pub(super) fn discard_owned(&self, merged: bool, trash: &mut Trash) -> Verdict {
         match &self.kind {
-            Eviction::Har(_) if !crate::har::is_verified_issue_har_dir(&self.path) => {
-                Verdict::held("unverified capture directory")
-            }
-            Eviction::Har(_) if trash.take(&self.path) => Verdict::Removed,
-            Eviction::Har(_) => Verdict::held(STUCK),
             Eviction::Output(profile) => self.discard_output(profile, merged, trash),
             Eviction::Merged(profiles) => merged::discard(self, profiles, trash),
+            Eviction::Elsewhere => elsewhere::discard(self, trash),
+            Eviction::Scratch(_) => Verdict::held(UNVERIFIED),
             Eviction::Budget | Eviction::Job | Eviction::Orphan(_) | Eviction::Subagent => {
                 self.discard_checkout(merged, trash)
             }
@@ -200,7 +207,6 @@ impl Candidate {
             Ok(locks) => locks,
             Err(why) => return Verdict::held(why),
         };
-        let har = har_sibling(&self.path);
         let moved = trash.slot().filter(|slot| {
             let (from, to) = (self.path.to_string_lossy(), slot.to_string_lossy());
             git::ok(&self.base, &["worktree", "move", &from, &to])
@@ -210,9 +216,6 @@ impl Candidate {
         };
         drop(fs::remove_file(slot.join(".git")));
         crate::worktree::hold::prune_git_worktrees(&self.base);
-        if let Some(har) = har {
-            trash.take(&har);
-        }
         Verdict::Removed
     }
 
@@ -298,10 +301,10 @@ impl Sweep<'_, '_> {
 
     fn record(&mut self, candidate: &Candidate, verdict: &Verdict) {
         match (verdict, &candidate.kind) {
-            (Verdict::Removed, Eviction::Output(profile)) => {
+            (Verdict::Removed, Eviction::Output(profile) | Eviction::Scratch(Some(profile))) => {
                 self.rep.removed_build_output.push(relative(self.root, profile));
             }
-            (_, Eviction::Output(_)) => {}
+            (_, Eviction::Output(_) | Eviction::Scratch(Some(_))) => {}
             (Verdict::Removed, Eviction::Budget | Eviction::Job) => {
                 self.rep.removed_worktrees.push(candidate.path.display().to_string());
             }
@@ -325,8 +328,12 @@ impl Sweep<'_, '_> {
                         planned = planned.saturating_add(candidate.bytes());
                         batch.push(candidate);
                     }
-                    Some(_) if matches!(candidate.kind, Eviction::Output(_)) => {}
-                    Some(why) => self.hold(&candidate.path, why),
+                    Some(Verdict::Held(why))
+                        if !matches!(candidate.kind, Eviction::Output(_) | Eviction::Scratch(Some(_))) =>
+                    {
+                        self.hold(&candidate.path, why);
+                    }
+                    Some(_) => {}
                 }
             }
             if batch.is_empty() {

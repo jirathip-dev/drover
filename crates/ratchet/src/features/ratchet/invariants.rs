@@ -6,7 +6,7 @@ use super::recipe::Lang;
 use super::store::{self, LawApproval};
 use crate::db::{Store, StoreAccess};
 use crate::model::notes::short_digest;
-use crate::model::AskRecord;
+use crate::model::{AskRecord, QueueEntry};
 use crate::service_api::ServiceApi;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -66,6 +66,13 @@ pub struct LawListChange {
     pub diff: String,
 }
 
+impl LawListChange {
+    pub(crate) fn shown(mut self, mask: impl FnOnce(&str) -> String) -> Self {
+        self.diff = mask(&self.diff);
+        self
+    }
+}
+
 pub(crate) fn parse_law_gate(name: &str, path: &str, text: &str) -> Option<LawGate> {
     let val: toml::Value = toml::from_str(text).ok()?;
     let law_tbl = val.get("law")?.as_table()?;
@@ -106,7 +113,7 @@ pub(crate) fn scan_law_gates_dir(root: &Path) -> Result<Vec<LawGate>> {
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let rel = format!("{gates}/{sub_rel}");
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(text) = crate::process::text_of(&path)? {
             if let Some(gate) = parse_law_gate(stem, &rel, &text) {
                 out.push(gate);
             }
@@ -125,7 +132,7 @@ pub(crate) fn law_list_digest(abouts: &[String]) -> String {
         .collect()
 }
 
-fn multiset_diff(base: &[String], head: &[String]) -> (Vec<String>, Vec<String>) {
+pub(super) fn multiset_diff(base: &[String], head: &[String]) -> (Vec<String>, Vec<String>) {
     let mut counts: BTreeMap<&str, isize> = BTreeMap::new();
     for a in base {
         *counts.entry(a.as_str()).or_insert(0) -= 1;
@@ -265,11 +272,11 @@ pub fn scan_invariants(root: &Path, lang: Option<Lang>) -> Result<InvariantRepor
     for (rel, path) in walk_files(root)? {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
         if want_rust && ext == "rs" {
-            if let Ok(src) = std::fs::read_to_string(&path) {
+            if let Some(src) = crate::process::text_of(&path)? {
                 scan_rust_invariants(&rel, &src, &mut kani_proofs, &mut property_tests);
             }
         } else if want_ts && is_ts_ext(ext) {
-            if let Ok(src) = std::fs::read_to_string(&path) {
+            if let Some(src) = crate::process::text_of(&path)? {
                 scan_ts_invariants(&rel, &src, &mut property_tests);
             }
         }
@@ -306,6 +313,9 @@ pub fn handle_check_law_change(
         let question = law_ask_question(part.repo, part.issue, change);
         let options = vec![LAW_APPROVE_OPTION.to_string(), LAW_REJECT_OPTION.to_string()];
         let ask = store.with(|s| {
+            if store::law_approval(s, part.repo, part.issue, &change.head_digest)? != LawApproval::None {
+                return Ok((None, None));
+            }
             if let Some(existing) = store::has_open_law_ask(s, part.repo, part.issue, &change.head_digest)? {
                 return Ok((None, Some(existing)));
             }
@@ -339,12 +349,14 @@ pub fn handle_check_law_change(
     Ok(opened_id.is_some())
 }
 
+/// Why this head may not merge yet: the owner has not approved its `[law]` gate list or its lower counts.
 pub fn merge_law_refusal(store: &Store, repo: &str, issue: u64, head_sha: &str) -> Result<Option<String>> {
+    let lower_counts = || super::lower_counts::merge_refusal(store, repo, issue, head_sha);
     let Some(digest) = store::latest_law_digest_at_head(store, repo, issue, head_sha)? else {
-        return Ok(None);
+        return lower_counts();
     };
     match store::law_approval(store, repo, issue, &digest)? {
-        LawApproval::Approved => Ok(None),
+        LawApproval::Approved => lower_counts(),
         LawApproval::Rejected(note) => Ok(Some(format!(
             "REFUSED OWNER_APPROVE: owner rejected the `[law]` gate list (digest {}): {note}",
             short_digest(&digest)
@@ -401,7 +413,7 @@ fn record_law_ask_decision(
     if approved {
         return Ok(None);
     }
-    let Some(mut entry) = s.queue_get(&ask.repo, issue)? else {
+    let Some(entry) = s.queue_get(&ask.repo, issue)? else {
         return Ok(None);
     };
     let msg = format!(
@@ -409,24 +421,30 @@ fn record_law_ask_decision(
         short_digest(digest),
         ask.id
     );
+    reject_at_head(s, &ask.repo, entry, &msg, "law list rejected by owner", actor)
+}
+
+pub(super) fn reject_at_head(
+    s: &Store,
+    repo: &str,
+    mut entry: QueueEntry,
+    msg: &str,
+    waiting: &str,
+    actor: &str,
+) -> Result<Option<String>> {
     let head = entry.head_sha.clone();
-    crate::model::notes::record_findings(&mut entry, head.as_deref(), &msg);
-    entry.waiting = Some("law list rejected by owner".into());
+    crate::model::notes::record_findings(&mut entry, head.as_deref(), msg);
+    entry.waiting = Some(waiting.into());
     entry.updated_at = Store::now_ts();
     s.queue_save_drive(&entry)?;
     if let Some(ref head_sha) = head {
-        s.append_event(
-            &ask.repo,
-            Some(issue),
-            "checks-fail",
-            actor,
-            &json!({ "pr": entry.pr_number, "head_sha": head_sha, "tail": msg }),
-        )?;
+        let data = json!({ "pr": entry.pr_number, "head_sha": head_sha, "tail": msg });
+        s.append_event(repo, Some(entry.issue), "checks-fail", actor, &data)?;
     }
     Ok(head)
 }
 
-pub fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
+pub(crate) fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
     let (Some(issue), Some(answer), Some(digest)) = (
         ask.issue,
         ask.answer.as_deref().map(str::trim),
@@ -462,15 +480,14 @@ pub fn apply_law_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str)
 }
 
 #[cfg(test)]
+mod ask_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use drover_base::scratch::ScratchDir;
 
-    fn temp_dir(name: &str) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("drv-ratchet-inv-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+    fn temp_dir(name: &str) -> Result<ScratchDir> {
+        Ok(ScratchDir::new(&format!("ratchet-inv-{name}"))?)
     }
 
     #[test]
@@ -538,12 +555,11 @@ fc.assert(fc.property(fc.integer(), (n) => n === n));
             rep.kani_proofs.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
             ["proof_one", "proof_two"]
         );
-        drop(std::fs::remove_dir_all(&dir));
 
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let own = scan_invariants(&repo_root, Some(Lang::Rust))?;
         assert_eq!(own.laws_count, 3, "{own:?}");
-        assert_eq!(own.kani_count, 27, "{own:?}");
+        assert_eq!(own.kani_count, 28, "{own:?}");
         Ok(())
     }
 

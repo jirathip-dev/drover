@@ -1,12 +1,16 @@
-use crate::config::{Config, RepoConfig};
+use crate::config::Config;
+pub use crate::config::RepoConfig;
 use crate::shed::FakeLaneRunner;
 use crate::worktree::resolve::left_at;
 use crate::worktree::{ensure_issue_worktree, is_dirty, merge_parent, update_branch, UpdateOutcome};
 use anyhow::{anyhow, Result};
-use drover_store::test_support::test_git_config;
+use drover_base::scratch::ScratchDir;
+use drover_store::test_support::{shared_fixture, test_git_config};
+pub use drover_store::test_support::{test_git as git, test_git_env as git_env};
 use std::path::{Path, PathBuf};
 
 pub mod disk;
+mod fakes;
 
 pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     use anyhow::Context;
@@ -33,32 +37,6 @@ pub fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(ToString::to_string).collect()
 }
 
-pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    git_env(dir, args, &[])
-}
-
-pub fn git_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
-    let out = std::process::Command::new("git")
-        .envs(envs.iter().copied())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", test_git_config())
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .output()?;
-    if !out.status.success() {
-        return Err(anyhow!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 pub fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &str) -> Result<String> {
     if !from.is_empty() {
         git(seed, &["checkout", "-q", "-B", branch, from])?;
@@ -77,33 +55,29 @@ pub fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &
     git(seed, &["rev-parse", "HEAD"])
 }
 
-pub fn init_git_fixture(tag: &str) -> Result<(PathBuf, PathBuf, PathBuf, RepoConfig)> {
-    static TPL: std::sync::OnceLock<std::result::Result<(PathBuf, PathBuf), String>> = std::sync::OnceLock::new();
-    let (tpl_origin, tpl_seed) = TPL
-        .get_or_init(|| {
-            let build = || -> Result<(PathBuf, PathBuf)> {
-                let tpl = std::env::temp_dir().join(format!("drover-update-tpl-{}", std::process::id()));
-                drop(std::fs::remove_dir_all(&tpl));
-                let (origin, seed) = (tpl.join("origin.git"), tpl.join("seed"));
-                std::fs::create_dir_all(&seed)?;
-                git(
-                    &tpl,
-                    &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
-                )?;
-                git(&seed, &["init", "-q", "-b", "staging"])?;
-                git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
-                Ok((origin, seed))
-            };
-            build().map_err(|e| format!("{e:#}"))
-        })
-        .as_ref()
-        .map_err(|e| anyhow!("{e}"))?;
+fn build_origin_and_seed(tpl: &Path) -> Result<()> {
+    let (origin, seed) = (tpl.join("origin.git"), tpl.join("seed"));
+    std::fs::create_dir_all(&seed)?;
+    git(
+        tpl,
+        &["init", "-q", "--bare", "-b", "staging", &origin.to_string_lossy()],
+    )?;
+    git(&seed, &["init", "-q", "-b", "staging"])?;
+    git(&seed, &["remote", "add", "origin", &origin.to_string_lossy()])?;
+    Ok(())
+}
 
-    let tmp = std::env::temp_dir().join(format!("drover-update-{tag}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+pub fn init_git_fixture(tag: &str) -> Result<(ScratchDir, PathBuf, PathBuf, RepoConfig)> {
+    let shared = shared_fixture(
+        "origin-and-seed",
+        include_str!("test_support.rs"),
+        build_origin_and_seed,
+    )?;
+    let tpl_origin = shared.join("origin.git");
+    let tmp = ScratchDir::new(&format!("update-{tag}"))?;
     let (origin, seed, work) = (tmp.join("origin.git"), tmp.join("seed"), tmp.join("work"));
-    copy_dir_all(tpl_origin, &origin)?;
-    copy_dir_all(tpl_seed, &seed)?;
+    copy_dir_all(&tpl_origin, &origin)?;
+    copy_dir_all(&shared.join("seed"), &seed)?;
     let cfg_path = seed.join(".git/config");
     let cfg_text = std::fs::read_to_string(&cfg_path)?;
     std::fs::write(
@@ -167,18 +141,12 @@ pub const REBUILD: &str = "echo rebuilt > gen.txt; git add gen.txt";
 pub const LOCK: &str = "touch \"$(git rev-parse --git-path index.lock)\"";
 
 pub struct Clash {
-    pub tmp: PathBuf,
+    pub tmp: ScratchDir,
     pub seed: PathBuf,
     pub work: PathBuf,
     pub wt: PathBuf,
     pub cfg: RepoConfig,
     pub head: String,
-}
-
-impl Drop for Clash {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.tmp));
-    }
 }
 
 impl Clash {

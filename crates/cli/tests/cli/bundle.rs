@@ -4,8 +4,7 @@ use std::process::Command;
 
 #[test]
 fn a_managed_lane_may_not_bundle_while_auto_bundle_is_off() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drover-bundle-cli-{}", std::process::id()));
-    fs::create_dir_all(&dir)?;
+    let dir = drover_core::scratch::ScratchDir::new("cli-bundle")?;
     let db = dir.join("state.db");
     fs::write(
         dir.join("config.toml"),
@@ -17,9 +16,9 @@ fn a_managed_lane_may_not_bundle_while_auto_bundle_is_off() -> Result<()> {
     fs::write(dir.join("spec.md"), "Do both.")?;
     let run = |lane: &str| {
         Command::new(env!("CARGO_BIN_EXE_drover"))
-            .env("HOME", &dir)
+            .env("HOME", &*dir)
             .env("DROVER_MANAGED_LANE", lane)
-            .current_dir(&dir)
+            .current_dir(&*dir)
             .args(["--config", "config.toml", "triage", "bundle", "app", "1", "2"])
             .args(["--title", "Both", "--spec", "spec.md", "--keep-open"])
             .output()
@@ -32,6 +31,5 @@ fn a_managed_lane_may_not_bundle_while_auto_bundle_is_off() -> Result<()> {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(why), "{lane}: {err}");
     }
-    fs::remove_dir_all(&dir)?;
     Ok(())
 }

@@ -15,7 +15,6 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-drover-har.workspace = true
 drover-laws.workspace = true
 reqwest.workspace = true
 serde.workspace = true

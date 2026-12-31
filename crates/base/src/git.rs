@@ -1,8 +1,21 @@
-use crate::config::{ProviderKind, RepoConfig};
-use anyhow::{anyhow, bail, Context, Result};
+mod auth;
+
+pub use auth::{git_command, is_redirect, refusal};
+
+use crate::config::RepoConfig;
+use crate::process::HostFault;
+use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
+
+/// Git that reads each commit as a push sends it, not a local replacement (`git replace`) of it.
+#[must_use]
+pub fn real_git() -> Command {
+    let mut git = Command::new("git");
+    git.env("GIT_NO_REPLACE_OBJECTS", "1");
+    git
+}
 
 pub fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     finished(dir, args, Command::output)
@@ -17,14 +30,15 @@ fn finished<E>(dir: &Path, args: &[&str], run: impl FnOnce(&mut Command) -> Resu
 where
     Result<Output, E>: Context<Output, E>,
 {
-    let out = run(Command::new("git").arg("-C").arg(dir).args(args))
+    let out = run(real_git().arg("-C").arg(dir).args(args))
         .with_context(|| format!("git {} in {}", args.join(" "), dir.display()))?;
     if !out.status.success() {
-        bail!(
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(HostFault::or_plain(format!(
             "git {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+            said.trim()
+        )));
     }
     Ok(out.stdout)
 }
@@ -50,17 +64,6 @@ pub fn git_with_auth(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>) -> Res
     git_with_stdin(cfg, args, cwd, Stdio::null())
 }
 
-pub fn git_command(cfg: &RepoConfig) -> Result<Command> {
-    let mut cmd = Command::new("git");
-    if cfg.provider == ProviderKind::Forgejo {
-        if let Some(tok) = cfg.load_token()? {
-            cmd.arg("-c")
-                .arg(format!("http.extraHeader=Authorization: token {tok}"));
-        }
-    }
-    Ok(cmd)
-}
-
 pub fn git_with_stdin(cfg: &RepoConfig, args: &[&str], cwd: Option<&Path>, stdin: Stdio) -> Result<String> {
     authed(cfg, args, cwd, |cmd| Ok(cmd.stdin(stdin).output()?))
 }
@@ -82,8 +85,7 @@ fn authed(
     cwd: Option<&Path>,
     run: impl FnOnce(&mut Command) -> Result<Output>,
 ) -> Result<String> {
-    let mut cmd = git_command(cfg)?;
-    cmd.args(args);
+    let mut cmd = git_command(cfg, args)?;
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -93,7 +95,7 @@ fn authed(
             "git {} failed ({}): {}",
             args.join(" "),
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            refusal(&out.stderr)
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -183,4 +185,36 @@ pub fn github_slug(url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{owner}/{repo}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::ScratchDir;
+
+    #[test]
+    fn a_plain_git_call_reads_the_commit_itself_and_not_its_local_replacement() -> Result<()> {
+        let dir = ScratchDir::new("real-commit")?;
+        out(&dir, &["init", "-q", "-b", "staging"])?;
+        out(&dir, &["config", "user.name", "alice"])?;
+        out(&dir, &["config", "user.email", "alice@example.com"])?;
+        out(&dir, &["commit", "-q", "--allow-empty", "-m", "original"])?;
+        let tree = out(&dir, &["rev-parse", "HEAD^{tree}"])?;
+        let other = out(&dir, &["commit-tree", &tree, "-m", "stand-in"])?;
+        out(&dir, &["replace", "HEAD", &other])?;
+        assert_eq!(out(&dir, &["log", "-1", "--format=%s"])?, "original");
+        Ok(())
+    }
+
+    #[test]
+    fn git_wrappers_trim_and_report_failures() -> Result<()> {
+        let dir = ScratchDir::new("git-wrappers")?;
+        assert!(ok(&dir, &["init", "-q"]));
+        assert_eq!(out(&dir, &["rev-parse", "--is-inside-work-tree"])?, "true");
+        assert_eq!(raw(&dir, &["rev-parse", "--is-inside-work-tree"])?, "true\n");
+        let err = out(&dir, &["rev-parse", "--verify", "no-such-ref"]).err();
+        assert!(err.is_some_and(|e| e.to_string().starts_with("git rev-parse --verify no-such-ref failed")));
+        assert!(!ok(&dir, &["rev-parse", "--verify", "no-such-ref"]));
+        Ok(())
+    }
 }

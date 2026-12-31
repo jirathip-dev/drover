@@ -1,9 +1,9 @@
-use super::Rig;
+use super::{too_slow, Rig};
 use crate::config::runners::RunnerName;
 use crate::drive::checks::repeat::Rounds;
 use crate::drive::remote::{Remote, Request};
-use crate::process::{is_timeout, Clock};
-use crate::worktree::{manager::WorktreeManager, Bounds};
+use crate::process::Clock;
+use crate::worktree::{manager::WorktreeManager, BaseMissing, Bounds};
 use anyhow::{bail, ensure, Result};
 use std::time::Duration;
 
@@ -12,9 +12,9 @@ fn both_wait(log: &[&str], run: impl Fn(&Rig, Duration) -> Result<()>) -> Result
         let rig = Rig::new(&[])?;
         std::fs::write(rig.dir.join("waits"), format!("{}", f64::from(secs) * 1.1))?;
         let ended = run(&rig, Duration::from_secs(secs.into()));
-        ensure!(ended.as_ref().is_err_and(is_timeout), "{secs}s: {ended:?}");
+        ensure!(ended.as_ref().is_err_and(too_slow), "{secs}s: {ended:?}");
         let seen = rig.log().unwrap_or_default();
-        if seen == log {
+        if seen == log && ended.is_err_and(|e| !e.is::<BaseMissing>()) {
             return Ok(());
         }
         ensure!(
@@ -36,7 +36,7 @@ fn gates_that_run_one_by_one_share_the_waiting_of_their_run() -> Result<()> {
             ready: &|_| Ok(()),
             run: &|command, left| {
                 let bounds = Bounds::within(left);
-                (rig.trees).run_checks_limited(&rig.cwd, command, &rig.cfg.lane_env(), None, &bounds)
+                (rig.trees).run_checks_limited(&rig.cwd, command, &rig.cfg.lane_env()?, None, &bounds)
             },
             note: &|_| bail!("a repeat"),
         };

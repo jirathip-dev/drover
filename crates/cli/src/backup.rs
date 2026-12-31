@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
 
-const ENDED_BY_TERM: i32 = 143;
+pub(crate) const ENDED_BY_TERM: i32 = 143;
 
 #[derive(Subcommand)]
 pub(crate) enum BackupCmd {
@@ -21,7 +21,7 @@ pub(crate) fn run(cfg: &Config, cmd: &BackupCmd) -> Result<()> {
     match cmd {
         BackupCmd::Install => println!("{}", install(cfg)?.display()),
         BackupCmd::Stream => {
-            let stop = stop_on_signal().context("listening for stop signals")?;
+            let stop = stop_on_signal(|| ()).context("listening for stop signals")?;
             if stream::run(cfg, &|| stop.load(Ordering::SeqCst))? == End::Stopped {
                 std::process::exit(ENDED_BY_TERM);
             }
@@ -30,7 +30,7 @@ pub(crate) fn run(cfg: &Config, cmd: &BackupCmd) -> Result<()> {
     Ok(())
 }
 
-fn stop_on_signal() -> std::io::Result<Arc<AtomicBool>> {
+pub(crate) fn stop_on_signal(then: impl FnOnce() + Send + 'static) -> std::io::Result<Arc<AtomicBool>> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (mut term, mut int, mut hup) = {
         let _inside = rt.enter();
@@ -51,6 +51,7 @@ fn stop_on_signal() -> std::io::Result<Arc<AtomicBool>> {
             }
         });
         told.store(true, Ordering::SeqCst);
+        then();
     });
     Ok(stop)
 }

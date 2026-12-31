@@ -33,7 +33,7 @@ pub(in crate::drive) fn without_base() -> Result<(Rig, PathBuf)> {
     Ok((rig, origin))
 }
 
-fn check(rig: &Rig, name: RunnerName) -> Result<Check> {
+pub(in crate::drive) fn check(rig: &Rig, name: RunnerName) -> Result<Check> {
     let mut entry = sample_entry(1, IssueStage::Checking);
     (entry.pr_number, entry.waiting) = (Some(10), Some(RUNNING.into()));
     entry.head_sha = Some(rig.head.clone());
@@ -55,6 +55,7 @@ fn check(rig: &Rig, name: RunnerName) -> Result<Check> {
         overflow: false,
         retry: false,
         runner: Runner { name, settings },
+        kept: crate::drive::checks::note::Kept::default(),
     })
 }
 
@@ -103,7 +104,8 @@ fn issue_439_a_check_without_a_base_is_an_error_and_no_failed_head() -> Result<(
         assert!(format!("{err:#}").contains("`origin/staging` is missing"), "{err:#}");
         assert!(rig.log().is_err(), "{name:?}: a gate ran");
         let store = StoreAccess::Direct(&rig.store);
-        assert!(check.marker().record_error(store, &format!("{err:#}"))?);
+        check.marker().record(&rig.cfg, store, &err, "test");
+        assert_eq!(rig.events("checks-error")?.len(), 1);
         let entry = saved(&rig)?;
         assert!(is_errored(&entry), "{:?}", entry.waiting);
         assert_eq!((entry.failed_heads.len(), entry.round), (0, 0));
@@ -208,7 +210,7 @@ fn a_remote_check_that_can_not_be_written_down_here_skips_no_runner() -> Result<
 
 fn errored_without_blame(rig: &Rig, check: &Check, err: &anyhow::Error) -> Result<()> {
     let store = StoreAccess::Direct(&rig.store);
-    assert!(check.marker().record_error(store, &format!("{err:#}"))?);
+    check.marker().record(&rig.cfg, store, err, "test");
     let entry = saved(rig)?;
     assert!(is_errored(&entry), "{:?}", entry.waiting);
     assert!(entry.workflow.runner_skips.is_empty() && entry.failed_heads.is_empty());
@@ -221,14 +223,9 @@ struct NoBase {
 }
 
 impl WorktreeManager for NoBase {
-    fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
-    }
+    drover_checks::folders!(self, _ => self.dir.to_path_buf());
     fn issue_worktree(&self, _: &str, _: &RepoConfig, _: u64) -> Option<PathBuf> {
         Some(self.dir.to_path_buf())
-    }
-    fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
     }
     fn run_checks(&self, _: &Path, command: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
         self.ran.lock().map_err(|_| anyhow!("poisoned"))?.push(command.into());

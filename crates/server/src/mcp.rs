@@ -1,3 +1,5 @@
+mod caller;
+
 use crate::api::AppState;
 use anyhow::Result;
 use axum::extract::State;
@@ -10,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
+
+pub use caller::Caller;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -63,48 +67,6 @@ impl RpcResponse {
     }
 }
 
-/// Who sent a request, and whether the key it came with can only read.
-pub struct Caller {
-    pub actor: String,
-    pub read_only: bool,
-    /// The process has its own copy of the config, so each call reads `paused` from the file first.
-    pub follows_file: bool,
-}
-
-impl Caller {
-    #[must_use]
-    pub fn full(actor: &str) -> Self {
-        Self {
-            actor: actor.into(),
-            read_only: false,
-            follows_file: false,
-        }
-    }
-
-    fn catch_up(&self, svc: &DroverService, name: &str) -> Result<()> {
-        if !self.follows_file {
-            return Ok(());
-        }
-        match svc.follow_config_file() {
-            Err(err) if TOOL_SPECS.iter().any(|t| t.0 == name && t.1 == Effect::Changes) => {
-                anyhow::bail!("nothing was done, because the config file cannot be read: {err:#}")
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn can_use(&self, tool: &ToolSpec) -> bool {
-        !self.read_only || tool.1 == Effect::Reads
-    }
-
-    fn check(&self, name: &str) -> Result<()> {
-        if self.read_only && !TOOL_SPECS.iter().any(|t| t.0 == name && self.can_use(t)) {
-            anyhow::bail!("`{name}` is refused: this agent key can only read");
-        }
-        Ok(())
-    }
-}
-
 pub fn router() -> Router<AppState> {
     Router::new().route("/mcp", post(mcp_http))
 }
@@ -135,10 +97,11 @@ async fn mcp_http(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
     };
 
     let svc = Arc::clone(&st.service);
-    let is_mutation = req.method == "tools/call" && !key.read_only;
+    let is_mutation = req.method == "tools/call" && !(key.read_only && key.answers.is_empty());
     let caller = Caller {
         actor: format!("mcp:{}", key.name),
         read_only: key.read_only,
+        answers: key.answers,
         follows_file: false,
     };
     let res = tokio::task::spawn_blocking(move || handle_request(&svc, &caller, &req)).await;
@@ -349,11 +312,7 @@ fn call_tool(svc: &Arc<DroverService>, caller: &Caller, name: &str, raw: &Value)
         "drover_lanes_list" => to_val(svc.list_lanes(a.opt_str("repo"))?),
         "drover_lane_read" => {
             let (lane, lines) = (a.req_str("name")?, a.opt_usize("lines", 120));
-            let tail = if caller.read_only {
-                svc.read_lane_tail_scrubbed(lane, lines)?
-            } else {
-                svc.read_lane_tail(lane, lines)?
-            };
+            let tail = svc.read_lane_tail(lane, lines)?;
             Ok(json!({ "name": lane, "tail": tail }))
         }
         "drover_needs_you" => to_val(svc.needs_you()?),
@@ -369,6 +328,7 @@ fn call_tool(svc: &Arc<DroverService>, caller: &Caller, name: &str, raw: &Value)
         "drover_ask_answer" => {
             let id = a.req_str("id")?;
             svc.check_agent_may_answer(id)?;
+            caller.check_answer(svc, id)?;
             to_val(svc.answer_ask(id, a.req_str("choice")?, actor)?)
         }
         "drover_events" => to_val(svc.recent_events(a.opt_str("repo"), a.opt_usize("limit", 40).min(500))?),
@@ -641,7 +601,6 @@ mod tests {
     use drover_core::shed::FakeLaneRunner;
     use drover_core::DroverService;
     use serde_json::{json, Value};
-    use std::collections::BTreeMap;
     use std::io::{self, Cursor, Write};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -668,7 +627,7 @@ mod tests {
         Caller {
             actor: "mcp:watcher".into(),
             read_only: true,
-            follows_file: false,
+            ..Caller::full("")
         }
     }
 
@@ -727,7 +686,40 @@ mod tests {
     }
 
     #[test]
-    fn lane_text_for_a_read_only_key_hides_the_private_names_of_every_repo() -> Result<()> {
+    fn a_key_for_some_ask_kinds_reads_and_answers_only_those() -> Result<()> {
+        let svc = quiet_service(speed_app_only_config(), FakeLaneRunner::new())?;
+        let key = svc.verify_agent_key(&svc.create_answer_key("woken", &["merge-stuck".into()])?)?;
+        let key = key.ok_or_else(|| anyhow::anyhow!("no key"))?;
+        assert!(key.read_only, "an older Drover must not take it for a full key");
+        let woken = Caller {
+            read_only: key.read_only,
+            answers: key.answers,
+            ..Caller::full("mcp:woken")
+        };
+        let answer = |kind: &str| -> Result<String> {
+            let ask = svc.create_ask("demo", None, kind, "Go?", &["Yes".into()], "test")?;
+            Ok(call(
+                &svc,
+                &woken,
+                "drover_ask_answer",
+                &json!({ "id": ask.id, "choice": "Yes" }),
+            ))
+        };
+        assert!(answer("merge-stuck")?.contains("answered"));
+        for kind in ["law", "owner", "escalate"] {
+            assert!(answer(kind)?.contains("may answer only merge-stuck"), "{kind}");
+        }
+        assert_eq!(svc.list_asks(None, true)?.len(), 3);
+        let args = json!({ "repo": "demo", "issue": 1, "question": "?", "kind": "merge-stuck", "paused": true });
+        for tool in ["drover_ask_create", "drover_queue_remove", "drover_repo_pause"] {
+            assert!(call(&svc, &woken, tool, &args).contains("is refused"), "{tool}");
+        }
+        assert!(svc.create_answer_key("woken", &[" ".into()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bug_139_lane_text_hides_private_names_and_other_sessions_from_every_key() -> Result<()> {
         let mut cfg = speed_app_only_config();
         for (repo, name) in [("demo", "Globex"), ("other", "Globex Corp")] {
             cfg.repo.entry(repo.into()).or_default().private_names = vec![name.into()];
@@ -735,14 +727,17 @@ mod tests {
         let lanes = FakeLaneRunner::new();
         lanes.with_state(|s| {
             s.tails
-                .insert("drv-demo-1-impl".into(), "for GLOBEX corp and globex".into())
+                .insert("drv-demo-1-impl".into(), "for GLOBEX corp and globex".into());
+            s.tails.insert("user-shell".into(), "typed by the owner".into())
         })?;
         let svc = quiet_service(cfg, lanes)?;
         let args = json!({ "name": "drv-demo-1-impl" });
-        let shown = call(&svc, &watcher(), "drover_lane_read", &args);
-        assert!(shown.contains("for *** and ***"), "{shown}");
-        let full = call(&svc, &Caller::full("mcp:agent"), "drover_lane_read", &args);
-        assert!(full.contains("for GLOBEX corp and globex"), "{full}");
+        for caller in [watcher(), Caller::full("mcp:agent")] {
+            let shown = call(&svc, &caller, "drover_lane_read", &args);
+            assert!(shown.contains("for *** and ***"), "{shown}");
+            let other = call(&svc, &caller, "drover_lane_read", &json!({ "name": "user-shell" }));
+            assert!(other.contains("refusing to read non-drover session"), "{other}");
+        }
         Ok(())
     }
 
@@ -781,9 +776,7 @@ mod tests {
         fn prepare(&self, _: &str, _: &RepoConfig, issue: u64, _: &str) -> Result<PathBuf> {
             Ok(self.root.join(format!("issue-{issue}")))
         }
-        fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
-            Ok((true, "ok".into()))
-        }
+        drover_core::checks_pass!();
         fn prepare_job(&self, _: &str, _: &RepoConfig, job: &str) -> Result<PathBuf> {
             let dir = self.root.join(format!("job-{job}"));
             std::fs::create_dir_all(&dir)?;
@@ -854,11 +847,14 @@ mod tests {
         Ok(())
     }
 
-    fn stdio_ratchet_service() -> Result<(PathBuf, Arc<GatedStdioWorktree>, Arc<DroverService>)> {
-        let root = std::env::temp_dir().join(format!("drv-mcp-stdio-ratchet-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+    fn stdio_ratchet_service() -> Result<(
+        drover_core::scratch::ScratchDir,
+        Arc<GatedStdioWorktree>,
+        Arc<DroverService>,
+    )> {
+        let root = drover_core::scratch::ScratchDir::new("mcp-stdio-ratchet")?;
         write_stdio_speed_app_recipe(&root)?;
-        let wt = Arc::new(GatedStdioWorktree::new(root.clone(), true));
+        let wt = Arc::new(GatedStdioWorktree::new(root.to_path_buf(), true));
         let host = FakeHost::new();
         let svc = Arc::new(DroverService::with_components(
             speed_app_only_config(),
@@ -894,7 +890,7 @@ mod tests {
 
     #[test]
     fn serve_stdio_waits_for_background_ratchet_worker_before_exit() -> Result<()> {
-        let (root, wt, svc) = stdio_ratchet_service()?;
+        let (_root, wt, svc) = stdio_ratchet_service()?;
         let req_line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drover_jobs_run","arguments":{"repo":"demo","force":true}}}"#;
         let out = SharedBuf {
             buf: Arc::new(Mutex::new(Vec::new())),
@@ -932,15 +928,12 @@ mod tests {
             evs.iter().any(|e| e.kind == "job-speed-app"),
             "background ratchet job must finish before stdio exit: {evs:?}"
         );
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 
     #[test]
     fn serve_stdio_drain_times_out_when_another_process_holds_ratchet_lock() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drv-mcp-stdio-lock-timeout-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        std::fs::create_dir_all(&root)?;
+        let root = drover_core::scratch::ScratchDir::new("mcp-stdio-lock-timeout")?;
         let db_path = root.join("drover.db");
         let daemon_root = root.join("daemon-wt");
         let stdio_root = root.join("stdio-wt");
@@ -1000,7 +993,6 @@ mod tests {
             .join()
             .map_err(|_| anyhow::anyhow!("daemon thread panicked"))??;
         assert!(svc_stdio.wait_for_ratchet_worker(Duration::from_secs(10)));
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

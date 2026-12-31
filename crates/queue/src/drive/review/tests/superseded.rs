@@ -112,7 +112,6 @@ fn bug_454_a_review_of_a_head_the_host_no_longer_has_is_dropped() -> Result<()> 
             }
         }
     }
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -142,7 +141,6 @@ fn bug_454_a_review_waits_for_the_next_tick_while_the_host_cannot_show_the_pr() 
         assert_eq!(bench.queued()?.review_round(), 2, "{case}");
         assert_eq!(bench.comments()?.len(), 1, "{case}");
     }
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -183,36 +181,6 @@ fn bug_454_a_review_of_a_replaced_pr_is_dropped() -> Result<()> {
             }
         }
     }
-    std::fs::remove_dir_all(&cwd)?;
-    Ok(())
-}
-
-#[test]
-fn bug_454_a_dropped_verify_scrubs_its_captures_and_files_nothing_from_them() -> Result<()> {
-    let cwd = folder("dropped-har")?;
-    let captures = crate::har::resolve_verify_har_dir(&cwd);
-    std::fs::create_dir_all(&captures)?;
-    let capture = captures.join("home.har");
-    let raw = crate::drive::tests::sample_har_json("https://app.example/auth?token=leaked", 10);
-    for is_dropped in [false, true] {
-        let bench = Bench::at(&cwd, "verify")?;
-        std::fs::write(&capture, &raw)?;
-        let lane = LaneInfo {
-            cwd: cwd.to_string_lossy().into_owned(),
-            ..done()
-        };
-        bench.review_ends(lane, &["VERDICT: FAIL"], "")?;
-        if is_dropped {
-            bench.push_before_the_harvest(false)?;
-        }
-        let actions = bench.drive()?;
-        let has = |what: &str| actions.iter().any(|a| a.contains(what));
-        assert_eq!(has("dropped the"), is_dropped, "{actions:?}");
-        assert_eq!(has("HAR finding"), !is_dropped, "{actions:?}");
-        let kept = std::fs::read_to_string(&capture)?;
-        assert!(!kept.contains("leaked"), "is_dropped={is_dropped}: {kept}");
-    }
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }
 
@@ -241,6 +209,5 @@ fn bug_454_a_review_that_waits_for_the_host_is_not_a_stalled_lane() -> Result<()
         let kind = format!("{stage}-verdict");
         assert_eq!(bench.event(&kind, "verdict")?.as_deref(), Some("FAIL"), "{stage}");
     }
-    std::fs::remove_dir_all(&cwd)?;
     Ok(())
 }

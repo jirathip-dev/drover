@@ -1,5 +1,6 @@
 use super::{protection, LiveFacts, TriageReport};
 use crate::bundle::{body, hashes, is_bundle_body, is_open, left_note, open_again, HostPrs};
+use crate::cloud::tell;
 use crate::config::RepoConfig;
 use crate::db::{Store, TakeOut};
 use crate::flow::PreImplStage;
@@ -231,6 +232,7 @@ impl DroverService {
         let repo = ask.repo;
         let cfg_all = self.read_cfg()?;
         let cfg = cfg_all.repo(repo)?;
+        cfg.refuse_typed_names([("title", ask.title), ("spec", ask.spec)])?;
         let automatic = is_automatic(ask, cfg)?;
         let numbers = asked_issues(ask, if automatic { AUTO_MAX } else { MAX })?;
         let host = self.host(repo)?;
@@ -367,7 +369,9 @@ impl DroverService {
         lane: Option<&str>,
         actor: &str,
     ) -> Result<TriageReport> {
-        let _ = self.read_cfg()?.repo(repo)?;
+        let all = self.read_cfg()?;
+        let cfg = (all.repo(repo)?, all.cloud.allows(repo));
+        cfg.0.refuse_typed_names([("`--why` text", why.unwrap_or_default())])?;
         let (members, entry) =
             self.with_store(|s| Ok((s.bundle_members(repo, bundle)?, s.queue_get(repo, bundle)?)))?;
         may_change(repo, bundle, &members, entry.as_ref(), lane)?;
@@ -406,9 +410,7 @@ impl DroverService {
         });
         let returned = returned.map_err(|e| shut_again(host.as_ref(), &reopened, e))?;
         let mut report = unbundled(repo, &leaving, &returned, why);
-        let begun = entry
-            .as_ref()
-            .is_some_and(|e| !e.stage.is_terminal() && started(e).is_some());
+        let begun = entry.as_ref().is_some_and(has_begun);
         if !whole && !by_builder && (!prs.open.is_empty() || begun) {
             let pr = prs.unfinished.or_else(|| prs.open.first().copied());
             report.changed.push(fix_round_line(bundle, pr, &numbers));
@@ -418,8 +420,8 @@ impl DroverService {
             report.changed.push(format!("#{bundle}: bundle undone"));
             report.left.extend(prs.left_open(bundle));
         }
-        if let Some(name) = builder.filter(|_| !whole && !by_builder) {
-            told.push(self.lane_runner().send_lane(name, &left_note(&numbers, why)));
+        if let Some((entry, name)) = entry.as_ref().zip(builder).filter(|_| !whole && !by_builder) {
+            told.push(tell(self.lane_runner(), cfg, entry, name, &left_note(&numbers, why)));
         }
         let refused = told.into_iter().filter_map(Result::err);
         report
@@ -428,6 +430,10 @@ impl DroverService {
         self.kick(Some(repo), "bundle changed");
         Ok(report)
     }
+}
+
+fn has_begun(entry: &QueueEntry) -> bool {
+    !entry.stage.is_terminal() && started(entry).is_some()
 }
 
 fn reopen(host: &dyn RepoHost, repo: &str, leaving: &[Member]) -> Result<Vec<u64>> {

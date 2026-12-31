@@ -2,8 +2,11 @@
 
 pub mod api;
 mod kick;
+mod local_access;
 pub mod mcp;
 mod pets;
+mod shutdown;
+mod stream;
 mod timers;
 pub mod ui;
 
@@ -15,10 +18,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
-
-pub fn build_router(service: Arc<DroverService>) -> (Router, broadcast::Sender<()>) {
-    build_router_with_ui(service, None)
-}
 
 pub fn build_router_with_ui(
     service: Arc<DroverService>,
@@ -37,20 +36,21 @@ fn app_state(service: Arc<DroverService>, ui_dir: Option<std::path::PathBuf>) ->
         ui_dir,
         kicks: Arc::new(kick::Kicks::default()),
         job_watch_poll: api::DEFAULT_JOB_WATCH_POLL,
+        shutdown: shutdown::Shutdown::default(),
     }
 }
 
 fn router_with_state(state: AppState) -> Router {
-    Router::new()
+    let all = Router::new()
         .merge(api::router())
         .merge(mcp::router())
         .merge(pets::router())
-        .merge(ui::router())
-        .with_state(state)
+        .merge(ui::router());
+    local_access::guarded(all, state)
 }
 
 pub(crate) fn hooks_router_with_state(state: AppState) -> Router {
-    api::hooks_only_router().with_state(state)
+    local_access::guarded(api::hooks_only_router(), state)
 }
 
 pub async fn serve_with_hooks(
@@ -61,9 +61,8 @@ pub async fn serve_with_hooks(
     ui_dir: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let state = app_state(Arc::clone(&service), ui_dir);
-    let hooks_state = state.clone();
-    let (events_tx, kicks) = (state.events_tx.clone(), Arc::clone(&state.kicks));
-    let router = router_with_state(state);
+    let kicks = Arc::clone(&state.kicks);
+    let router = router_with_state(state.clone());
     let cfg = service.config_snapshot()?;
 
     if drive_interval_secs > 0 {
@@ -74,21 +73,22 @@ pub async fn serve_with_hooks(
     tokio::spawn(kick::drive_loop(
         Arc::clone(&service),
         kicks,
-        events_tx.clone(),
+        state.events_tx.clone(),
         (drive_interval_secs > 0).then(|| Duration::from_secs(drive_interval_secs)),
         Duration::from_millis(cfg.kick_debounce_ms),
+        state.shutdown.clone(),
     ));
 
     if drive_interval_secs > 0 {
-        timers::spawn_all(&service, &events_tx, &cfg);
+        timers::spawn_all(&state, &cfg);
     }
     if let Some(hb) = hooks_bind {
-        spawn_hooks_listener(hb, hooks_state).await?;
+        spawn_hooks_listener(hb, state.clone()).await?;
     }
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
-    let own = Arc::clone(&service);
+    let own = service;
     match tokio::task::spawn_blocking(move || own.announce_server(addr)).await? {
         Ok(true) => {}
         Ok(false) => {
@@ -97,46 +97,24 @@ pub async fn serve_with_hooks(
         Err(err) => eprintln!("other drover processes cannot find this server: {err:#}"),
     }
     eprintln!("drover listening on http://{addr}");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(service))
-        .await?;
-    Ok(())
+    shutdown::serve_until(shutdown::signal(), listener, router, &state, shutdown::CONNECTIONS_WAIT).await
 }
 
 async fn spawn_hooks_listener(hooks_bind: &str, hooks_state: AppState) -> Result<()> {
     let hooks_addr: SocketAddr = hooks_bind.parse()?;
     let hooks_listener = tokio::net::TcpListener::bind(hooks_addr).await?;
     eprintln!("drover hooks-only listener on http://{hooks_addr}");
+    let begun = hooks_state.shutdown.begun();
     let hooks_app = hooks_router_with_state(hooks_state);
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(hooks_listener, hooks_app).await {
+        if let Err(err) = axum::serve(hooks_listener, hooks_app)
+            .with_graceful_shutdown(begun)
+            .await
+        {
             eprintln!("drover hooks listener exited: {err}");
         }
     });
     Ok(())
-}
-
-async fn shutdown_signal(service: Arc<DroverService>) {
-    wait_for_shutdown().await;
-    drop(
-        tokio::task::spawn_blocking(move || {
-            service.drain_check_worker();
-            service.drain_apns();
-            service.drain_webhooks();
-        })
-        .await,
-    );
-}
-
-async fn wait_for_shutdown() {
-    #[cfg(unix)]
-    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        tokio::select! {
-            _ = term.recv() => return,
-            _ = tokio::signal::ctrl_c() => return,
-        }
-    }
-    drop(tokio::signal::ctrl_c().await);
 }
 
 #[cfg(test)]
@@ -156,23 +134,15 @@ mod tests {
 
     struct NoopWorktree;
     impl WorktreeManager for NoopWorktree {
-        fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from("/tmp/noop"))
-        }
-        fn run_checks(
-            &self,
-            _: &std::path::Path,
-            _: &str,
-            _: &std::collections::BTreeMap<String, String>,
-        ) -> Result<(bool, String)> {
-            Ok((true, "ok".into()))
-        }
-        fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from("/tmp/noop"))
-        }
+        drover_core::folders!(self, _ => PathBuf::from("/tmp/noop"));
+        drover_core::checks_pass!();
     }
 
-    fn test_service() -> Result<Arc<DroverService>> {
+    pub(crate) fn build_router(service: Arc<DroverService>) -> (Router, broadcast::Sender<()>) {
+        build_router_with_ui(service, None)
+    }
+
+    pub(crate) fn test_service() -> Result<Arc<DroverService>> {
         let mut cfg = Config::default();
         cfg.repo.insert(
             "demo".into(),
@@ -450,8 +420,7 @@ mod tests {
 
     #[tokio::test]
     async fn ask_images_are_listed_and_served_by_name_only() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-ask-images-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
+        let dir = drover_core::scratch::ScratchDir::new("ask-images")?;
         std::fs::create_dir_all(dir.join("docs/design"))?;
         let png = dir.join("docs/design/home.png");
         std::fs::write(&png, b"\x89PNG home")?;
@@ -504,43 +473,6 @@ mod tests {
             let first = asks.and_then(|a| a.get(0)).and_then(|a| a.get("images"));
             assert_eq!(first, Some(&serde_json::json!(images)), "{uri}");
         }
-        drop(std::fs::remove_dir_all(&dir));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn ui_serves_root_pwa_manifest_and_icons_from_ui_dir() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-pwa-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let files = [
-            ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
-            ("icon-180.png", "image/png"),
-            ("icon-192.png", "image/png"),
-            ("icon-512.png", "image/png"),
-            ("favicon.ico", "image/x-icon"),
-        ];
-        for (name, _) in files {
-            std::fs::write(dir.join(name), format!("bytes:{name}"))?;
-        }
-        let (app, _) = build_router_with_ui(test_service()?, Some(dir.clone()));
-        for (name, ctype) in files {
-            let resp = app
-                .clone()
-                .oneshot(Request::builder().uri(format!("/{name}")).body(Body::empty())?)
-                .await?;
-            assert_eq!(resp.status(), StatusCode::OK, "{name}");
-            let got = resp.headers().get("content-type").and_then(|v| v.to_str().ok());
-            assert_eq!(got, Some(ctype), "{name}");
-            let bytes = axum::body::to_bytes(resp.into_body(), 1024).await?;
-            assert_eq!(bytes.as_ref(), format!("bytes:{name}").as_bytes());
-        }
-        std::fs::remove_dir_all(&dir)?;
-
-        let (bare, _) = build_router(test_service()?);
-        let resp = bare
-            .oneshot(Request::builder().uri("/manifest.webmanifest").body(Body::empty())?)
-            .await?;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         Ok(())
     }
 
@@ -908,9 +840,7 @@ mod tests {
     }
 
     impl WorktreeManager for GatedChecks {
-        fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from("/tmp/noop"))
-        }
+        drover_core::folders!(self, _ => PathBuf::from("/tmp/noop"));
         fn run_checks(
             &self,
             _: &std::path::Path,
@@ -924,9 +854,6 @@ mod tests {
                 rx.recv_timeout(Duration::from_secs(60))?;
             }
             Ok((true, "ok".into()))
-        }
-        fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-            Ok(PathBuf::from("/tmp/noop"))
         }
     }
 
@@ -979,9 +906,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-slow-drive-reads-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = drover_core::scratch::ScratchDir::new("slow-drive-reads")?;
         let db = dir.join("state.db");
         let (svc, _host, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
 
@@ -1013,7 +938,6 @@ mod tests {
         let reports = drive.join().map_err(|_| anyhow::anyhow!("drive panicked"))??;
         let mut actions = reports.iter().flat_map(|r| &r.actions);
         assert!(actions.any(|a| a.contains("checks passed")), "{reports:?}");
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -1100,9 +1024,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_and_push_endpoints_answer_while_a_drive_runs_slow_checks() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("drover-slow-drive-writes-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = drover_core::scratch::ScratchDir::new("slow-drive-writes")?;
         let db = dir.join("state.db");
         let (svc, host, drive, release) = tokio::task::spawn_blocking(move || parked_drive(&db)).await??;
 
@@ -1159,7 +1081,6 @@ mod tests {
         assert!(queue.iter().any(|e| e.issue == second.number), "{queue:?}");
         assert_eq!(svc.push_subscriptions()?.len(), 1);
 
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -1451,6 +1372,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bug_139_the_tail_endpoint_reads_drovers_lanes_only_and_hides_private_names() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.repo.entry("demo".into()).or_default().private_names = vec!["Globex".into()];
+        let (svc, _, lanes, _) = job_lane_test_service(cfg)?;
+        lanes.with_state(|s| {
+            for name in ["drv-demo-1-impl", "user-shell"] {
+                s.tails.insert(name.into(), "built for globex".into());
+            }
+        })?;
+        let (app, _) = build_router(svc);
+        let (code, body) = call(&app, "GET", "/api/v1/lanes/drv-demo-1-impl/tail", None).await?;
+        assert_eq!(
+            (code, body.get("tail")),
+            (StatusCode::OK, Some(&json!("built for ***")))
+        );
+        let (code, body) = call(&app, "GET", "/api/v1/lanes/user-shell/tail", None).await?;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(!body.to_string().contains("built for"), "{body}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn lane_stop_parks_and_kill_respawns_across_drive_tick() -> Result<()> {
         let lanes = Arc::new(FakeLaneRunner::new());
         let (svc, host) = demo_service(Store::open_memory()?, lanes.clone());
@@ -1714,14 +1657,7 @@ mod tests {
         fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
             Ok(std::env::temp_dir())
         }
-        fn run_checks(
-            &self,
-            _: &std::path::Path,
-            _: &str,
-            _: &std::collections::BTreeMap<String, String>,
-        ) -> Result<(bool, String)> {
-            Ok((true, "ok".into()))
-        }
+        drover_core::checks_pass!();
         fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
             let entered = self.entered.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.take();
             if let Some(tx) = entered {
@@ -1964,17 +1900,7 @@ mod tests {
             Ok(lane)
         }
 
-        fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
-            self.inner.read_lane(name, lines)
-        }
-
-        fn close_lane(&self, name: &str) -> Result<drover_core::shed::Closed> {
-            self.inner.close_lane(name)
-        }
-
-        fn send_lane(&self, name: &str, text: &str) -> Result<()> {
-            self.inner.send_lane(name, text)
-        }
+        drover_core::lane_calls!(self.inner: read_lane close_lane send_lane);
     }
 
     async fn spawn_advisory_and_assert_no_premature_sse(
@@ -2194,6 +2120,7 @@ mod tests {
             state.events_tx.clone(),
             None,
             Duration::from_millis(5),
+            state.shutdown.clone(),
         ));
         let app = router_with_state(state);
 

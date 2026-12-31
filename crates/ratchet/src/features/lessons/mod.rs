@@ -325,8 +325,7 @@ mod tests {
 
     #[test]
     fn check_repo_runs_lesson_checks_and_flags_misnamed_files() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("drv-lessons-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
+        let root = drover_base::scratch::ScratchDir::new("lessons")?;
         std::fs::create_dir_all(root.join(".drover/lessons"))?;
         std::fs::write(root.join(".drover/rules.md"), "- keep it lean (enforced by: none)\n")?;
         std::fs::write(
@@ -358,7 +357,6 @@ mod tests {
         std::fs::write(root.join("src/a.rs"), "// later\n")?;
         assert!(check_repo(&root, true)?.ok);
         assert_eq!(load(&root).first().map(|(n, _)| n.as_str()), Some("no-todo"));
-        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

@@ -37,7 +37,8 @@ ordered list in the Drover config. Agent lanes do not move. How to use it: [Conf
 5. **Only the PR and its base are sent, after a scan.** `runners` pushes `HEAD` and every `origin/*` branch it finds,
    with their history. So Drover hands it a temporary checkout that knows only the PR head and the integration branch.
    Hygiene reads the final files, not the commits before them. Drover therefore also scans everything the PR's commits
-   add: file contents, file names, messages and authors. A name anywhere in them keeps the check here. The integration
+   add: file contents, file names, messages and authors. A name anywhere in them, also inside a longer word, or anything
+   else the scan of a push refuses, keeps the check here. The integration
    branch's own history is sent unscanned.
 6. **Gates the machine cannot run finish here.** A Linux machine reports macOS gates as `cannot-run-here`. Drover keeps
    the remote pass on the queue entry and runs only those gates, and any ratchet measuring, on the local worker. That
@@ -46,7 +47,8 @@ ordered list in the Drover config. Agent lanes do not move. How to use it: [Conf
    again before each following runner, so a body published or edited during the run is the one that gets checked.
 7. **A runner of the owner's own is a program, not code in Drover.** `[check_runner.<name>]` names an adapter that follows
    the contract below. Slots, scan, report rules and fallback are the same as for `runners`, so a new provider needs no
-   change here, and no provider name belongs in this repo.
+   change here, and no provider name belongs in this repo. The gate `local/provider-names` refuses one in the code, test
+   files aside. A new adapter adds the name of its provider to the list in `.gatekeeper/gates/provider-names.toml`.
 8. **Where a check belongs is asked before it takes a slot.** The adapter answers in seconds from what this host knows.
    Only a clear "here" keeps the check, for that commit. It is a choice, not a failure of the runner: the check then waits
    for this host and goes to no other runner. It ends when `local` or that runner leaves the list, or the runner is turned
@@ -103,7 +105,8 @@ hosts. The host was a parameter in 31 files, and a fault on a second host could 
 
 A check needs none of that. It takes a commit and returns a report. It holds no agent, credential, conversation or
 Drover state, and nothing depends on the machine afterwards: if it is lost, the check runs here. The `runners` tool owns
-the machines, transport and spend. Drover starts one process and reads three files.
+the machines, transport and spend. Drover starts one process and reads three files, and a fourth with the names
+of failed tests if the repo has [`whole_suite_gates`](../configuration.md#light-checks-in-fix-lanes) in force.
 
 Keep it that way. A change that gives a remote machine an agent, a Drover command or a token needs a new decision.
 [Cloud lanes](cloud-lanes.md) are that decision for agents. Check runners themselves are unchanged.

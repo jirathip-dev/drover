@@ -1,10 +1,16 @@
+mod lower_counts;
+
+use super::jobs_api::job_off;
 use super::{acted, demo_service_with, finish, set_pr_head, DummyWorktree};
 use crate::config::{Playbook, RepoConfig, ScheduledJobConfig};
 use crate::drive::WorktreeManager;
+use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
+use crate::model::{AskRecord, HostPr};
 use crate::ratchet::check::Lab;
 use crate::ratchet::{file, store};
 use crate::service::DroverService;
+use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
 use drover_ratchet::test_support::FakeLab;
 use std::collections::BTreeMap;
@@ -35,6 +41,7 @@ impl RatchetWorktree {
 }
 
 const SPEED: &str = "[[metric]]\nname = \"status-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 42\"\n";
+const PROOFS: &str = "[[metric]]\nname = \"kani-proofs\"\nunit = \"proofs\"\nbetter = \"higher\"\nmeasure = \"echo 1\"\nruns = 1\nguard = \"pr\"\npaths = [\"**/*.rs\"]\n";
 const SPEED_BUILD: &str = "[[metric]]\nname = \"build-rust-ms\"\nunit = \"ms\"\nbetter = \"lower\"\nmeasure = \"echo 100\"\nruns = 5\nnoise_pct = 5\n";
 
 impl WorktreeManager for RatchetWorktree {
@@ -42,9 +49,7 @@ impl WorktreeManager for RatchetWorktree {
         Ok(self.root.join(format!("issue-{issue}")))
     }
 
-    fn run_checks(&self, _cwd: &Path, _cmd: &str, _env: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, "ok".into()))
-    }
+    crate::checks_pass!();
 
     fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, job: &str) -> Result<PathBuf> {
         let dir = self.root.join(format!("job-{job}"));
@@ -58,29 +63,24 @@ impl WorktreeManager for RatchetWorktree {
         _cwd: &Path,
         _fixed_bugs: std::collections::BTreeSet<u64>,
     ) -> Option<Box<dyn Lab>> {
-        let recipes = if self.law_change.is_some() {
-            BTreeMap::new()
-        } else {
-            [
-                ("speed-app".to_string(), SPEED.to_string()),
-                ("speed-build".to_string(), SPEED_BUILD.to_string()),
-            ]
-            .into_iter()
-            .collect()
-        };
-        let changed = if self.law_change.is_some() {
-            vec![".gatekeeper/gates/law-new.toml".into()]
-        } else {
-            vec![]
-        };
+        if self.law_change.is_some() {
+            return Some(Box::new(FakeLab {
+                changed: vec![".gatekeeper/gates/law-new.toml".into()],
+                law_change: self.law_change.clone(),
+                ..FakeLab::default()
+            }));
+        }
+        let recipes = [
+            ("speed-app", SPEED),
+            ("speed-build", SPEED_BUILD),
+            ("invariants", PROOFS),
+        ];
+        let changed = self.values.contains_key("kani-proofs").then(|| "src/lib.rs".into());
         Some(Box::new(FakeLab {
-            recipes,
+            recipes: recipes.map(|(job, text)| (job.into(), text.into())).into(),
             values: self.values.clone(),
-            changed,
-            measured: vec![],
-            broken: vec![],
-            network_ab: None,
-            law_change: self.law_change.clone(),
+            changed: changed.into_iter().collect(),
+            ..FakeLab::default()
         }))
     }
 }
@@ -216,8 +216,7 @@ fn a_ratchet_job_with_a_recipe_seeds_and_files_one_issue_a_week() -> Result<()> 
 #[test]
 fn filed_ideas_queue_whole_goal_and_10x_ideas_ahead_of_the_rest() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(speed_job(), Arc::new(DummyWorktree { checks_ok: true }))?;
-    let job_issue = host.create_issue("speed-app: demo week of 2026-12-14", "", &[])?;
-    svc.queue_add("demo", job_issue.number, "test")?;
+    let job_issue = crate::tests::queued(&svc, &host, "speed-app: demo week of 2026-12-14", "")?;
     svc.with_store(|s| store::record_job_issue(s, "demo", "speed-app", job_issue.number, Some("perf"), "test"))?;
 
     let small = file::file_idea(
@@ -370,8 +369,7 @@ fn sh(dir: &Path, cmd: &str) -> Result<()> {
 #[test]
 fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     use crate::ratchet::lab::{GitLab, ShellRunner};
-    let root = std::env::temp_dir().join(format!("drv-ratchet-git-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
+    let root = crate::scratch::ScratchDir::new("ratchet-git")?;
     let head = root.join("issue-5");
     std::fs::create_dir_all(head.join(".drover/ratchet"))?;
     let recipe = "[[metric]]\nname = \"n\"\nunit = \"lines\"\nbetter = \"lower\"\nmeasure = \"cat n.txt\"\n";
@@ -395,9 +393,8 @@ fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
     let metric = metrics.first().ok_or_else(|| anyhow!("no metric"))?;
     assert_eq!(lab.ab(metric)?, (vec![100.0], vec![60.0]));
     assert!(root.join("issue-5-ratchet-base/n.txt").exists());
-    let slow = ShellRunner::default().exec_within(&head, "sleep 5; echo 1", std::time::Duration::from_millis(50), &[]);
+    let slow = ShellRunner::default().exec_within(&head, "sleep 5; echo 1", std::time::Duration::from_millis(50));
     assert!(slow.is_err_and(|e| e.to_string().contains("past its budget")));
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
@@ -405,12 +402,10 @@ fn the_git_lab_measures_base_and_head_from_the_base_recipe() -> Result<()> {
 fn a_measure_child_with_redirected_stdout_does_not_outlive_it() -> Result<()> {
     use crate::ratchet::lab::ShellRunner;
     use crate::ratchet::measure::Runner;
-    let dir = std::env::temp_dir().join(format!("drv-ratchet-redirect-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("ratchet-redirect")?;
     let out = ShellRunner::default().run(&dir, "sleep 30 >/dev/null 2>&1 & echo $!", 60)?;
     let pid = out.trim().to_string();
     let stopped = super::process::stops_soon(&pid)?;
-    drop(std::fs::remove_dir_all(&dir));
     assert!(stopped, "background child {pid} outlived its measure");
     Ok(())
 }
@@ -419,35 +414,29 @@ fn a_measure_child_with_redirected_stdout_does_not_outlive_it() -> Result<()> {
 fn a_measure_leaving_a_child_running_still_returns() -> Result<()> {
     use crate::ratchet::lab::ShellRunner;
     use crate::ratchet::measure::Runner;
-    let dir = std::env::temp_dir().join(format!("drv-ratchet-child-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("ratchet-child")?;
     let out = ShellRunner::default().run(&dir, "(sleep 30; echo late) & echo 7", 60)?;
     assert_eq!(out.trim(), "7");
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
 #[test]
 fn the_git_lab_names_a_missing_integration_ref() -> Result<()> {
     use crate::ratchet::lab::GitLab;
-    let dir = std::env::temp_dir().join(format!("drv-ratchet-noorigin-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("ratchet-noorigin")?;
     sh(
         &dir,
         "git init -q -b x && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m a",
     )?;
     let err = GitLab::new(&dir, "staging", 1, 1).base_sha();
     assert!(err.is_err_and(|e| e.to_string().contains("`origin/staging` is missing")));
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
 #[test]
 fn counterexample_files_bug_repro_at_queue_front_and_enforces_lane() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(speed_job(), Arc::new(DummyWorktree { checks_ok: true }))?;
-    let existing = host.create_issue("normal work", "", &[])?;
-    svc.queue_add("demo", existing.number, "test")?;
+    let existing = crate::tests::queued(&svc, &host, "normal work", "")?;
     let bug_job = host.create_issue("bug-tests: demo week of 2026-12-14", "", &["ratchet".into()])?;
     let inv_job = host.create_issue("invariants: demo week of 2026-12-14", "", &["ratchet".into()])?;
     let speed = host.create_issue("speed-app: demo week of 2026-12-14", "", &["ratchet".into()])?;
@@ -500,23 +489,40 @@ fn sample_law_change(about: &str) -> crate::ratchet::invariants::LawListChange {
     })
 }
 
-#[test]
-fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<()> {
-    let wt = Arc::new(RatchetWorktree::with_law_change(
-        "law-ok",
-        "L4: never drop ratchet rows",
-    )?);
+type LawChange = (DroverService, FakeHost, Arc<FakeLaneRunner>, HostPr);
+
+fn built_law_change(name: &str, about: &str) -> Result<LawChange> {
+    let wt = Arc::new(RatchetWorktree::with_law_change(name, about)?);
     let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = host.create_issue("add L4 law", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "add a law", "")?;
     svc.drive_now(Some("demo"), "test")?;
-    host.create_pr(
-        "add L4",
+    let pr = host.create_pr(
+        "add a law",
         &format!("Fixes #{}", issue.number),
         "drover/issue-1",
         "staging",
     )?;
     finish(&lanes, "drv-demo-1-impl", "done")?;
+    Ok((svc, host, lanes, pr))
+}
+
+fn open_ask(svc: &DroverService) -> Result<AskRecord> {
+    let mut asks = svc.list_asks(Some("demo"), true)?.into_iter();
+    asks.next().ok_or_else(|| anyhow!("no ask"))
+}
+
+fn assert_reviewed_and_merged(svc: &DroverService, lanes: &FakeLaneRunner) -> Result<()> {
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
+    finish(lanes, "drv-demo-1-review", "VERDICT: PASS")?;
+    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
+        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
+    assert!(merged);
+    Ok(())
+}
+
+#[test]
+fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<()> {
+    let (svc, _host, lanes, _pr) = built_law_change("law-ok", "L4: never drop ratchet rows")?;
 
     let r1 = svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&r1, "opened law-list owner ask"), "{r1:?}");
@@ -531,36 +537,17 @@ fn law_list_change_requires_owner_approval_and_merges_once_approved() -> Result<
         .all(|r| r.actions.is_empty()));
 
     svc.answer_ask(&ask.id, "approve", "owner")?;
-    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
-    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
-    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
-        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
-    assert!(merged);
+    assert_reviewed_and_merged(&svc, &lanes)?;
     assert_eq!(svc.list_asks(Some("demo"), false)?.len(), 1, "one ask for this digest");
     Ok(())
 }
 
 #[test]
 fn law_list_rejection_blocks_merge_and_triggers_fix_round() -> Result<()> {
-    let wt = Arc::new(RatchetWorktree::with_law_change("law-rej", "L5: overly broad law")?);
-    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = host.create_issue("add L5 law", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
-    svc.drive_now(Some("demo"), "test")?;
-    let pr = host.create_pr(
-        "add L5",
-        &format!("Fixes #{}", issue.number),
-        "drover/issue-1",
-        "staging",
-    )?;
-    finish(&lanes, "drv-demo-1-impl", "done")?;
+    let (svc, _host, _lanes, pr) = built_law_change("law-rej", "L5: overly broad law")?;
 
     svc.drive_now(Some("demo"), "test")?;
-    let ask = svc
-        .list_asks(Some("demo"), true)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no ask"))?;
+    let ask = open_ask(&svc)?;
     svc.answer_ask(&ask.id, "reject", "owner")?;
 
     let refusal =
@@ -573,28 +560,10 @@ fn law_list_rejection_blocks_merge_and_triggers_fix_round() -> Result<()> {
 
 #[test]
 fn law_list_free_text_answer_leaves_digest_undecided_and_reopens_ask() -> Result<()> {
-    let wt = Arc::new(RatchetWorktree::with_law_change(
-        "law-freetext",
-        "L6: never skip checks",
-    )?);
-    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = host.create_issue("add L6 law", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
-    svc.drive_now(Some("demo"), "test")?;
-    host.create_pr(
-        "add L6",
-        &format!("Fixes #{}", issue.number),
-        "drover/issue-1",
-        "staging",
-    )?;
-    finish(&lanes, "drv-demo-1-impl", "done")?;
+    let (svc, _host, lanes, _pr) = built_law_change("law-freetext", "L6: never skip checks")?;
 
     svc.drive_now(Some("demo"), "test")?;
-    let ask1 = svc
-        .list_asks(Some("demo"), true)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no ask"))?;
+    let ask1 = open_ask(&svc)?;
     let digest =
         crate::ratchet::invariants::extract_ask_digest(&ask1.question).ok_or_else(|| anyhow!("missing digest"))?;
 
@@ -615,38 +584,16 @@ fn law_list_free_text_answer_leaves_digest_undecided_and_reopens_ask() -> Result
         .all(|r| r.actions.is_empty()));
 
     svc.answer_ask(&ask2.id, "approve", "owner")?;
-    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
-    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
-    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
-        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
-    assert!(merged);
+    assert_reviewed_and_merged(&svc, &lanes)?;
     Ok(())
 }
 
 #[test]
 fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> {
-    let wt = Arc::new(RatchetWorktree::with_law_change(
-        "law-carry",
-        "L7: approval follows digest across heads",
-    )?);
-    let (svc, host, lanes) = demo_service_with(RepoConfig::default(), wt)?;
-    let issue = host.create_issue("add L7 law", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
-    svc.drive_now(Some("demo"), "test")?;
-    let pr = host.create_pr(
-        "add L7",
-        &format!("Fixes #{}", issue.number),
-        "drover/issue-1",
-        "staging",
-    )?;
-    finish(&lanes, "drv-demo-1-impl", "done")?;
+    let (svc, host, lanes, pr) = built_law_change("law-carry", "L7: approval follows digest across heads")?;
 
     svc.drive_now(Some("demo"), "test")?;
-    let ask = svc
-        .list_asks(Some("demo"), true)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no ask"))?;
+    let ask = open_ask(&svc)?;
     svc.answer_ask(&ask.id, "approve", "owner")?;
 
     let new_sha = "b".repeat(40);
@@ -663,11 +610,7 @@ fn law_list_approval_carries_across_later_head_with_same_digest() -> Result<()> 
     let refusal = svc.with_store_ro(|s| crate::ratchet::invariants::merge_law_refusal(s, "demo", 1, &new_sha))??;
     assert_eq!(refusal, None);
 
-    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
-    finish(&lanes, "drv-demo-1-review", "VERDICT: PASS")?;
-    let merged = acted(&svc.drive_now(Some("demo"), "test")?, "merged PR")
-        || acted(&svc.drive_now(Some("demo"), "test")?, "merged PR");
-    assert!(merged);
+    assert_reviewed_and_merged(&svc, &lanes)?;
     Ok(())
 }
 
@@ -726,8 +669,7 @@ fn bug_tests_counts_only_merged_bug_or_repro_issues_from_drover_log() -> Result<
     let expected: std::collections::BTreeSet<u64> = [bug1.number, cx.issue].into_iter().collect();
     assert_eq!(fixed, expected);
 
-    let root = std::env::temp_dir().join(format!("drv-ratchet-fixed-bugs-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&root));
+    let root = crate::scratch::ScratchDir::new("ratchet-fixed-bugs")?;
     let head = root.join("issue-10");
     init_bug_tests_git_repo(&head, bug1.number, feat.number, open_bug.number)?;
 
@@ -756,12 +698,10 @@ fn bug_tests_counts_only_merged_bug_or_repro_issues_from_drover_log() -> Result<
 
     let lines = crate::ratchet::job::measure_for_repo(&svc, "demo", &head, "bug-tests", Some("bugs-covered-rust"))?;
     assert_eq!(lines.first().map(|l| l.median), Some(2.0));
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
 fn init_git_repo(dir: &Path, files: &[(&str, &str)]) -> Result<()> {
-    drop(std::fs::remove_dir_all(dir));
     std::fs::create_dir_all(dir)?;
     for (rel, content) in files {
         let path = dir.join(rel);
@@ -875,7 +815,7 @@ const SHRINK_LANG_CASES: &[ShrinkLangCase] = &[
 #[test]
 fn shrink_builtin_recipes_measure_non_test_src_lines_for_all_five_languages() -> Result<()> {
     for case in SHRINK_LANG_CASES {
-        let dir = std::env::temp_dir().join(format!("drv-shrink-{}-{}", case.label, std::process::id()));
+        let dir = crate::scratch::ScratchDir::new(case.label)?;
         init_git_repo(&dir, case.files)?;
         let lines = crate::ratchet::job::measure(&dir, "shrink", None, 1)?;
         assert_eq!(lines.len(), 1, "{}: {lines:?}", case.label);
@@ -891,7 +831,6 @@ fn shrink_builtin_recipes_measure_non_test_src_lines_for_all_five_languages() ->
             got.median
         );
         assert!(got.band_pct.abs() < f64::EPSILON, "{}: band 0", case.label);
-        drop(std::fs::remove_dir_all(&dir));
     }
     Ok(())
 }
@@ -996,13 +935,7 @@ fn builtin_shrink_runs_weekly_and_seeds_held_counts() -> Result<()> {
 #[test]
 fn builtin_shrink_honors_enabled_false() -> Result<()> {
     let mut cfg = RepoConfig::default();
-    cfg.job.insert(
-        "shrink".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..ScheduledJobConfig::default()
-        },
-    );
+    cfg.job.insert("shrink".into(), job_off());
     let wt = Arc::new(RatchetWorktree::new("shrink-off", &[])?);
     let (svc, _host, _lanes) = demo_service_with(cfg, wt)?;
     let reports = svc.run_due_jobs(true, Some("demo"), "test")?;
@@ -1010,8 +943,8 @@ fn builtin_shrink_honors_enabled_false() -> Result<()> {
     Ok(())
 }
 
-fn setup_shrink_branch(name: &str) -> Result<(PathBuf, PathBuf)> {
-    let root = std::env::temp_dir().join(format!("drv-shrink-{name}-{}", std::process::id()));
+fn setup_shrink_branch(name: &str) -> Result<(crate::scratch::ScratchDir, PathBuf)> {
+    let root = crate::scratch::ScratchDir::new(&format!("shrink-{name}"))?;
     let head = root.join("issue-7");
     init_git_repo(
         &head,
@@ -1034,7 +967,7 @@ fn shrink_guard_run_skips_feature_prs_and_flags_next_run_slip() -> Result<()> {
     use crate::ratchet::check::{self, Pr};
     use crate::ratchet::lab::GitLab;
 
-    let (root, head) = setup_shrink_branch("feat")?;
+    let (_root, head) = setup_shrink_branch("feat")?;
     let store = crate::db::Store::open_memory()?;
     let mut lab = GitLab::new(&head, "staging", 1, 5);
     let feature_pr = Pr {
@@ -1064,7 +997,6 @@ fn shrink_guard_run_skips_feature_prs_and_flags_next_run_slip() -> Result<()> {
     let next = store::record_run(&store, "demo", "shrink", "feat1", &host, &sample(4.0), "test")?;
     assert_eq!(next.first().map(|(_, s, _)| s), Some(&store::Step::Slip));
 
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
@@ -1073,7 +1005,7 @@ fn shrink_pr_blocks_regressions_and_moves_held_on_cuts() -> Result<()> {
     use crate::ratchet::check::{self, Pr};
     use crate::ratchet::lab::GitLab;
 
-    let (root, head) = setup_shrink_branch("own")?;
+    let (_root, head) = setup_shrink_branch("own")?;
     let store = crate::db::Store::open_memory()?;
     let mut lab = GitLab::new(&head, "staging", 1, 5);
     store::record_job_issue(&store, "demo", "shrink", 7, Some("refactor"), "test")?;
@@ -1112,15 +1044,13 @@ fn shrink_pr_blocks_regressions_and_moves_held_on_cuts() -> Result<()> {
         Some(1.0)
     );
 
-    drop(std::fs::remove_dir_all(&root));
     Ok(())
 }
 
 #[test]
 fn shrink_removal_enforces_ratchet_lane() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: true }))?;
-    let speed_issue = host.create_issue("speed-app: demo week of 2026-12-14", "", &[])?;
-    svc.queue_add("demo", speed_issue.number, "test")?;
+    let speed_issue = crate::tests::queued(&svc, &host, "speed-app: demo week of 2026-12-14", "")?;
     svc.with_store(|s| store::record_job_issue(s, "demo", "speed-app", speed_issue.number, Some("perf"), "test"))?;
 
     let wrong_job = file::file_removal(&svc, "demo", speed_issue.number, "remove flag", "evidence", "test")
@@ -1138,8 +1068,7 @@ fn shrink_removal_enforces_ratchet_lane() -> Result<()> {
 #[test]
 fn shrink_removal_files_unqueued_proposal_and_acts_on_owner_answer() -> Result<()> {
     let (svc, host, _lanes) = demo_service_with(RepoConfig::default(), Arc::new(DummyWorktree { checks_ok: true }))?;
-    let shrink_issue = host.create_issue("shrink: demo week of 2026-12-14", "", &[])?;
-    svc.queue_add("demo", shrink_issue.number, "test")?;
+    let shrink_issue = crate::tests::queued(&svc, &host, "shrink: demo week of 2026-12-14", "")?;
     svc.with_store(|s| store::record_job_issue(s, "demo", "shrink", shrink_issue.number, Some("refactor"), "test"))?;
 
     let first = file::file_removal(
@@ -1229,13 +1158,7 @@ fn builtin_speed_app_and_speed_build_run_by_default_and_honor_disable() -> Resul
     );
 
     let mut cfg = RepoConfig::default();
-    cfg.job.insert(
-        "speed-build".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..ScheduledJobConfig::default()
-        },
-    );
+    cfg.job.insert("speed-build".into(), job_off());
     let wt_off = Arc::new(RatchetWorktree::new("builtins-off", &[])?);
     let (svc_off, _host_off, _lanes_off) = demo_service_with(cfg, wt_off)?;
     let rep_off = svc_off.run_due_jobs(true, Some("demo"), "test")?;
@@ -1350,13 +1273,7 @@ fn run_due_jobs_nonblocking_returns_while_ratchet_runs_in_background() -> Result
         finished: (Mutex::new(false), Condvar::new()),
     });
     let mut cfg = RepoConfig::default();
-    cfg.job.insert(
-        "speed-build".into(),
-        ScheduledJobConfig {
-            enabled: false,
-            ..ScheduledJobConfig::default()
-        },
-    );
+    cfg.job.insert("speed-build".into(), job_off());
     let (svc, _host, _lanes) = demo_service_with(cfg, wt.clone())?;
     let svc = Arc::new(svc);
 
@@ -1377,6 +1294,9 @@ fn run_due_jobs_nonblocking_returns_while_ratchet_runs_in_background() -> Result
         !events(&svc, "job-speed-app")?.is_empty(),
         "background ratchet worker must record job-speed-app event"
     );
+    while Arc::strong_count(&svc) > 1 {
+        std::thread::yield_now();
+    }
     Ok(())
 }
 
@@ -1387,9 +1307,7 @@ fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
     use crate::ratchet::recipe;
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("drv's space path-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::scratch::ScratchDir::new("drv's space path")?;
     let bin = dir.join("drover");
     std::fs::write(&bin, "#!/bin/sh\necho 42\n")?;
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
@@ -1414,16 +1332,13 @@ fn shell_runner_executes_quoted_drover_path_with_spaces() -> Result<()> {
         let out = ShellRunner::default().run(&dir, &cmd, 10)?;
         assert_eq!(out.trim(), "42", "measure={measure_toml} cmd={cmd}");
     }
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
 #[test]
 fn config_and_runner_refuse_custom_cmd_on_builtin_ratchet_job_names() -> Result<()> {
     for job in ["speed-app", "speed-build", "shrink", "bug-tests", "invariants"] {
-        let dir = std::env::temp_dir().join(format!("drv-builtin-cmd-{job}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::ScratchDir::new(&format!("builtin-cmd-{job}"))?;
         let cfg_path = dir.join("drover.toml");
         std::fs::write(
             &cfg_path,
@@ -1432,7 +1347,6 @@ fn config_and_runner_refuse_custom_cmd_on_builtin_ratchet_job_names() -> Result<
             ),
         )?;
         let err = crate::config::Config::load(&cfg_path);
-        drop(std::fs::remove_dir_all(&dir));
         assert!(
             err.is_err_and(|e| e.to_string().contains(job) && e.to_string().contains("cmd")),
             "expected Config::load to refuse `cmd` on built-in ratchet job `{job}`"
@@ -1480,10 +1394,9 @@ impl WorktreeManager for CountingRatchetWorktree {
 }
 
 struct SharedRatchetFixture {
-    state_dir: PathBuf,
+    _state_dir: crate::scratch::ScratchDir,
     host: crate::host::fake::FakeHost,
     daemon_wt: Arc<GatedRatchetWorktree>,
-    cli_wt: Arc<CountingRatchetWorktree>,
     cli_calls: Arc<std::sync::atomic::AtomicUsize>,
     svc_daemon: Arc<DroverService>,
     svc_cli: Arc<DroverService>,
@@ -1505,13 +1418,7 @@ fn shared_ratchet_config(db_path: PathBuf) -> crate::config::Config {
         "hotspots",
         "setup",
     ] {
-        repo_cfg.job.insert(
-            disabled.into(),
-            ScheduledJobConfig {
-                enabled: false,
-                ..ScheduledJobConfig::default()
-            },
-        );
+        repo_cfg.job.insert(disabled.into(), job_off());
     }
     crate::config::Config {
         state_db: db_path,
@@ -1525,9 +1432,7 @@ impl SharedRatchetFixture {
         use std::sync::atomic::AtomicUsize;
         use std::sync::{Condvar, Mutex};
 
-        let state_dir = std::env::temp_dir().join(format!("drv-ratchet-lock-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&state_dir));
-        std::fs::create_dir_all(&state_dir)?;
+        let state_dir = crate::scratch::ScratchDir::new(&format!("ratchet-lock-{name}"))?;
         let db_path = state_dir.join("drover.db");
         let cfg = shared_ratchet_config(db_path.clone());
         let host = crate::host::fake::FakeHost::new();
@@ -1548,34 +1453,24 @@ impl SharedRatchetFixture {
             std::fs::write(app_dir.join("speed-app.toml"), SPEED)?;
         }
         let open_svc = |wt: Arc<dyn WorktreeManager>| -> Result<Arc<DroverService>> {
-            let h = host.clone();
-            Ok(Arc::new(DroverService::with_components(
+            Ok(Arc::new(crate::tests::service_on(
                 cfg.clone(),
                 crate::db::Store::open(&db_path)?,
                 Arc::new(crate::shed::FakeLaneRunner::new()),
                 wt,
-                Arc::new(move |_| Ok(Box::new(h.clone()))),
+                &host,
             )))
         };
         let svc_daemon = open_svc(daemon_wt.clone())?;
-        let svc_cli = open_svc(cli_wt.clone())?;
+        let svc_cli = open_svc(cli_wt)?;
         Ok(Self {
-            state_dir,
+            _state_dir: state_dir,
             host,
             daemon_wt,
-            cli_wt,
             cli_calls,
             svc_daemon,
             svc_cli,
         })
-    }
-}
-
-impl Drop for SharedRatchetFixture {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.daemon_wt.inner.root));
-        drop(std::fs::remove_dir_all(&self.cli_wt.inner.root));
-        drop(std::fs::remove_dir_all(&self.state_dir));
     }
 }
 
@@ -1645,13 +1540,7 @@ fn speed_app_only_repo_cfg() -> RepoConfig {
         "hotspots",
         "setup",
     ] {
-        cfg.job.insert(
-            disabled.into(),
-            ScheduledJobConfig {
-                enabled: false,
-                ..ScheduledJobConfig::default()
-            },
-        );
+        cfg.job.insert(disabled.into(), job_off());
     }
     cfg
 }
@@ -1697,7 +1586,6 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
         1,
         "duplicate requests while active must not run a second pass"
     );
-    drop(std::fs::remove_dir_all(&wt_dup.inner.root));
 
     let wt = Arc::new(GatedRatchetWorktree {
         inner: RatchetWorktree::new("worker-dedupe", &[])?,
@@ -1730,7 +1618,6 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
     assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
     assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
     assert_eq!(events(&svc, "job-speed-app")?.len(), 2);
-    drop(std::fs::remove_dir_all(&wt.inner.root));
     Ok(())
 }
 
@@ -1807,7 +1694,6 @@ fn ratchet_worker_recovers_after_panic_and_clears_running_and_poisoned_lock() ->
     assert!(again.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
     assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
     assert_eq!(svc.ratchet_worker_snapshot(), (false, 0));
-    drop(std::fs::remove_dir_all(&wt.inner.root));
     Ok(())
 }
 
@@ -1831,7 +1717,6 @@ fn ratchet_worker_records_error_event_when_background_run_fails() -> Result<()> 
         err_evs.iter().any(|v| v["status"] == "error"),
         "background ratchet lock failure must record a job-ratchet error event: {err_evs:?}"
     );
-    drop(std::fs::remove_dir_all(&wt.root));
     Ok(())
 }
 
@@ -1927,7 +1812,6 @@ fn ratchet_worker_spawn_failure_does_not_strand_pending_or_report_queued() -> Re
     assert!(ok_reports.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
     assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
     assert_eq!(events(&svc, "job-speed-app")?.len(), 1);
-    drop(std::fs::remove_dir_all(&wt.root));
     Ok(())
 }
 
@@ -1962,6 +1846,5 @@ fn run_due_jobs_nonblocking_preserves_non_ratchet_reports_when_listing_ratchet_f
             .any(|r| r.job == "ratchet" && r.status == "error" && r.detail.contains("simulated store error")),
         "expected ratchet error report: {reports:?}"
     );
-    drop(std::fs::remove_dir_all(&wt.root));
     Ok(())
 }

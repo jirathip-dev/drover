@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use serde_json::json;
 
-pub const REMOVAL_ASK_KIND: &str = "ratchet-removal";
+pub(crate) const REMOVAL_ASK_KIND: &str = "ratchet-removal";
 pub(crate) const REMOVAL_QUEUE_OPTION: &str = "queue it";
 pub(crate) const REMOVAL_KEEP_OPTION: &str = "keep it";
 
@@ -68,6 +68,11 @@ fn require_ratchet_job_issue(svc: &impl ServiceApi, repo: &str, from: u64) -> Re
     Ok(job)
 }
 
+fn refuse_names(svc: &impl ServiceApi, repo: &str, title: &str, body: &str) -> Result<()> {
+    let typed = [("title", title), ("text", body)];
+    svc.read_cfg()?.repo(repo)?.refuse_typed_names(typed)
+}
+
 /// File idea `title` from ratchet job issue `from` on `repo`.
 pub fn file_idea(
     svc: &impl ServiceApi,
@@ -90,6 +95,7 @@ pub fn file_idea(
     if title.trim().is_empty() {
         bail!("an idea needs a --title");
     }
+    refuse_names(svc, repo, title, body)?;
     let cfg = svc.config_snapshot()?;
     let label = crate::config::labels::architect_label(cfg.repo(repo)?);
     let body = format!(
@@ -140,6 +146,7 @@ pub fn file_counterexample(
     if trimmed_title.is_empty() {
         bail!("a counterexample needs a --title");
     }
+    refuse_names(svc, repo, title, body)?;
     let full_body = format!(
         "{}\n\n---\nCounterexample filed by `drover ratchet file --kind counterexample` from #{from} (`{job}`).\n",
         body.trim_end()
@@ -189,6 +196,7 @@ pub fn file_removal(
     if title.trim().is_empty() {
         bail!("a removal proposal needs a --title");
     }
+    refuse_names(svc, repo, title, body)?;
     let full_title = proposal_title(title);
     let full_body = format!(
         "{}\n\n---\nFeature removal proposal filed by `drover ratchet file --kind removal` from #{from} (`{job}`).\n\
@@ -215,7 +223,7 @@ pub fn file_removal(
     })
 }
 
-pub fn apply_removal_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
+pub(crate) fn apply_removal_ask_answer(svc: &impl ServiceApi, ask: &AskRecord, actor: &str) {
     let (Some(issue_n), Some(answer)) = (ask.issue, ask.answer.as_deref().map(str::trim)) else {
         return;
     };

@@ -1,17 +1,18 @@
-use super::DummyWorktree;
+use super::{add_rate_limited_lane, push_service_on, pushed_titles, DummyWorktree};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::host::fake::FakeHost;
-use crate::host::RepoHost;
 use crate::model::{binding_window, normalize_windows, AccountInfo, AccountSummary, QuotaWindow, UsageWindow};
 use crate::service::DroverService;
-use crate::shed::{provider_of, FakeLaneRunner, ShedRunner};
+use crate::shed::{provider_of, FakeLaneRunner, LaneRunner, ShedRunner};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use shed_client::fake::Server;
 use shed_client::proto::Method;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+mod starts;
 
 fn service_with_shed(agent: &str, socket: &std::path::Path) -> Result<DroverService> {
     let host = FakeHost::new();
@@ -30,12 +31,12 @@ fn service_with_shed(agent: &str, socket: &std::path::Path) -> Result<DroverServ
         repo: repos,
         ..Config::default()
     };
-    Ok(DroverService::with_components(
+    Ok(crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         Arc::new(ShedRunner::new(socket)),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &host,
     ))
 }
 
@@ -444,8 +445,7 @@ fn antigravity_acp_rotation_and_status_share_normalized_provider() -> Result<()>
             ..RepoConfig::default()
         },
     );
-    let host_clone = host.clone();
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         Config {
             repo: repos,
             ..Config::default()
@@ -453,7 +453,7 @@ fn antigravity_acp_rotation_and_status_share_normalized_provider() -> Result<()>
         Store::open_memory()?,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
+        &host,
     );
     lanes.with_state(|s| {
         s.accounts.insert(
@@ -465,8 +465,7 @@ fn antigravity_acp_rotation_and_status_share_normalized_provider() -> Result<()>
         );
     })?;
 
-    let issue = host.create_issue("Rotate AG", "AC: done", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Rotate AG", "AC: done")?;
     svc.drive_now(Some("demo"), "test")?;
     lanes.with_state(|s| {
         if let Some(l) = s.lanes.get_mut("drv-demo-1-impl") {
@@ -481,5 +480,43 @@ fn antigravity_acp_rotation_and_status_share_normalized_provider() -> Result<()>
     assert_eq!(ag.active.as_deref(), Some("work-syn"));
     assert_eq!(ag.rotation, vec!["work".to_string(), "work-syn".to_string()]);
     assert_eq!(ag.accounts.len(), 2);
+    Ok(())
+}
+
+struct FlakyLanes {
+    inner: FakeLaneRunner,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl LaneRunner for FlakyLanes {
+    fn list_lanes(&self, repo: Option<&str>) -> Result<Vec<crate::model::LaneInfo>> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("shed unavailable");
+        }
+        self.inner.list_lanes(repo)
+    }
+    fn stop_lane(&self, name: &str) -> Result<crate::shed::Left> {
+        self.inner.stop_lane(name)
+    }
+    fn kill_lane(&self, name: &str) -> Result<crate::shed::Closed> {
+        self.inner.kill_lane(name)
+    }
+    drover_lanes::lane_calls!(self.inner: spawn_lane read_lane close_lane send_lane);
+}
+
+#[test]
+fn a_failed_lane_listing_does_not_re_alert_an_ongoing_rate_limit() -> Result<()> {
+    let lanes = Arc::new(FlakyLanes {
+        inner: FakeLaneRunner::new(),
+        fail: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (svc, fake) = push_service_on(Store::open_memory()?, lanes.clone(), Some("mailto:owner@example.com"))?;
+    add_rate_limited_lane(&lanes.inner)?;
+    svc.drive_now(Some("demo"), "test")?;
+    lanes.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    svc.drive_now(Some("demo"), "test")?;
+    lanes.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    svc.drive_now(Some("demo"), "test")?;
+    assert_eq!(pushed_titles(&fake)?, vec!["demo is rate-limited"]);
     Ok(())
 }

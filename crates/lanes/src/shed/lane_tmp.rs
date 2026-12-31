@@ -1,8 +1,9 @@
 use crate::check_env::intercept_cache;
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::LaneInfo;
+use crate::process::SAVED_ANSWERS;
 use crate::scratch::{short_base, ScratchDir};
-use crate::shed::{HeldWorktree, PrunedLaneTmp};
+use crate::shed::HeldWorktree;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,14 +11,35 @@ use std::fs::{self, File, FileTimes, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod users;
 
 const LABEL: &str = "lane";
 const OWNER: &str = "owner.json";
+const ENDED: &str = "ended";
+const SURE: &[u8] = b"sure";
 const TMP: &str = "t";
 const TOOLS: &str = "tools";
 const HOST_TMP_ENV: &str = "DROVER_HOST_TMPDIR";
 const START_GRACE: Duration = Duration::from_mins(5);
+const KEPT: Duration = Duration::from_hours(24);
+const KEPT_ON_LOW_DISK: Duration = Duration::from_hours(1);
+
+#[derive(Debug, Default)]
+pub struct PrunedLaneTmp {
+    pub removed: Vec<String>,
+    /// Those of `removed` that went before their time, because disk space was short.
+    pub early: Vec<EarlyLaneTmp>,
+    pub held: Vec<HeldWorktree>,
+}
+
+/// A lane's temporary directory that went before its time, because free disk space was below the limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlyLaneTmp {
+    pub dir: String,
+    pub bytes: u64,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Owner {
@@ -94,6 +116,7 @@ impl LaneTmp {
     }
 
     pub(crate) fn create(&self, lane: &str, cwd: &Path, env: &mut BTreeMap<String, String>) -> Result<Option<Fresh>> {
+        env.entry(SAVED_ANSWERS.into()).or_insert_with(|| "0".into());
         if env.contains_key("TMPDIR") {
             return Ok(None);
         }
@@ -126,16 +149,28 @@ impl LaneTmp {
         Claim(self.held(|name| name == lane))
     }
 
-    pub(super) fn prune(&self, now: SystemTime, list: impl FnOnce() -> Result<Vec<LaneInfo>>) -> Result<PrunedLaneTmp> {
-        let held = self.held(|_| true);
-        if held.is_empty() {
+    pub(super) fn prune(
+        &self,
+        now: SystemTime,
+        low: &dyn Fn(&Path) -> bool,
+        list: impl FnOnce() -> Result<Vec<LaneInfo>>,
+    ) -> Result<PrunedLaneTmp> {
+        let (mut waiting, open): (Vec<PathBuf>, Vec<PathBuf>) = self.dirs().partition(|dir| ended(dir).is_some());
+        let held: Vec<Held> = open.into_iter().filter_map(|dir| self.hold(dir, &|_| true)).collect();
+        if waiting.is_empty() && held.is_empty() {
             return Ok(PrunedLaneTmp::default());
         }
         let lanes = list()?;
-        let (alive, mut dead): (Vec<Held>, Vec<Held>) = held.into_iter().partition(|dir| {
-            lanes
-                .iter()
-                .any(|lane| lane.name == dir.lane && !matches!(lane.state.as_str(), "exited" | "gone"))
+        let lives = |name: &str| {
+            let live = |lane: &LaneInfo| !matches!(lane.state.as_str(), "exited" | "gone");
+            lanes.iter().any(|lane| lane.name == name && live(lane))
+        };
+        let (alive, mut dead): (Vec<Held>, Vec<Held>) = held.into_iter().partition(|dir| lives(&dir.lane));
+        let listed = |name: &str| lanes.iter().any(|lane| lane.name == name);
+        let came_back = |name: &str| listed(name) && !alive.iter().chain(&dead).any(|dir| dir.lane == name);
+        waiting.retain(|dir| {
+            let back = self.hold(dir.clone(), &came_back).filter(Held::is_unsure);
+            back.is_none_or(|back| fs::remove_file(back.root.join(ENDED)).is_err())
         });
         for dir in alive {
             refresh(&dir.root, now);
@@ -144,10 +179,47 @@ impl LaneTmp {
             let made = dir.root.join(OWNER).metadata().and_then(|meta| meta.modified());
             made.is_ok_and(|made| now.duration_since(made).is_ok_and(|age| age >= START_GRACE))
         });
-        Ok(Claim(dead).remove())
+        for dir in dead {
+            dir.mark_ended(now, listed(&dir.lane));
+        }
+        Ok(self.remove_ended(waiting, now, low))
+    }
+
+    fn remove_ended(&self, waiting: Vec<PathBuf>, now: SystemTime, low: &dyn Fn(&Path) -> bool) -> PrunedLaneTmp {
+        let mut pruned = PrunedLaneTmp::default();
+        let since = |dir: &Path| ended(dir).and_then(|ended| now.duration_since(ended).ok());
+        let mut remove = |dir: PathBuf, after: Duration| {
+            let held = self.hold(dir, &|_| true);
+            let held = held.filter(|dir| since(&dir.root).is_some_and(|age| age >= after));
+            held.is_some_and(|dir| dir.remove(&mut pruned))
+        };
+        let (due, early): (Vec<PathBuf>, Vec<PathBuf>) = waiting
+            .into_iter()
+            .filter(|dir| since(dir).is_some_and(|age| age >= KEPT_ON_LOW_DISK))
+            .partition(|dir| since(dir).is_some_and(|age| age >= KEPT));
+        for dir in due {
+            remove(dir, KEPT);
+        }
+        let mut gone = Vec::new();
+        if early.iter().any(|dir| low(dir)) {
+            let mut early: Vec<(u64, PathBuf)> = early.into_iter().map(|dir| (users::size(&dir), dir)).collect();
+            early.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+            for (bytes, path) in early {
+                let dir = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if low(&path) && remove(path, KEPT_ON_LOW_DISK) {
+                    gone.push(EarlyLaneTmp { dir, bytes });
+                }
+            }
+        }
+        pruned.early = gone;
+        pruned
     }
 
     fn held(&self, wanted: impl Fn(&str) -> bool) -> Vec<Held> {
+        self.dirs().filter_map(|dir| self.hold(dir, &wanted)).collect()
+    }
+
+    fn dirs(&self) -> impl Iterator<Item = PathBuf> {
         let known = self
             .known_bases
             .as_ref()
@@ -161,16 +233,15 @@ impl LaneTmp {
         bases.dedup();
         let suffix = format!("-{LABEL}");
         bases
-            .iter()
+            .into_iter()
             .filter_map(|base| fs::read_dir(base).ok())
             .flat_map(Iterator::flatten)
-            .filter(|entry| {
+            .filter(move |entry| {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 name.starts_with("drv-") && name.ends_with(&suffix)
             })
-            .filter_map(|entry| self.hold(entry.path(), &wanted))
-            .collect()
+            .map(|entry| entry.path())
     }
 
     fn hold(&self, root: PathBuf, wanted: &impl Fn(&str) -> bool) -> Option<Held> {
@@ -195,21 +266,75 @@ impl LaneTmp {
     }
 }
 
+impl Held {
+    fn mark_ended(&self, at: SystemTime, sure: bool) {
+        let mark = self.root.join(ENDED);
+        drop(fs::remove_file(&mark));
+        if let Ok(mut file) = File::create_new(&mark) {
+            if sure {
+                drop(file.write_all(SURE));
+            }
+            drop(file.set_modified(at));
+        }
+    }
+
+    fn is_unsure(&self) -> bool {
+        let mark = self.root.join(ENDED).symlink_metadata();
+        mark.is_ok_and(|mark| mark.len() == 0)
+    }
+
+    fn remove(&self, pruned: &mut PrunedLaneTmp) -> bool {
+        let target = self.root.display().to_string();
+        let why = match users::in_use(&self.root) {
+            Ok(true) => "a process names the lane's temporary directory or has a file open in it".into(),
+            Err(e) => format!("cannot tell whether a process uses the lane's temporary directory: {e:#}"),
+            Ok(false) => match remove(&self.root) {
+                Ok(()) => {
+                    pruned.removed.push(target);
+                    return true;
+                }
+                Err(e) => format!("cannot remove the temporary directory of lane `{}`: {e}", self.lane),
+            },
+        };
+        pruned.held.push(HeldWorktree { target, why });
+        false
+    }
+}
+
 impl Claim {
-    pub(super) fn remove(self) -> PrunedLaneTmp {
-        let mut pruned = PrunedLaneTmp::default();
-        for dir in self.0 {
-            let target = dir.root.display().to_string();
-            match remove(&dir.root) {
-                Ok(()) => pruned.removed.push(target),
-                Err(e) => pruned.held.push(HeldWorktree {
-                    target,
-                    why: format!("cannot remove the temporary directory of lane `{}`: {e}", dir.lane),
-                }),
+    pub(super) fn is_open(&self) -> bool {
+        self.0.iter().any(|dir| ended(&dir.root).is_none())
+    }
+
+    pub(super) fn is_unsure(&self) -> bool {
+        self.0.iter().any(Held::is_unsure)
+    }
+
+    pub(super) fn reopen_unsure(&self) {
+        for dir in self.0.iter().filter(|dir| dir.is_unsure()) {
+            drop(fs::remove_file(dir.root.join(ENDED)));
+        }
+    }
+
+    pub(super) fn end(&self, now: SystemTime) -> Option<i64> {
+        for dir in &self.0 {
+            let before = ended(&dir.root);
+            if before.is_none() || dir.is_unsure() {
+                dir.mark_ended(before.unwrap_or(now), true);
             }
         }
-        pruned
+        self.kept_until(now)
     }
+
+    pub(super) fn kept_until(&self, now: SystemTime) -> Option<i64> {
+        let ends = self.0.iter().map(|dir| ended(&dir.root).unwrap_or(now));
+        let until = ends.max()?.checked_add(KEPT).filter(|until| *until > now)?;
+        i64::try_from(until.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()
+    }
+}
+
+fn ended(root: &Path) -> Option<SystemTime> {
+    root.join(ENDED).symlink_metadata().ok()?.modified().ok()
 }
 
 fn refresh(root: &Path, now: SystemTime) {
@@ -243,7 +368,11 @@ fn owned_dir(root: &Path) -> bool {
 fn remove(root: &Path) -> io::Result<()> {
     unlock_one_volume(root)?;
     let mut failed = None;
-    for entry in fs::read_dir(root)?.filter(|entry| !entry.as_ref().is_ok_and(|e| e.file_name() == OWNER)) {
+    for entry in fs::read_dir(root)?.filter(|entry| {
+        !entry
+            .as_ref()
+            .is_ok_and(|e| e.file_name() == OWNER || e.file_name() == ENDED)
+    }) {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             for child in fs::read_dir(entry.path())? {
@@ -255,6 +384,7 @@ fn remove(root: &Path) -> io::Result<()> {
     if let Some(err) = failed {
         return Err(err);
     }
+    fs::remove_file(root.join(ENDED))?;
     fs::remove_file(root.join(OWNER))?;
     fs::remove_dir(root)
 }

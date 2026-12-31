@@ -7,14 +7,15 @@ use std::collections::{BTreeSet, VecDeque};
 use std::process::Command;
 use std::time::Duration;
 
+pub(super) const RUNNING: &str = "running: ";
 const LIMIT_SECS: i64 = 60 * 60;
 const PS_TIMEOUT: Duration = Duration::from_secs(5);
 const FILE_WATCHER: &str = " fsmonitor--daemon run";
 const INTERPRETERS: [&str; 9] = ["node", "bun", "deno", "python", "ruby", "perl", "sh", "bash", "zsh"];
 
 #[derive(Debug)]
-struct Process {
-    pid: i32,
+pub(super) struct Process {
+    pub pid: i32,
     ppid: i32,
     pgid: i32,
     command: String,
@@ -50,7 +51,7 @@ impl Processes {
         self.0.get_or_init(|| read_processes().unwrap_or_default())
     }
 
-    fn tree(&self, root: i32) -> Vec<&Process> {
+    pub fn tree(&self, root: i32) -> Vec<&Process> {
         let all = self.all();
         let mut queue: VecDeque<&Process> = all.iter().filter(|p| p.pid == root).collect();
         queue.extend(all.iter().filter(|p| p.pgid == root && p.pid != root));
@@ -74,7 +75,7 @@ fn read_processes() -> Result<Vec<Process>> {
 
 pub(super) fn background_child(t: &TerminalInfo) -> Option<&str> {
     let reported = t.reported.as_ref().filter(|r| r.state == "running")?;
-    reported.note.as_deref()?.strip_prefix("running: ")
+    reported.note.as_deref()?.strip_prefix(RUNNING)
 }
 
 fn program_name(path: &str) -> &str {

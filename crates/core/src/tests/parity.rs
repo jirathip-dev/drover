@@ -1,6 +1,8 @@
-use super::{acted, demo_service_with, finish};
-use crate::config::{scrub_names, ProviderKind, RepoConfig, PRIVATE_NAMES_ENV};
+use super::{acted, demo_service_with, finish, service_on};
+use crate::config::{scrub_names, Config, ProviderKind, RepoConfig, PRIVATE_NAMES_ENV};
+use crate::db::Store;
 use crate::drive::{anvil_pr_howto, WorktreeManager};
+use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::IssueStage;
 use crate::service::DroverService;
@@ -8,6 +10,7 @@ use crate::shed::{
     follow_lane_events, kick_reason, lane_mcp_servers, FakeLaneRunner, LaneRunner, ShedRunner, SpawnSpec,
 };
 use anyhow::{anyhow, Result};
+use drover_lanes::test_support::{lane_spec, refused_prompt, AfterStart};
 use serde_json::{json, Value};
 use shed_client::fake::Server;
 use shed_client::proto::{EventKind, Method, RunParams};
@@ -23,9 +26,7 @@ struct RecordingWorktree {
 }
 
 impl WorktreeManager for RecordingWorktree {
-    fn prepare(&self, _repo_name: &str, _cfg: &RepoConfig, _issue: u64, _branch: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
-    }
+    crate::folders!(self, _ => self.dir.to_path_buf());
 
     fn run_checks(&self, _cwd: &Path, _check_cmd: &str, env: &BTreeMap<String, String>) -> Result<(bool, String)> {
         self.check_env
@@ -36,10 +37,6 @@ impl WorktreeManager for RecordingWorktree {
             false,
             "error: test acme_corp_fixture leaked Acme Corp into the log".into(),
         ))
-    }
-
-    fn prepare_job(&self, _repo_name: &str, _cfg: &RepoConfig, _job: &str) -> Result<PathBuf> {
-        Ok(self.dir.to_path_buf())
     }
 }
 
@@ -55,16 +52,17 @@ fn private_repo() -> RepoConfig {
 }
 
 #[test]
-fn private_names_env_joins_trimmed_names_and_wins_over_env() {
+fn private_names_env_joins_trimmed_names_and_wins_over_env() -> Result<()> {
     let mut cfg = private_repo();
     cfg.env.insert(PRIVATE_NAMES_ENV.into(), "stale".into());
-    let env = cfg.lane_env();
+    let env = cfg.lane_env()?;
     assert_eq!(
         env.get(PRIVATE_NAMES_ENV).map(String::as_str),
         Some("Acme Corp\nInitech")
     );
     assert_eq!(env.get("EXTRA").map(String::as_str), Some("1"));
-    assert!(!RepoConfig::default().lane_env().contains_key(PRIVATE_NAMES_ENV));
+    assert!(!RepoConfig::default().lane_env()?.contains_key(PRIVATE_NAMES_ENV));
+    Ok(())
 }
 
 #[test]
@@ -102,6 +100,68 @@ FOO = "bar"
     Ok(())
 }
 
+#[test]
+fn a_repo_waits_while_its_names_file_cannot_be_used() -> Result<()> {
+    let dir = crate::scratch::ScratchDir::new("private-file")?;
+    let file = dir.join("names.txt");
+    let worktrees = Arc::new(RecordingWorktree {
+        dir,
+        check_env: Mutex::default(),
+    });
+    let mut cfg = private_repo();
+    cfg.private_names_files = vec![file.clone()];
+    let (svc, host, lanes) = demo_service_with(cfg, worktrees.clone())?;
+    let issue = crate::tests::queued(&svc, &host, "Widget", "body")?;
+    let mode = |mode| std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    let waits = |step: &str, wanted: &str| -> Result<()> {
+        let before = svc.with_store_ro(|s| s.queue_get("demo", issue.number))??;
+        svc.drive_now(Some("demo"), "test")?;
+        let events = svc.recent_events(Some("demo"), 1)?;
+        let told = events.first().map(|e| (e.kind.as_str(), e.data.to_string()));
+        assert!(
+            told.as_ref().is_some_and(|(kind, data)| *kind == "drive-error"
+                && data.contains("names.txt")
+                && data.contains(wanted)
+                && !data.contains("Hooli")),
+            "{step}: {told:?}"
+        );
+        let after = svc.with_store_ro(|s| s.queue_get("demo", issue.number))??;
+        assert_eq!(json!(before), json!(after), "{step}: no try is used up");
+        Ok(())
+    };
+    waits("before a lane", "No such file")?;
+    assert!(lanes.with_state(|s| s.spawned.is_empty())?);
+
+    std::fs::write(&file, "Hooli\n")?;
+    mode(0o600)?;
+    svc.drive_now(Some("demo"), "test")?;
+    let lane = lanes.with_state(|s| s.spawned.first().cloned())?;
+    let lane = lane.ok_or_else(|| anyhow!("no lane started"))?;
+    let names = Some("Acme Corp\nInitech\nHooli");
+    assert_eq!(lane.env.get(PRIVATE_NAMES_ENV).map(String::as_str), names);
+    assert!(!lane.prompt.contains("Hooli"));
+
+    host.create_pr("Widget", "Fixes #1", "drover/issue-1", "staging")?;
+    finish(&lanes, "drv-demo-1-impl", "done")?;
+    mode(0o644)?;
+    waits("before a check", "chmod 600")?;
+    let checked = || {
+        worktrees
+            .check_env
+            .lock()
+            .map_err(|_| anyhow!("poisoned"))
+            .map(|e| e.clone())
+    };
+    assert_eq!(checked()?, []);
+    mode(0o600)?;
+    assert!(acted(&svc.drive_now(Some("demo"), "test")?, "checks failed"));
+    assert!(checked()?
+        .iter()
+        .all(|e| e.get(PRIVATE_NAMES_ENV).map(String::as_str) == names));
+    assert!(!serde_json::to_string(&svc.recent_events(Some("demo"), 100)?)?.contains("Hooli"));
+    Ok(())
+}
+
 fn finish_review_lane(svc: &DroverService, lanes: &FakeLaneRunner, issue: u64, out: &str) -> Result<()> {
     let mut entry = svc
         .with_store_ro(|s| s.queue_get("demo", issue))??
@@ -110,20 +170,95 @@ fn finish_review_lane(svc: &DroverService, lanes: &FakeLaneRunner, issue: u64, o
     entry.lane = Some("drv-demo-1-review".into());
     svc.with_store_ro(|s| s.queue_upsert(&entry))??;
     lanes.spawn_lane(&SpawnSpec {
-        name: "drv-demo-1-review".into(),
-        repo: "demo".into(),
         issue,
-        role: "review".into(),
-        cwd: PathBuf::from("/tmp"),
-        agent: "claude".into(),
-        model: None,
-        effort: None,
-        account: None,
-        prompt: String::new(),
-        env: BTreeMap::new(),
-        mcp_servers: Vec::new(),
+        ..lane_spec("drv-demo-1-review", "review", "claude")
     })?;
     finish(lanes, "drv-demo-1-review", out)
+}
+
+fn mode(file: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(mode))
+}
+
+type Rig = (DroverService, FakeHost, Arc<FakeLaneRunner>);
+
+fn with_names_file(tag: &str) -> Result<(PathBuf, Rig)> {
+    let dir = crate::scratch::ScratchDir::new(tag)?;
+    let file = dir.join("names.txt");
+    std::fs::write(&file, "Hooli\n")?;
+    mode(&file, 0o600)?;
+    let mut cfg = private_repo();
+    cfg.private_names_files = vec![file.clone()];
+    let check_env = Mutex::default();
+    let rig = demo_service_with(cfg, Arc::new(RecordingWorktree { dir, check_env }))?;
+    Ok((file, rig))
+}
+
+#[test]
+fn a_finished_lane_waits_when_the_names_file_breaks_while_its_drive_runs() -> Result<()> {
+    let (file, (svc, host, lanes)) = with_names_file("private-lane-mid-drive")?;
+    let issue = crate::tests::queued(&svc, &host, "Widget", "body")?;
+    svc.drive_now(Some("demo"), "test")?;
+    finish(&lanes, "drv-demo-1-impl", "Hooli's API is missing, so there is no PR")?;
+    let entry = || {
+        let entry = svc.with_store_ro(|s| s.queue_get("demo", issue.number))??;
+        entry.ok_or_else(|| anyhow!("queue row missing"))
+    };
+    let started = entry()?;
+    let broken = file.clone();
+    let next = lanes.clone();
+    lanes.on_next_list(move || next.on_next_list(move || Ok(mode(&broken, 0o644)?)))?;
+    svc.drive_now(Some("demo"), "test")?;
+    let waiting = entry()?;
+    assert_eq!(
+        waiting.lane.as_deref(),
+        Some("drv-demo-1-impl"),
+        "it is still to be read"
+    );
+    assert_eq!(waiting.workflow.impl_attempts, started.workflow.impl_attempts);
+    let told = serde_json::to_string(&svc.recent_events(Some("demo"), 100)?)?;
+    assert!(told.contains("chmod 600") && !told.contains("lane-ended"), "{told}");
+
+    mode(&file, 0o600)?;
+    svc.drive_now(Some("demo"), "test")?;
+    let told = serde_json::to_string(&svc.recent_events(Some("demo"), 100)?)?;
+    assert!(told.contains("lane-ended") && !told.contains("Hooli"), "{told}");
+    Ok(())
+}
+
+#[test]
+fn a_review_waits_when_the_names_file_breaks_while_its_drive_runs() -> Result<()> {
+    let (file, (svc, host, lanes)) = with_names_file("private-mid-drive")?;
+    let issue = crate::tests::queued(&svc, &host, "Widget", "body")?;
+    let pr = host.create_pr("Widget", "Fixes #1", "drover/issue-1", "staging")?;
+    finish_review_lane(&svc, &lanes, issue.number, "Hooli's API is wrong here.\nVERDICT: FAIL")?;
+    let entry = svc.with_store_ro(|s| s.queue_get("demo", issue.number))??;
+    let mut entry = entry.ok_or_else(|| anyhow!("queue row missing"))?;
+    (entry.pr_number, entry.head_sha) = (Some(pr.number), Some(pr.head_sha));
+    svc.with_store_ro(|s| s.queue_upsert(&entry))??;
+    let broken = file.clone();
+    lanes.on_next_list(move || Ok(mode(&broken, 0o644)?))?;
+    svc.drive_now(Some("demo"), "test")?;
+    let told = serde_json::to_string(&svc.recent_events(Some("demo"), 100)?)?;
+    assert!(told.contains("chmod 600") && !told.contains("review-verdict"), "{told}");
+    assert!(!told.contains("Hooli"), "{told}");
+    let entry = svc.with_store_ro(|s| s.queue_get("demo", issue.number))??;
+    let entry = entry.ok_or_else(|| anyhow!("queue row missing"))?;
+    assert_eq!(
+        entry.lane.as_deref(),
+        Some("drv-demo-1-review"),
+        "its verdict is still to be read"
+    );
+
+    mode(&file, 0o600)?;
+    svc.drive_now(Some("demo"), "test")?;
+    let told = serde_json::to_string(&svc.recent_events(Some("demo"), 100)?)?;
+    let comments = serde_json::to_string(&host.with_state(|s| s.comments.clone())?)?;
+    assert!(
+        told.contains("review-verdict") && comments.contains("***'s API"),
+        "{told}{comments}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -134,8 +269,7 @@ fn drive_injects_private_names_and_scrubs_stored_logs() -> Result<()> {
         check_env: Mutex::new(Vec::new()),
     });
     let (svc, host, lanes) = demo_service_with(private_repo(), worktrees.clone())?;
-    let issue = host.create_issue("Widget", "body", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Widget", "body")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned impl lane"));
     let impl_env = lanes
         .with_state(|s| s.spawned.first().map(|l| l.env.clone()))?
@@ -190,6 +324,30 @@ fn drive_injects_private_names_and_scrubs_stored_logs() -> Result<()> {
 }
 
 #[test]
+fn issue_148_a_failed_start_and_its_failed_cleanup_are_stored_without_private_names() -> Result<()> {
+    let dir = crate::scratch::ScratchDir::new("unclosed")?;
+    let check_env = Mutex::default();
+    let host = FakeHost::new();
+    host.create_issue("Widget", "body", &[])?;
+    let mut cfg = Config::default();
+    cfg.repo.insert("demo".into(), private_repo());
+    let refused = &|| refused_prompt("no agent for Initech", "Acme Corp is busy");
+    let lanes = Arc::new(AfterStart::new(FakeLaneRunner::new(), refused));
+    let worktrees = Arc::new(RecordingWorktree { dir, check_env });
+    let svc = service_on(cfg, Store::open_memory()?, lanes, worktrees, &host);
+    svc.queue_add("demo", 1, "test")?;
+    svc.drive_now(Some("demo"), "test")?;
+    let events = svc.recent_events(Some("demo"), 100)?;
+    for (kind, told) in [("lane-unclosed", "*** is busy"), ("drive-error", "no agent for ***")] {
+        let stored = events.iter().find(|e| e.kind == kind);
+        let stored = stored.map_or_else(String::new, |e| e.data.to_string());
+        let clean = !stored.contains("Acme") && !stored.contains("Initech");
+        assert!(clean && stored.contains(told), "{kind}: {stored}");
+    }
+    Ok(())
+}
+
+#[test]
 fn lane_mcp_servers_copy_only_named_servers_in_acp_shape() -> Result<()> {
     let dir = crate::scratch::ScratchDir::new("mcp")?;
     let all = json!({"mcpServers": {
@@ -218,18 +376,9 @@ fn shed_runner_passes_scoped_mcp_and_strict_config() -> Result<()> {
     let servers = vec![json!({"name": "docs", "command": "npx", "args": [], "env": []})];
     for (agent, strict) in [("claude", true), ("codex", false)] {
         runner.spawn_lane(&SpawnSpec {
-            name: format!("drv-demo-1-{agent}"),
-            repo: "demo".into(),
-            issue: 1,
-            role: "impl".into(),
-            cwd: PathBuf::from("/tmp"),
-            agent: agent.into(),
-            model: None,
-            effort: None,
-            account: None,
-            prompt: "go".into(),
             env: BTreeMap::from([(PRIVATE_NAMES_ENV.to_string(), "Acme".to_string())]),
             mcp_servers: servers.clone(),
+            ..lane_spec(&format!("drv-demo-1-{agent}"), "impl", agent)
         })?;
         let run = server
             .seen()
@@ -281,18 +430,11 @@ slug = "plain"
     let server = Server::start()?;
     let runner = ShedRunner::beside(&server);
     runner.spawn_lane(&SpawnSpec {
-        name: "drv-demo-85-impl".into(),
-        repo: "demo".into(),
         issue: 85,
-        role: "impl".into(),
-        cwd: PathBuf::from("/tmp"),
-        agent: "antigravity".into(),
         model: Some("gemini-4-neon".into()),
         effort: Some("high".into()),
         account: Some("work".into()),
-        prompt: "go".into(),
-        env: BTreeMap::new(),
-        mcp_servers: Vec::new(),
+        ..lane_spec("drv-demo-85-impl", "impl", "antigravity")
     })?;
     let run = server
         .seen()
@@ -407,8 +549,7 @@ fn service_kicks_on_answered_ask_and_queued_issue() -> Result<()> {
             g.push((repo.map(ToString::to_string), reason.to_string()));
         }
     }));
-    let issue = host.create_issue("Widget", "", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    let issue = crate::tests::queued(&svc, &host, "Widget", "")?;
     let ask = svc.create_ask("demo", Some(issue.number), "owner", "Q?", &["A".into()], "test")?;
     svc.answer_ask(&ask.id, "1", "owner")?;
     let seen = seen.lock().map_err(|_| anyhow!("poisoned"))?.clone();

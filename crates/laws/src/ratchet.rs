@@ -64,7 +64,8 @@ impl JudgeOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct JudgeInput {
-    pub has_worse: bool,
+    /// A metric got worse, and the owner has not approved that for this PR.
+    pub unapproved_worse: bool,
     pub any_better: bool,
     pub is_job_pr: bool,
     pub valid_idea_link: bool,
@@ -74,9 +75,30 @@ pub struct JudgeInput {
 #[must_use]
 pub fn judge_summary(input: JudgeInput) -> JudgeOutcome {
     JudgeOutcome {
-        refuse_worse: input.has_worse,
+        refuse_worse: input.unapproved_worse,
         refuse_flat: input.is_job_pr && !input.any_better && !input.valid_idea_link,
     }
+}
+
+/// A count before and after a PR.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CountDrop {
+    pub base: f64,
+    pub head: f64,
+}
+
+impl CountDrop {
+    /// How many the PR takes away.
+    #[must_use]
+    pub fn lost(self) -> f64 {
+        self.base - self.head
+    }
+}
+
+/// Whether the owner's approval of `approved` also holds for `now`: not below the approved number, and not more lost.
+#[must_use]
+pub fn approval_covers(approved: CountDrop, now: CountDrop) -> bool {
+    approved.lost().is_finite() && now.head >= approved.head && now.lost() <= approved.lost()
 }
 
 /// What a ratchet job's whole goal is measured in.
@@ -191,9 +213,9 @@ mod tests {
 
     #[test]
     fn judge_summary_enforces_worse_and_flat_refusals() {
-        let mk = |has_worse, any_better, is_job_pr, valid_idea_link| {
+        let mk = |unapproved_worse, any_better, is_job_pr, valid_idea_link| {
             judge_summary(JudgeInput {
-                has_worse,
+                unapproved_worse,
                 any_better,
                 is_job_pr,
                 valid_idea_link,
@@ -217,6 +239,24 @@ mod tests {
         let worse_and_flat = mk(true, false, true, false);
         assert!(!worse_and_flat.accepted());
         assert!(worse_and_flat.refuse_worse && worse_and_flat.refuse_flat);
+    }
+
+    #[test]
+    fn an_approval_covers_its_number_and_nothing_below_it() {
+        let drop = |base, head| CountDrop { base, head };
+        let approved = drop(30.0, 8.0);
+        for (now, covered) in [
+            (drop(30.0, 8.0), true),
+            (drop(30.0, 9.0), true),
+            (drop(33.0, 11.0), true),
+            (drop(30.0, 7.0), false),
+            (drop(33.0, 8.0), false),
+            (drop(f64::NAN, 8.0), false),
+            (drop(30.0, f64::NAN), false),
+        ] {
+            assert_eq!(approval_covers(approved, now), covered, "{now:?}");
+        }
+        assert!(!approval_covers(drop(f64::INFINITY, 8.0), drop(30.0, 8.0)));
     }
 
     #[test]

@@ -1,13 +1,14 @@
 use crate::amend::{self, AmendReport};
-use crate::ask_images::is_plain_file_name;
+use crate::ask_images::{is_plain_file_name, read_design};
 use crate::check_runner::Offers;
+use crate::cloud::{shown, tell_live};
 use crate::config::{Config, RepoConfig};
 use crate::db::{Store, StoreAccess};
 use crate::disk::evict::{Candidate, Eviction, Trash, Verdict};
 use crate::drive::{drive_repo_with_context, machines, DriveReport, DriveTurn, GitWorktreeManager, WorktreeManager};
-use crate::flow::effective_in_flight_cap;
+use crate::flow::{in_flight_limit, takes_place};
 use crate::heavy::HeavySlots;
-use crate::host::{build_host, civil_date, RepoHost};
+use crate::host::{build_host, civil_date, without_private_names, RepoHost};
 use crate::liveness::{rotation_order, LaneAccounts};
 use crate::lockfile::{self, LockGuard, Mode};
 use crate::model::{
@@ -18,7 +19,7 @@ use crate::model::{
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::records::apns::Warning;
 use crate::schedule::{DriveBudget, Schedule};
-use crate::shed::{is_drover_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner, SpawnSpec};
+use crate::shed::{ensure_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook::{self, Event};
 use anyhow::{anyhow, Context, Result};
@@ -33,6 +34,7 @@ use std::time::{Duration, Instant};
 mod api;
 mod apns;
 pub(crate) mod ci;
+mod issues;
 mod maintenance;
 mod merged_output;
 mod owner;
@@ -295,8 +297,6 @@ impl JobRuntimeState {
 struct LaneTarget {
     repo: Option<String>,
     issue: Option<u64>,
-    role: Option<String>,
-    cwd: Option<PathBuf>,
     cloud: bool,
 }
 
@@ -568,25 +568,22 @@ impl DroverService {
     }
 
     pub(crate) fn host(&self, repo_name: &str) -> Result<Arc<dyn RepoHost>> {
-        {
-            let guard = self
-                .cached_hosts
+        let cached = || {
+            self.cached_hosts
                 .lock()
-                .map_err(|_| anyhow!("host cache lock poisoned"))?;
-            if let Some(h) = guard.get(repo_name) {
-                return Ok(Arc::clone(h));
-            }
-        }
+                .map_err(|_| anyhow!("host cache lock poisoned"))
+        };
         let cfg_all = self.read_cfg()?;
         let cfg = cfg_all.repo(repo_name)?;
-        let boxed = (self.host_factory)(cfg)?;
-        let arc: Arc<dyn RepoHost> = Arc::from(boxed);
-        let mut guard = self
-            .cached_hosts
-            .lock()
-            .map_err(|_| anyhow!("host cache lock poisoned"))?;
-        guard.insert(repo_name.to_string(), Arc::clone(&arc));
-        Ok(arc)
+        let known = cached()?.get(repo_name).cloned();
+        let host = if let Some(host) = known {
+            host
+        } else {
+            let made: Arc<dyn RepoHost> = Arc::from((self.host_factory)(cfg)?);
+            cached()?.insert(repo_name.to_string(), Arc::clone(&made));
+            made
+        };
+        Ok(without_private_names(host, cfg))
     }
 
     fn list_accounts_with_providers(&self, configured: &Arc<[String]>) -> ListedAccounts {
@@ -924,7 +921,8 @@ impl DroverService {
     }
 
     fn status_with_projection(&self, done_hours: u64) -> Result<(Option<u64>, StatusSnapshot)> {
-        let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let listed = self.lanes.list_lanes(None).ok();
+        let active_lanes = listed.clone().unwrap_or_default();
         let (cfg_all, configured_providers, config_gen) = self.read_cfg_with_gen()?;
         let listed_accounts = self.list_accounts_with_providers(&configured_providers);
         let open_prs_fetch = self.fetch_active_open_prs(&cfg_all, config_gen);
@@ -973,7 +971,9 @@ impl DroverService {
         })?;
         snapshot.heavy.refresh_commands(&cfg_all)?;
         let checks = self.ci.readable();
-        let running = self.with_read_store(|s| machines::Running::load(s, checks, open_prs))?;
+        let running = self
+            .with_read_store(|s| machines::Running::load(s, checks, open_prs))?
+            .with_lanes(listed.as_deref());
         machines::show(&mut snapshot, &cfg_all, &running, self.checks_held().as_deref());
         snapshot.self_update = self.self_update_status();
         Ok((cached_gen, snapshot))
@@ -1119,11 +1119,13 @@ impl DroverService {
 
     /// `drover amend`: add (or with `replace`, set) an owner note on a queued or in-flight issue.
     pub fn amend(&self, repo: &str, issue: u64, text: &str, replace: bool, actor: &str) -> Result<AmendReport> {
-        let _ = self.read_cfg()?.repo(repo)?;
+        let all = self.read_cfg()?;
+        let cfg = all.repo(repo)?;
         let text = text.trim();
         if text.is_empty() || text.contains('\n') {
             return Err(anyhow!("amend needs one non-empty line of text"));
         }
+        cfg.refuse_typed_names([("amendment", text)])?;
         let _ = self
             .with_read_store(|s| s.queue_get(repo, issue))?
             .filter(|e| !e.stage.is_terminal())
@@ -1133,7 +1135,7 @@ impl DroverService {
         let hi = host.get_issue(issue)?;
         host.edit_issue_body(issue, &amend::amend_body(&hi.body, &line, replace))?;
 
-        let (notes, entry_lane) = self
+        let (notes, entry) = self
             .with_store(|s| {
                 s.queue_update_workflow(repo, issue, |fresh, wf| {
                     let notes = amend::amend_notes(
@@ -1143,18 +1145,12 @@ impl DroverService {
                     );
                     wf.notes
                         .insert(crate::model::notes::OWNER_NOTES_KEY.to_string(), notes.clone());
-                    Ok((notes, fresh.lane.clone()))
+                    Ok((notes, fresh.clone()))
                 })
             })?
             .ok_or_else(|| anyhow!("{repo}#{issue} left the queue while amending; the issue body has the note"))?;
-        let live_lane = entry_lane.filter(|name| {
-            self.lanes
-                .list_lanes(Some(repo))
-                .is_ok_and(|ls| ls.iter().any(|l| &l.name == name && l.is_live()))
-        });
-        let sent = live_lane
-            .as_deref()
-            .map(|name| self.lanes.send_lane(name, &amend::lane_message(repo, issue, text)));
+        let message = amend::lane_message(repo, issue, text);
+        let (live_lane, sent) = tell_live(self.lane_runner(), (cfg, all.cloud.allows(repo)), &entry, &message).unzip();
         let lane_error = sent.and_then(Result::err).map(|e| format!("{e:#}"));
         let lane_notified = live_lane.filter(|_| lane_error.is_none());
         self.with_store(|s| {
@@ -1164,7 +1160,7 @@ impl DroverService {
                 "amended",
                 actor,
                 &serde_json::json!({
-                    "text": text,
+                    "text": shown(cfg, text),
                     "replace": replace,
                     "lane": lane_notified,
                     "lane_error": lane_error,
@@ -1174,7 +1170,7 @@ impl DroverService {
         Ok(AmendReport {
             repo: repo.to_string(),
             issue,
-            notes,
+            notes: shown(cfg, &notes),
             lane_notified,
             lane_error,
         })
@@ -1192,7 +1188,7 @@ impl DroverService {
         let mut rows = Vec::new();
         for name in targets {
             let rcfg = cfg_all.repo(&name)?;
-            let (entries, asks, hold, bundled_done) = self.with_read_store(|s| {
+            let (entries, asks, hold, bundled_done, running) = self.with_read_store(|s| {
                 let mut entries = s.queue_list(Some(&name), true)?;
                 s.show_bundles(Some(&name), &mut entries)?;
                 Ok((
@@ -1200,24 +1196,21 @@ impl DroverService {
                     s.list_asks(Some(&name), true)?,
                     s.land_hold_for(&name)?,
                     s.bundle_done(&name)?,
+                    machines::Running::load(s, self.ci.readable(), Arc::default())?.with_lanes(Some(&lanes)),
                 ))
             })?;
-            let (effective_cap, recovery_active) =
-                effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, &entries);
             let facts = RepoFacts {
                 repo: &name,
                 paused: rcfg.paused,
                 entries: &entries,
                 open_asks: &asks,
                 lanes: &lanes,
-                effective_cap,
-                configured_cap: rcfg.max_in_flight,
-                recovery_active,
+                limit: in_flight_limit(rcfg, &entries, |e| running.works_on(e)),
                 land_hold: hold.as_ref(),
                 bundled_done,
                 now,
             };
-            rows.extend(entries.iter().filter_map(|e| waiting::explain(e, &facts)));
+            rows.extend(entries.iter().filter_map(|e| waiting::explain_here(e, &facts, rcfg)));
         }
         Ok(rows)
     }
@@ -1225,12 +1218,12 @@ impl DroverService {
     /// `drover doctor`: every readiness check of this host (shed, accounts, Anvil, Gatekeeper, backup, worktrees, setup gaps).
     pub fn doctor(&self) -> Result<crate::doctor::DoctorReport> {
         let cfg_all = self.read_cfg()?;
-        let (entries, setup) = self.with_read_store(|s| {
-            let entries = s.queue_list(None, true)?;
+        let (entries, setup, mirrors) = self.with_read_store(|s| {
             let setup = crate::setup_scan::snapshot_from_store(s, &cfg_all, None)?;
-            Ok((entries, setup))
+            let mirrors = crate::doctor::mirrors::checks(s, &cfg_all)?;
+            Ok((s.queue_list(None, true)?, setup, mirrors))
         })?;
-        Ok(crate::doctor::run_with_setup(&cfg_all, &entries, &setup))
+        Ok(crate::doctor::run_with_setup(&cfg_all, &entries, &setup, mirrors))
     }
 
     /// Every merge hold in place (`drover land status`).
@@ -1381,68 +1374,49 @@ impl DroverService {
         Ok(lanes)
     }
 
+    /// The last `lines` of one of Drover's own lanes, with the private names of every repo masked.
     pub fn read_lane_tail(&self, name: &str, lines: usize) -> Result<String> {
-        self.lanes.read_lane(name, lines)
-    }
-
-    /// Like [`Self::read_lane_tail`], with the private names of every repo masked.
-    pub fn read_lane_tail_scrubbed(&self, name: &str, lines: usize) -> Result<String> {
-        let tail = self.read_lane_tail(name, lines)?;
+        ensure_lane_name(name, "read")?;
+        let tail = self.lanes.read_lane(name, lines)?;
         Ok(self.read_cfg()?.scrub_all(&tail))
     }
 
-    /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a partial round nor respawns it until unparked), remove any raw HAR captures left behind, and emit a `lane-stopped` workflow event.
+    /// Gracefully stop a drover-owned (`drv-*`) lane, detach and park its queued issue (so drive neither harvests a partial round nor respawns it until unparked) and emit a `lane-stopped` workflow event.
     pub fn stop_lane(&self, name: &str, actor: &str) -> Result<()> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to stop non-drover session `{name}`: lane name must start with `drv-`"
-            ));
-        }
+        ensure_lane_name(name, "stop")?;
         let mut target = self.resolve_lane_target(name);
         let stopped = self.with_store(|s| s.queue_stop_lane(name, actor))?;
-        if let Err(err) = self.lanes.stop_lane(name) {
+        let left = self.lanes.stop_lane(name).inspect_err(|_| {
             if let Some(ref snap) = stopped {
                 drop(self.with_store(|s| s.queue_restore_stopped_lane(name, snap)));
             }
-            return Err(err);
-        }
+        })?;
         let parked = stopped.as_ref().is_some_and(|s| s.parked);
         if let Some(snap) = stopped {
             target.repo = target.repo.or(Some(snap.repo));
             target.issue = target.issue.or(Some(snap.issue));
         }
-        self.cleanup_terminated_lane_hars(name, &target);
+        let mut data = serde_json::json!({"lane": name, "action": "stop", "parked": parked});
+        let cfg = self.read_cfg()?.clone();
+        left.add_to(&mut data, target.repo.as_ref().and_then(|repo| cfg.repo.get(repo)));
         let repo_name = target.repo.unwrap_or_else(|| "drover".into());
         self.with_store(|s| {
             s.lane_watch_forget(name)?;
-            s.append_event(
-                &repo_name,
-                target.issue,
-                "lane-stopped",
-                actor,
-                &serde_json::json!({"lane": name, "action": "stop", "parked": parked}),
-            )?;
+            s.append_event(&repo_name, target.issue, "lane-stopped", actor, &data)?;
             Ok(())
         })
     }
 
-    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, remove any raw HAR captures left behind, clear its queue/watch link without parking (so the next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
+    /// Forcibly kill and remove a drover-owned (`drv-*`) lane, clear its queue/watch link without parking (so the next drive tick can respawn it cleanly), and emit a `lane-killed` workflow event.
     pub fn kill_lane(&self, name: &str, actor: &str) -> Result<()> {
-        if !is_drover_lane_name(name) {
-            return Err(anyhow!(
-                "refusing to kill non-drover session `{name}`: lane name must start with `drv-`"
-            ));
-        }
+        ensure_lane_name(name, "kill")?;
         let mut target = self.resolve_lane_target(name);
         let closed = match self.lanes.kill_lane(name) {
             Err(err) if target.cloud => return Err(self.kill_unclosed(name, &target, err, actor)),
             closed => closed?,
         };
         let cfg_all = self.read_cfg()?.clone();
-        if target.cwd.is_some() {
-            self.cleanup_terminated_lane_hars(name, &target);
-        }
-        let store_res = self.with_store(|s| {
+        self.with_store(|s| {
             s.lane_watch_forget(name)?;
             if let Some((q_repo, q_issue)) = s.queue_clear_lane(name)? {
                 target.repo.get_or_insert(q_repo);
@@ -1460,13 +1434,11 @@ impl DroverService {
             if let Some((fields, note)) = data.as_object_mut().zip(note) {
                 fields.insert("left_behind".into(), note.into());
             }
+            let cfg = target.repo.as_ref().and_then(|repo| cfg_all.repo.get(repo));
+            closed.left.add_to(&mut data, cfg);
             s.append_event(repo_name, target.issue, "lane-killed", actor, &data)?;
             Ok(())
-        });
-        if target.cwd.is_none() {
-            self.cleanup_terminated_lane_hars(name, &target);
-        }
-        store_res
+        })
     }
 
     fn kill_unclosed(&self, name: &str, target: &LaneTarget, err: anyhow::Error, actor: &str) -> anyhow::Error {
@@ -1488,11 +1460,7 @@ impl DroverService {
             if let Some(lane) = lanes.into_iter().find(|l| l.name == name) {
                 target.repo = lane.repo;
                 target.issue = lane.issue;
-                target.role = lane.role;
                 target.cloud = lane.cloud;
-                if !lane.cwd.is_empty() {
-                    target.cwd = Some(PathBuf::from(lane.cwd));
-                }
             }
         }
         if target.repo.is_none() || target.issue.is_none() {
@@ -1502,25 +1470,6 @@ impl DroverService {
             }
         }
         target
-    }
-
-    fn cleanup_terminated_lane_hars(&self, name: &str, target: &LaneTarget) {
-        let is_verify = target.role.as_deref() == Some("verify") || name.ends_with("-verify");
-        let fallback_cwd = if target.cwd.is_none() {
-            target.repo.as_deref().zip(target.issue).and_then(|(r, n)| {
-                self.read_cfg()
-                    .ok()
-                    .map(|c| c.work_dir.join(r).join(format!("issue-{n}")))
-            })
-        } else {
-            None
-        };
-        let Some(cwd) = target.cwd.as_deref().or(fallback_cwd.as_deref()) else {
-            return;
-        };
-        if is_verify || crate::har::is_issue_worktree_dir(cwd) {
-            crate::har::clear_har_files(cwd);
-        }
     }
 
     pub fn create_ask(
@@ -1569,7 +1518,7 @@ impl DroverService {
 
     pub(crate) fn send_webhooks(&self, event: &Event<'_>) {
         if let Ok(cfg) = self.read_cfg() {
-            self.webhooks.dispatch(&cfg.webhook, event, &self.store);
+            self.webhooks.dispatch(&cfg, event, &self.store);
         }
     }
 
@@ -1604,14 +1553,7 @@ impl DroverService {
                 None => Ok(None),
             };
         }
-        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
-            return Ok(None);
-        }
-        match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(anyhow!("reading ask {id} image {name}: {e}")),
-        }
+        read_design(&path).map_err(|e| anyhow!("reading ask {id} image {name}: {e}"))
     }
 
     pub fn answer_ask(&self, id: &str, choice: &str, actor: &str) -> Result<AskRecord> {
@@ -1632,12 +1574,10 @@ impl DroverService {
         }
         if ask.kind == crate::signal::SIGNAL_ASK_KIND {
             self.apply_signal_ask_answer(&ask, actor);
-        } else if ask.kind == crate::ratchet::invariants::LAW_ASK_KIND {
-            crate::ratchet::invariants::apply_law_ask_answer(self, &ask, actor);
-        } else if ask.kind == crate::ratchet::file::REMOVAL_ASK_KIND {
-            crate::ratchet::file::apply_removal_ask_answer(self, &ask, actor);
         } else if ask.kind == crate::model::events::CI_EDIT_ASK_KIND {
             drop(self.with_store(|s| crate::ci_guard::apply_ci_edit_ask_answer(s, &ask, actor)));
+        } else {
+            crate::ratchet::apply_answer(self, &ask, actor);
         }
         self.send_webhooks(&Event::ask("ask.answered", &ask));
         self.apns_refresh();
@@ -1752,7 +1692,8 @@ impl DroverService {
     }
 
     pub fn stats(&self) -> Result<DashboardStats> {
-        let active_lanes = self.lanes.list_lanes(None).unwrap_or_default();
+        let listed = self.lanes.list_lanes(None).ok();
+        let active_lanes = listed.as_deref().unwrap_or_default();
         let busy = active_lanes.iter().filter(|l| l.is_live()).count();
         self.with_read_store(|store| {
             let now = Store::now_ts();
@@ -1761,13 +1702,13 @@ impl DroverService {
             let approval = asks.iter().filter(|a| a.kind == "approval").count();
             let owner = asks.iter().filter(|a| a.kind == "owner" || a.kind == "fleet").count();
             let entries = store.queue_list(None, false)?;
-            let rate_limited = count_rate_limited(&entries, &active_lanes);
+            let rate_limited = count_rate_limited(&entries, active_lanes);
             let in_progress = entries.iter().filter(|e| e.stage.is_in_flight()).count();
             let queued = entries.iter().filter(|e| e.stage == IssueStage::Queued).count();
-            let in_flight = entries
-                .iter()
-                .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
-                .count();
+            let running =
+                machines::Running::load(store, self.ci.readable(), Arc::default())?.with_lanes(listed.as_deref());
+            let takes = |e: &&QueueEntry| takes_place(e, running.works_on(e));
+            let in_flight = entries.iter().filter(takes).count();
             let cfg_all = self.read_cfg()?;
             let in_flight_cap = active_in_flight_cap(&cfg_all);
             let rounds_per_issue = if avg_rounds_ev > 1.0 {
@@ -1810,24 +1751,6 @@ impl DroverService {
         } else {
             host.list_issues(false)
         }
-    }
-
-    pub fn create_issue(
-        &self,
-        repo: &str,
-        title: &str,
-        body: &str,
-        labels: &[String],
-        enqueue: bool,
-        actor: &str,
-    ) -> Result<HostIssue> {
-        let issue = self.host(repo)?.create_issue(title, body, labels)?;
-        if enqueue {
-            let _ = self.with_store(|s| {
-                s.queue_add_labeled(repo, issue.number, Some(&issue.title), Some(&issue.url), labels, actor)
-            })?;
-        }
-        Ok(issue)
     }
 
     pub fn list_prs(&self, repo: &str, open_only: bool) -> Result<Vec<HostPr>> {
@@ -2066,9 +1989,7 @@ impl DroverService {
                 open: &|other| self.host(other),
             },
         );
-        if rep.is_err() {
-            crate::drive::captures::scrub_ended(name, StoreAccess::Locked(&self.store), self.lanes.as_ref());
-        } else if let Some(prs) = open_prs_snapshot {
+        if let Some(prs) = open_prs_snapshot.filter(|_| rep.is_ok()) {
             self.store_open_prs_cache(name, prs);
         }
         for ask in &opened {
@@ -2100,6 +2021,9 @@ impl DroverService {
         daemon: Option<&Arc<Self>>,
     ) -> Result<Vec<DriveReport>> {
         let drive_guard = self.drive_guard(daemon.map(|_| &self.maintenance))?;
+        if self.stopping() {
+            return Ok(Vec::new());
+        }
         self.refresh_config(actor)?;
         let (cfg_all, schedule) = self.scheduling_snapshot()?;
         if let Some(name) = repo {
@@ -2107,13 +2031,13 @@ impl DroverService {
         }
         let listed_lanes = self.drive_lanes(actor);
         let live_lanes = listed_lanes.as_deref().unwrap_or_default();
-        let mut budget = DriveBudget::from_lanes(&cfg_all, live_lanes);
-        let mut active = (self.ci).accounted(&mut budget.heavy, daemon.map(|_| &*cfg_all.work_dir))?;
+        let mut budget = DriveBudget::from_listing(&cfg_all, listed_lanes.as_deref());
+        let mut active = self.running_checks(&cfg_all, &mut budget.heavy, actor, daemon)?;
         let mut turns = build_drive_turns(&cfg_all, repo, kicked, &schedule, &budget);
         let mut reports = Vec::with_capacity(turns.len());
         let mut checks = VecDeque::new();
         let mut disk_wait = self.drive_disk_gate(&cfg_all, actor, drive_guard.is_some());
-        while !turns.is_empty() || !checks.is_empty() {
+        while !(self.stopping() || turns.is_empty() && checks.is_empty()) {
             if turns.is_empty() {
                 turns = std::mem::take(&mut checks);
                 schedule.order_checks(&mut turns);
@@ -2143,27 +2067,16 @@ impl DroverService {
                 Ok(None) if turn.ready_for_checks() => checks.push_back((name, turn)),
                 Ok(None) => turns.push_back((name, turn)),
                 Ok(Some(rep)) if !cfg.paused => {
-                    self.apns_warn(Warning::DriveError, name, false);
+                    self.apns_warn(Warning::DriveError, name, rep.lane_failed);
                     reports.push(self.finish_drive(&cfg_all, name, actor, listed_lanes.as_deref(), rep));
                 }
                 Ok(_) => {}
-                Err(err) => self.record_drive_error(name, actor, &err),
+                Err(err) => self.record_drive_error(name, cfg, actor, &err),
             }
         }
-        self.finish_drive_selected(drive_guard.is_some(), disk_wait().as_deref());
-        if let Err(err) = self.note_progress(&cfg_all, listed_lanes.as_deref()) {
-            let detail = serde_json::json!({ "error": format!("{err:#}") });
-            drop(self.append_event("drover", None, "lane-progress-failed", actor, &detail));
-        }
-        self.announce_needs_you();
+        let locked = drive_guard.is_some();
+        self.finish_drive_selected(&cfg_all, listed_lanes.as_deref(), actor, locked, &mut disk_wait);
         Ok(reports)
-    }
-
-    fn finish_drive_selected(&self, has_guard: bool, low_disk: Option<&str>) {
-        if has_guard {
-            self.apns_warn_reserve(low_disk);
-        }
-        self.apns_refresh();
     }
 
     fn refresh_config(&self, actor: &str) -> Result<()> {
@@ -2204,12 +2117,6 @@ impl DroverService {
         }
         drop(crate::heavy::commands::remember_report(&cfg, Some(&report)));
         Ok(())
-    }
-
-    fn record_drive_error(&self, name: &str, actor: &str, error: &anyhow::Error) {
-        let detail = serde_json::json!({ "error": format!("{error:#}") });
-        drop(self.append_event(name, None, "drive-error", actor, &detail));
-        self.apns_warn(Warning::DriveError, name, true);
     }
 
     fn drive_disk_gate<'a>(
@@ -2410,6 +2317,7 @@ impl DroverService {
             return;
         };
         let Ok(key) = self.push_vapid_key() else { return };
+        let msg = msg.without_names(&cfg.outside_mask());
         let store = Arc::clone(&self.store);
         let transport = Arc::clone(&self.push_transport);
         let repo = repo.to_string();
@@ -2428,6 +2336,10 @@ impl DroverService {
 
     pub fn create_agent_key(&self, name: &str, read_only: bool) -> Result<String> {
         self.with_store(|s| s.create_agent_key(name, read_only))
+    }
+
+    pub fn create_answer_key(&self, name: &str, kinds: &[String]) -> Result<String> {
+        self.with_store(|s| s.create_answer_key(name, kinds))
     }
 
     pub fn verify_agent_key(&self, token: &str) -> Result<Option<AgentKeyInfo>> {
@@ -2462,16 +2374,6 @@ impl DroverService {
             let ev = s.append_event(repo, issue, kind, actor, data)?;
             Ok(((), Some(ProjectionDelta::AppendEvent(ev))))
         })
-    }
-
-    pub(crate) fn spawn_job_lane(&self, spec: &SpawnSpec) -> Result<LaneInfo> {
-        self.lanes.spawn_lane(spec)
-    }
-
-    pub fn sync_mirrors(&self, repo: Option<&str>, actor: &str) -> Result<Vec<crate::ops::MirrorSyncResult>> {
-        let synced = crate::ops::sync_mirrors(self, repo, actor);
-        self.announce_needs_you();
-        synced
     }
 
     /// One GitHub mirror watch pass: file `nightly` bugs for red Actions runs, publish releases and take in issues.
@@ -2509,13 +2411,13 @@ impl DroverService {
         Ok(())
     }
 
-    fn protected_paths(&self, cfg: &Config) -> Option<Vec<PathBuf>> {
+    fn protected_paths(&self, cfg: &Config) -> Option<crate::disk::Live> {
         let lanes = self.lanes.list_lanes(None).ok()?;
-        let mut paths = crate::disk::lane_paths(&cfg.work_dir, lanes.iter());
-        paths.extend(self.checking_paths()?);
+        let mut live = self.checking_paths()?;
+        live.here.extend(crate::disk::lane_paths(&cfg.work_dir, lanes.iter()));
         let jobs = self.job_state.lock().unwrap_or_else(PoisonError::into_inner);
-        paths.extend(jobs.protected_worktree_paths(&cfg.work_dir));
-        Some(paths)
+        live.here.extend(jobs.protected_worktree_paths(&cfg.work_dir));
+        Some(live)
     }
 
     fn maintain_disk(&self, cfg: &Config, actor: &str) -> crate::disk::Pressure {
@@ -2537,14 +2439,14 @@ impl DroverService {
             &self.read_cfg()?.work_dir,
             listed.iter().filter(|l| !harvested_set.contains(l.name.as_str())),
         );
-        cwds.extend(checking);
+        cwds.extend(checking.all());
         Ok((gen_at_list, Some(cwds), harvested))
     }
 
-    fn checking_paths(&self) -> Option<Vec<PathBuf>> {
+    fn checking_paths(&self) -> Option<crate::disk::Live> {
         let claim = self.ci.current().ok()?;
         let work_dir = &self.read_cfg().ok()?.work_dir;
-        Some(claim.iter().map(|c| c.checkout(work_dir)).collect())
+        Some(crate::drive::checks::Reservation::live(&claim, work_dir))
     }
 
     fn housekeep_with_budget_and_hook(
@@ -2557,11 +2459,9 @@ impl DroverService {
     ) -> Result<crate::ops::HousekeepReport> {
         let cfg_all = self.read_cfg()?;
         let (known_gen, live_shed_cwds, harvested) = self.housekeeping_inventory(actor)?;
-        let lane_tmp = if live_shed_cwds.is_some() {
-            self.lanes.prune_lane_tmp().unwrap_or_default()
-        } else {
-            crate::shed::PrunedLaneTmp::default()
-        };
+        let low = |dir: &Path| crate::disk::is_low(&cfg_all, crate::disk::usage::disk_usage(dir));
+        let listed = live_shed_cwds.as_ref();
+        let lane_tmp = listed.map_or_default(|_| self.lanes.prune_lane_tmp(&low).unwrap_or_default());
         let pressure = if live_shed_cwds.is_some() {
             self.relieve_disk(&cfg_all, actor, &mut pass)?
         } else {
@@ -2598,11 +2498,12 @@ impl DroverService {
             return Err(e);
         }
         rep.removed_caches = pressure.removed;
-        rep.disk_wait = crate::disk::settle(&cfg_all, pressure.wait, || {
+        rep.settle(&cfg_all, pressure.wait, || {
             crate::disk::usage::disk_usage(&cfg_all.work_dir)
         });
         rep.harvested_job_lanes = harvested;
         rep.removed_lane_tmp = lane_tmp.removed;
+        rep.early_lane_tmp = lane_tmp.early;
         rep.held.extend(lane_tmp.held);
         self.apns_warn_capacity(rep.disk_used_pct);
         crate::ops::record_housekeep(self.store_access(), actor, &rep, pass.busy, initial_live_cwds.is_some())?;
@@ -2628,7 +2529,7 @@ impl DroverService {
             for candidate in turn {
                 before_claim(&candidate.path);
             }
-            return self.evict_under_drive_lock(pass, turn, trash);
+            return self.evict_under_drive_lock(pass, turn, &|_| true, trash);
         }
         let mut evict_job = |c: &Candidate| {
             before_claim(&c.path);
@@ -2646,6 +2547,7 @@ impl DroverService {
         &self,
         pass: &mut HousekeepPass<'_>,
         batch: &[Candidate],
+        wanted: &dyn Fn(&Candidate) -> bool,
         trash: &mut Trash,
     ) -> Vec<Verdict> {
         let guard = match self.housekeep_guard(pass) {
@@ -2666,13 +2568,11 @@ impl DroverService {
                 break;
             }
             let verdict = self.read_cfg().and_then(|cfg| {
-                crate::disk::recheck::evict(
-                    &cfg,
-                    self.store_access(),
-                    || self.protected_paths(&cfg),
-                    candidate,
-                    trash,
-                )
+                if !wanted(candidate) {
+                    return Ok(Verdict::Held("there is enough free space again".into()));
+                }
+                let lanes = || self.protected_paths(&cfg);
+                crate::disk::recheck::evict(&cfg, self.store_access(), lanes, candidate, trash)
             });
             done.push(verdict.unwrap_or_else(|_| Verdict::Held("its activity could not be read".into())));
         }
@@ -3236,6 +3136,9 @@ impl DroverService {
         shed_live_lanes: Option<&[String]>,
         max_job_lanes: usize,
     ) -> std::result::Result<(), String> {
+        if self.stopping() {
+            return Err("Drover is shutting down".into());
+        }
         let lane_name = crate::jobs::job_lane_name(repo, job);
         let Some(shed_live) = shed_live_lanes else {
             return match crate::ops::job_lane_wait(None, &lane_name, max_job_lanes) {
@@ -4461,12 +4364,6 @@ fn build_repo_status(
     for entry in repo_entries.iter_mut() {
         entry.show_batch(batching);
     }
-    let (effective_cap, recovery_active) =
-        effective_in_flight_cap(rcfg.max_in_flight, rcfg.auto_recovery, rcfg.paused, repo_entries);
-    let in_flight = repo_entries
-        .iter()
-        .filter(|e| e.stage.is_in_flight() || e.pr_number.is_some())
-        .count();
     let open_asks = all_asks.iter().filter(|a| a.repo == name).count();
     RepoStatus {
         name: name.to_string(),
@@ -4475,10 +4372,7 @@ fn build_repo_status(
         integration: rcfg.integration.clone(),
         paused: rcfg.paused,
         auto_recovery: rcfg.auto_recovery,
-        recovery_active,
-        in_flight,
-        effective_cap,
-        configured_cap: rcfg.max_in_flight,
+        limit: in_flight_limit(rcfg, repo_entries, |e| e.lane.is_some()),
         queued: repo_entries.len(),
         open_asks,
         web_url: rcfg.web_base(),

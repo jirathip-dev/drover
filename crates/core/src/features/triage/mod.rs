@@ -1,4 +1,5 @@
 pub mod bundling;
+mod digest;
 
 use crate::host::{civil_date, days_from_civil, RepoHost};
 use crate::model::{claim_wait_reason, AskRecord, HostIssue, HostPr, LaneInfo, QueueEntry};
@@ -6,7 +7,8 @@ use crate::records::bundle::Member;
 use crate::records::pr_match::match_pr_for_issue;
 use crate::rethink::{digest_line, digest_title};
 use crate::service::DroverService;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
+use digest::{find_digest, other_digests, stray_text, too_long_for_a_line};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
@@ -24,7 +26,6 @@ pub(crate) const PROMOTE_TAGS: [&str; 7] = [
     "reliability",
     "crash",
 ];
-pub(crate) const FOLLOW_UP_PREFIX: &str = "follow-up";
 const DROPPED_PREFIX: &str = "Dropped: ";
 
 /// Why an issue is closed by `drover triage close`.
@@ -302,14 +303,6 @@ fn tick_line(body: &str, idx: usize, note: &str) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
-fn find_digest(issues: &[HostIssue], repo: &str) -> Option<HostIssue> {
-    let title = digest_title(repo);
-    issues
-        .iter()
-        .find(|i| i.state.eq_ignore_ascii_case("open") && i.title == title)
-        .cloned()
-}
-
 fn on_integration(work_dir: &Path, repo: &str, integration: &str, sha: &str) -> Result<bool> {
     let bare = work_dir.join(repo).join("repo.git");
     if !bare.exists() {
@@ -448,9 +441,8 @@ impl DroverService {
 
     /// `drover triage fold`: make `spec` the issue's current spec, folding the old body (and its amendments).
     pub fn triage_fold(&self, repo: &str, issue: u64, spec: &str, actor: &str) -> Result<TriageReport> {
-        if spec.trim().is_empty() {
-            bail!("the folded spec is empty");
-        }
+        ensure!(!spec.trim().is_empty(), "the folded spec is empty");
+        self.read_cfg()?.repo(repo)?.refuse_typed_names([("spec", spec)])?;
         let (host, hi) = self.unprotected(repo, issue)?;
         let amendments = amendment_count(&hi.body);
         if amendments == 0 {
@@ -521,7 +513,7 @@ impl DroverService {
     fn digest(&self, repo: &str) -> Result<(std::sync::Arc<dyn RepoHost>, HostIssue)> {
         let _ = self.read_cfg()?.repo(repo)?;
         let host = self.host(repo)?;
-        let digest = find_digest(&host.list_all_open_issues()?, repo)
+        let digest = find_digest(&host.list_all_open_issues()?, repo)?
             .ok_or_else(|| anyhow!("`{repo}` has no open `{}` issue", digest_title(repo)))?;
         Ok((host, digest))
     }
@@ -624,12 +616,7 @@ impl DroverService {
         today: &str,
         actor: &str,
     ) -> Result<()> {
-        let text = stray
-            .title
-            .get(FOLLOW_UP_PREFIX.len()..)
-            .unwrap_or_default()
-            .trim_start_matches([':', ' ', '-'])
-            .trim();
+        let text = stray_text(&stray.title).unwrap_or(&stray.title);
         let from = format!("(from #{}), ", stray.number);
         if !digest.body.lines().any(|l| l.contains(&from)) {
             let body = format!("{}\n- [ ] {text} {from}{today}\n", digest.body.trim_end());
@@ -695,19 +682,19 @@ impl DroverService {
         })
     }
 
-    /// `drover triage gather`: fold every open `follow-up …` issue into the digest (made if missing) as a dated line, closing it. Protected issues are listed and left alone.
+    /// `drover triage gather`: fold every open `follow-up: …` issue into the digest (made if missing) as a dated line, closing it. Protected issues, long ones and digests under another name are listed and left alone.
     pub fn triage_gather(&self, repo: &str, actor: &str) -> Result<TriageReport> {
         let _ = self.read_cfg()?.repo(repo)?;
         let host = self.host(repo)?;
         let open = host.list_all_open_issues()?;
-        let digest_name = digest_title(repo);
-        let strays: Vec<&HostIssue> = open
-            .iter()
-            .filter(|i| i.title != digest_name && i.title.to_ascii_lowercase().starts_with(FOLLOW_UP_PREFIX))
-            .collect();
+        let strays: Vec<&HostIssue> = open.iter().filter(|i| stray_text(&i.title).is_some()).collect();
         let mut report = TriageReport {
             verb: "gather".into(),
             repo: repo.into(),
+            left: other_digests(&open, repo)
+                .iter()
+                .map(|i| format!("#{}: `{}` is a digest under another name", i.number, i.title))
+                .collect(),
             ..TriageReport::default()
         };
         if strays.is_empty() {
@@ -717,7 +704,7 @@ impl DroverService {
         let live = facts.live();
         let mut todo = Vec::new();
         for stray in strays {
-            match protection(stray, &live) {
+            match protection(stray, &live).or_else(|| too_long_for_a_line(stray)) {
                 Some(why) => report.left.push(format!("#{}: it {why}", stray.number)),
                 None => todo.push(stray),
             }
@@ -725,10 +712,10 @@ impl DroverService {
         if todo.is_empty() {
             return Ok(report);
         }
-        let mut digest = match find_digest(&open, repo) {
+        let mut digest = match find_digest(&open, repo)? {
             Some(d) => d,
             None => host.create_issue(
-                &digest_name,
+                &digest_title(repo),
                 &format!("Follow-ups for `{repo}`, one per line. `drover triage` dedupes, ages and promotes them.\n"),
                 &[],
             )?,

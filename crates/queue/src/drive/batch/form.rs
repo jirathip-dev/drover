@@ -1,11 +1,13 @@
 use super::{check_alone, one_line, record_left_out, save_member, show, BatchCtx};
 use crate::drive::{
-    body_gate, checks, is_lane_live_for_entry, lane_push, pr_body, DriveReport, IssueFacts, LaneInfo, PrSnapshot,
+    body_gate, checks, is_lane_live_for_entry, lane_error, lane_push, only_part, pr_body, DriveReport, IssueFacts,
+    LaneInfo, PrSnapshot,
 };
 use crate::flow::{decide, FlowAction};
-use crate::model::{AloneCode, CheckState, ChecksAlone, HostPr, IssueStage, QueueEntry};
+use crate::model::{AloneCode, CheckState, ChecksAlone, Failed, HostPr, IssueStage, QueueEntry};
 use crate::ratchet::check::{Involvement, Pr};
 use crate::records::batch::{numbers, short, Batch, Member, Phase};
+use crate::records::part::PrText;
 use crate::worktree::Bounds;
 use anyhow::Result;
 use serde_json::json;
@@ -63,15 +65,19 @@ impl BatchCtx<'_> {
             || foreign
             || lane_push::has_leak(&entry)
             || checks::is_errored(&entry)
+            || lane_error::paused(&entry).is_some()
             || entry.workflow.body_gate.as_ref().is_some_and(|g| g.push_tries > 0)
             || pr.base_branch != self.cfg().integration
             || self.goes_alone(&entry, &pr.head_sha, tip)?
         {
             return Ok(None);
         }
+        let Ok(checks) = pr_body::status(self.cfg(), self.host, self.worktrees, &entry, &pr, !pool.lanes_known) else {
+            return Ok(None);
+        };
         let facts = IssueFacts {
             pr: Some(pr.clone()),
-            checks: pr_body::status(self.cfg(), self.host, self.worktrees, &entry, &pr, !pool.lanes_known),
+            checks,
             lane_live: is_lane_live_for_entry(&entry, pool.lanes_known, pool.lanes),
             open_ask,
             integration: self.cfg().integration.clone(),
@@ -87,6 +93,7 @@ impl BatchCtx<'_> {
         if facts.checks != CheckState::None
             || !facts.reviews_first()
             || !matches!(decide(&facts, false, pool.done), FlowAction::RunChecks { .. })
+            || self.is_empty(&pr)
         {
             return Ok(None);
         }
@@ -177,6 +184,7 @@ impl BatchCtx<'_> {
                 guarded: false,
                 commented: false,
                 close_failed: false,
+                part: only_part(self.lane.store, self.repo(), issue, PrText::of(&c.pr))?,
                 done: false,
             };
             match self.involvement(&c)? {
@@ -263,7 +271,7 @@ impl BatchCtx<'_> {
             merge_refused: None,
             merge_stale: None,
             tree_checked: false,
-            failed_gates: Vec::new(),
+            failed: Failed::default(),
             members: stack.members.clone(),
         };
         self.save_new(&batch, &stack)?;

@@ -1,16 +1,17 @@
-use super::{set_pr_head, sh_git, temp_dir, test_repo_cfg};
+use super::{set_pr_head, sh_git, test_repo_cfg};
 use crate::config::runners::{RunnerConfig, RunnerName};
 use crate::config::{Config, ProviderKind, RepoConfig};
 use crate::db::Store;
 use crate::drive::{GitWorktreeManager, WorktreeManager};
 use crate::host::{fake::FakeHost, RepoHost};
-use crate::model::{CheckState, EventRecord, IssueStage, QueueEntry};
+use crate::model::{CheckState, EventRecord, QueueEntry};
 use crate::ratchet::check::Lab;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use crate::tests::finish;
 use crate::worktree::{Bounds, Checkout};
 use anyhow::{Context, Result};
+use drover_ratchet::test_support::FakeLab;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -144,30 +145,13 @@ impl WorktreeManager for Trees {
         if self.measure == Measure::Hangs {
             return self.git.ratchet_lab(cfg, cwd, bugs);
         }
-        let recipe = "[[metric]]
-name = \"wall\"
-unit = \"ms\"
-better = \"lower\"
-measure = \"true\"
-guard = \"pr\"
-paths = [\"**\"]
-";
-        (self.measure == Measure::Fake).then(|| -> Box<dyn Lab> {
-            Box::new(drover_ratchet::test_support::FakeLab {
-                recipes: [("speed-build".to_string(), recipe.to_string())].into(),
-                values: BTreeMap::new(),
-                changed: vec!["a.rs".into()],
-                measured: Vec::new(),
-                broken: Vec::new(),
-                network_ab: None,
-                law_change: None,
-            })
-        })
+        (self.measure == Measure::Fake)
+            .then(|| -> Box<dyn Lab> { Box::new(FakeLab::guards(&[("wall", 1.0, 1.0)], &[])) })
     }
 }
 
 struct Rig {
-    dir: PathBuf,
+    dir: crate::scratch::ScratchDir,
     ctl: PathBuf,
     cfg: Config,
     host: FakeHost,
@@ -215,7 +199,7 @@ impl Rig {
     }
 
     fn measuring(tag: &str, mode: &str, measure: Measure, edit: impl FnOnce(&mut Config)) -> Result<Self> {
-        let dir = temp_dir(tag)?.canonicalize()?;
+        let dir = crate::scratch::ScratchDir::in_dir(&std::env::temp_dir().canonicalize()?, tag)?;
         let ctl = dir.join("ctl");
         std::fs::create_dir_all(&ctl)?;
         std::fs::write(ctl.join("mode"), mode)?;
@@ -272,7 +256,7 @@ impl Rig {
         limits: &Arc<Mutex<Vec<Duration>>>,
     ) -> Result<DroverService> {
         let host = host.clone();
-        Ok(DroverService::with_components(
+        Ok(crate::tests::service_on(
             cfg.clone(),
             Store::open(&dir.join("state.db"))?,
             lanes.clone(),
@@ -283,7 +267,7 @@ impl Rig {
                 measure,
                 limits: Arc::clone(limits),
             }),
-            Arc::new(move |_| Ok(Box::new(host.clone()))),
+            &host,
         ))
     }
 
@@ -419,12 +403,6 @@ impl Rig {
     }
 }
 
-impl Drop for Rig {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.dir));
-    }
-}
-
 #[test]
 fn a_remote_pass_counts_for_the_commit_and_keeps_private_names_here() -> Result<()> {
     let r = Rig::new("runner-pass", "pass", |_| {})?;
@@ -517,27 +495,27 @@ fn only_the_pr_and_its_base_are_sent_and_every_commit_is_scanned_first() -> Resu
     sh_git(&repo, &["commit", "-qm", "other work"])?;
     sh_git(&repo, &["update-ref", "refs/remotes/origin/other", "other"])?;
     sh_git(&repo, &["checkout", "-q", "staging"])?;
-    let (_, head) = r.pr_after("evidence", &[("notes", "a tranquillmoor view")])?;
+    let (_, head) = r.pr_after("evidence", &[("notes", "a tranquil moor view")])?;
     r.tick()?;
     assert_eq!(r.state(&head)?, Some(CheckState::Pass));
     assert_eq!(r.event("checks-pass")?.data["runner"], by());
     let sent = r.sent()?;
-    assert!(
-        sent.contains("tranquillmoor view") && !sent.contains("for quillmoor"),
-        "{sent}"
-    );
+    let clean = sent.contains("tranquil moor view") && !sent.contains("for quillmoor");
+    assert!(clean, "{sent}");
     let refs = sh_git(&r.ctl.join("store.git"), &["for-each-ref", "--format=%(refname)"])?;
     assert_eq!(refs.lines().count(), 2, "{refs}");
 
-    for (tag, file, text) in [("blob", "notes", "for\nQuillmoor."), ("file", "Quillmoor.md", "x")] {
+    let whole = "a commit on this PR branch holds a private name";
+    for (tag, file, text, why) in [
+        ("blob", "notes", "for\nQuillmoor.", whole),
+        ("file", "Quillmoor.md", "x", whole),
+        ("word", "notes", "a tranquillmoor view", "the leak scan found"),
+    ] {
         let r = Rig::new(&format!("runner-past-{tag}"), "pass", |_| {})?;
         let (issue, head) = r.pr_after("evidence", &[(file, text)])?;
         r.tick()?;
         let waiting = r.waiting(issue)?;
-        assert!(
-            waiting.contains("a commit on this PR branch holds a private name"),
-            "{waiting}"
-        );
+        assert!(waiting.contains(why), "{waiting}");
         assert_eq!((r.count("runners")?, r.sent()?), (0, String::new()));
         r.tick()?;
         assert_eq!((r.count("runners")?, r.state(&head)?), (0, Some(CheckState::Pass)));
@@ -789,11 +767,7 @@ fn a_fallback_keeps_the_recheck_a_finished_fix_is_owed() -> Result<()> {
         let (issue, head) = r.pr("evidence")?;
         r.tick()?;
         assert_eq!(r.state(&head)?, Some(CheckState::Fail));
-        r.svc.with_store_ro(|s| {
-            let mut fixed = s.queue_get("demo", issue)?.context("queued")?;
-            (fixed.stage, fixed.round, fixed.waiting) = (IssueStage::Fix, 1, None);
-            s.queue_upsert(&fixed)
-        })??;
+        r.fix_ended(issue)?;
         r.mode(mode)?;
         r.tick()?;
         r.tick()?;

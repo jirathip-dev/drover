@@ -217,7 +217,7 @@ fn overlap_skips_clean_and_unavailable_peers_before_the_first_real_conflict() {
     files.insert(3, strings(&["other"]));
     let asked = HashSet::from([1]);
     let mut probed = Vec::new();
-    let hold = crate::flow::find_overlap_unless(&me, &entries, &files, &asked, |p| {
+    let hold = crate::flow::find_overlap_unless(&me, &entries, &files, &asked, |p, _| {
         probed.push(p.issue);
         p.issue == 4
     });

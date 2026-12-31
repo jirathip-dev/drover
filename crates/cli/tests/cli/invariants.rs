@@ -33,7 +33,7 @@ fn run(root: &Path, extra: &[&str]) -> Result<String> {
 
 #[test]
 fn audit_is_opt_in_and_follows_the_clean_checkout() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drover-audit-{}", std::process::id()));
+    let dir = drover_core::scratch::ScratchDir::new("cli-audit")?;
     fs::create_dir_all(dir.join(".gatekeeper/gates"))?;
     fs::create_dir_all(dir.join("target/gatekeeper"))?;
     fs::write(dir.join(".gitignore"), "/target\n")?;
@@ -82,6 +82,5 @@ fn audit_is_opt_in_and_follows_the_clean_checkout() -> Result<()> {
     git(&dir, &["commit", "-qm", "advance"])?;
     assert_eq!(audit()?.get("status"), Some(&json!("stale")));
     assert_eq!(audit()?.get("laws_observed"), Some(&json!(0)));
-    fs::remove_dir_all(dir)?;
     Ok(())
 }

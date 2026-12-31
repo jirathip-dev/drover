@@ -37,6 +37,8 @@ pub struct HeavySlots {
     check_max: usize,
     #[serde(skip)]
     checks_used: usize,
+    #[serde(skip)]
+    taken: usize,
 }
 
 impl HeavySlots {
@@ -72,6 +74,20 @@ impl HeavySlots {
             bypass: cfg.heavy_bypass.clone(),
             check_max: cfg.heavy_check_cap(),
             checks_used: 0,
+            taken: 0,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn unknown_lanes(cfg: &Config) -> Self {
+        let slots = Self::from_lanes(cfg, &[]);
+        if slots.command_mode {
+            return slots;
+        }
+        Self {
+            max: 0,
+            check_max: 0,
+            ..slots
         }
     }
 
@@ -87,7 +103,7 @@ impl HeavySlots {
             self.holders = self
                 .commands
                 .iter()
-                .filter(|c| c.started_at.is_some())
+                .filter(|c| c.holds_slot())
                 .map(|c| HeavyHolder {
                     repo: c.repo.clone(),
                     issue: c.issue,
@@ -101,7 +117,7 @@ impl HeavySlots {
     }
 
     pub fn grants(&self) -> (usize, usize) {
-        (self.active, self.checks_used)
+        (self.taken, self.checks_used)
     }
 
     pub fn allows_overflow(&self) -> bool {
@@ -138,6 +154,16 @@ impl HeavySlots {
         .with_taken();
         self.holders.push(holder);
         self.active = next.active;
+        self.taken = self.taken.saturating_add(1);
+    }
+
+    /// Free the slot of a lane that was closed. The grants of this drive stay counted.
+    pub fn release(&mut self, lane: &str) {
+        if self.command_mode {
+            return;
+        }
+        self.holders.retain(|h| h.lane != lane);
+        self.active = self.holders.len();
     }
 }
 
@@ -234,6 +260,37 @@ mod tests {
         assert!(slots.can_run_check());
         assert!(slots.record_check_run());
         assert!(!slots.can_run_check());
+    }
+
+    #[test]
+    fn a_released_slot_is_free_again_and_its_next_taker_still_counts_as_a_grant() {
+        let lanes = [
+            lane("a", "big", 1, "impl", "running"),
+            lane("b", "app", 2, "fix", "working"),
+        ];
+        let mut slots = HeavySlots::from_lanes(&fleet(2), &lanes);
+        let (before, first) = (slots.grants(), slots.holders.first().cloned());
+        slots.release("someone-else");
+        assert_eq!((slots.active, slots.free()), (2, false));
+        slots.release("a");
+        assert_eq!((slots.active, slots.free()), (1, true));
+        assert_eq!(slots.holders.first().map(|h| h.lane.as_str()), Some("b"));
+        assert_eq!(slots.grants(), before);
+        if let Some(holder) = first {
+            slots.take(holder);
+        }
+        assert_eq!((slots.active, slots.free()), (2, false));
+        assert_ne!(slots.grants(), before);
+    }
+
+    #[test]
+    fn no_slot_or_check_pass_is_free_while_the_lanes_are_unknown() {
+        let mut cfg = fleet_with_checks(3, Some(3));
+        let slots = HeavySlots::unknown_lanes(&cfg);
+        assert!(!slots.free() && !slots.can_run_check());
+        cfg.heavy_commands = true;
+        assert!(cfg.command_mode());
+        assert!(HeavySlots::unknown_lanes(&cfg).free());
     }
 
     #[test]

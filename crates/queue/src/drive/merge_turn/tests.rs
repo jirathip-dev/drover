@@ -112,6 +112,34 @@ impl WorktreeManager for Tree {
     }
 }
 
+pub(in crate::drive) fn seed_pr(
+    store: &Store,
+    host: &FakeHost,
+    issue: u64,
+    head: &str,
+    checks: CheckState,
+    verdict: Option<&str>,
+) -> Result<()> {
+    let branch = format!("drover/issue-{issue}");
+    let pr = HostPr {
+        number: issue * 10,
+        issue: Some(issue),
+        body: format!("Fixes #{issue}"),
+        head_branch: branch.clone(),
+        ..green_pr(head)
+    };
+    host.with_state(|s| {
+        s.checks.insert(head.to_string(), checks);
+        s.prs.insert(pr.number, pr);
+    })?;
+    let mut entry = sample_entry(issue, IssueStage::Review);
+    entry.pr_number = Some(issue * 10);
+    entry.head_sha = Some(head.to_string());
+    entry.last_verdict = verdict.map(String::from);
+    entry.workflow.pr_head_branch = Some(branch);
+    store.queue_upsert(&entry)
+}
+
 struct Rig {
     store: Store,
     tree: Tree,
@@ -137,24 +165,7 @@ impl Rig {
         let host = &self.tree.host;
         host.create_issue(&format!("Change {issue}"), "", &[])?;
         let head = self.tree.build(issue)?;
-        let branch = format!("drover/issue-{issue}");
-        let pr = HostPr {
-            number: issue * 10,
-            issue: Some(issue),
-            body: format!("Fixes #{issue}"),
-            head_branch: branch.clone(),
-            ..green_pr(&head)
-        };
-        host.with_state(|s| {
-            s.checks.insert(head.clone(), checks);
-            s.prs.insert(pr.number, pr);
-        })?;
-        let mut entry = sample_entry(issue, IssueStage::Review);
-        entry.pr_number = Some(issue * 10);
-        entry.head_sha = Some(head);
-        entry.last_verdict = verdict.map(String::from);
-        entry.workflow.pr_head_branch = Some(branch);
-        self.store.queue_upsert(&entry)
+        seed_pr(&self.store, host, issue, &head, checks, verdict)
     }
 
     fn ready(&self, issue: u64) -> Result<()> {

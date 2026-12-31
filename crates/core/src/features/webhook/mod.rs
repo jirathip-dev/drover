@@ -1,9 +1,9 @@
-use crate::config::WebhookConfig;
+use crate::config::{Config, OutsideMask, WebhookConfig};
 use crate::db::Store;
 use crate::drive::Merged;
 use crate::model::AskRecord;
 use crate::needs_you::NeedItem;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::process::Command;
@@ -12,6 +12,13 @@ use std::time::Duration;
 
 const MAX_TIME_SECS: &str = "8";
 const DRAIN: Duration = Duration::from_secs(10);
+const PAUSES: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
+const PLAIN_FIELDS: [&str; 4] = ["id", "kind", "repo", "status"];
+const MASK_NOTE: &str = "Drover left out private names. The whole text is in Drover itself.";
 
 /// Standard RFC 2104 HMAC-SHA256 hex digest using sha2.
 #[must_use]
@@ -53,6 +60,21 @@ pub fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
     out
 }
 
+fn masked(value: &Value, mask: &OutsideMask) -> Value {
+    match value {
+        Value::String(text) => mask.apply(text).into(),
+        Value::Array(items) => items.iter().map(|item| masked(item, mask)).collect(),
+        Value::Object(fields) => {
+            let field = |(key, value): (&String, &Value)| {
+                let is_plain = PLAIN_FIELDS.contains(&key.as_str());
+                (key.clone(), if is_plain { value.clone() } else { masked(value, mask) })
+            };
+            Value::Object(fields.iter().map(field).collect())
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+    }
+}
+
 pub(crate) struct Event<'a> {
     name: &'static str,
     repo: &'a str,
@@ -92,7 +114,7 @@ impl<'a> Event<'a> {
         }
     }
 
-    pub(crate) fn body(&self, full_data: bool) -> String {
+    pub(crate) fn body(&self, full_data: Option<&OutsideMask>) -> String {
         let mut fields = Map::new();
         fields.insert("event".into(), json!(self.name));
         fields.insert("repo".into(), json!(self.repo));
@@ -102,73 +124,128 @@ impl<'a> Event<'a> {
         for (key, value) in &self.labels {
             fields.insert((*key).into(), json!(value));
         }
-        if full_data {
-            fields.insert("data".into(), self.data.clone());
+        if let Some(mask) = full_data {
+            let data = masked(&self.data, mask);
+            if data != self.data {
+                fields.insert("note".into(), MASK_NOTE.into());
+            }
+            fields.insert("data".into(), data);
         }
         Value::Object(fields).to_string()
     }
 }
 
 #[derive(Default)]
+struct Sending {
+    in_flight: usize,
+    drains: usize,
+}
+
+#[derive(Default)]
 pub(crate) struct Sender {
-    in_flight: Mutex<usize>,
-    done: Condvar,
+    sending: Mutex<Sending>,
+    changed: Condvar,
 }
 
 struct InFlight(Arc<Sender>);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        let mut count = self.0.count();
-        *count = count.saturating_sub(1);
-        self.0.done.notify_all();
+        self.0.change(|s| s.in_flight = s.in_flight.saturating_sub(1));
     }
 }
 
 impl Sender {
-    fn count(&self) -> MutexGuard<'_, usize> {
-        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner)
+    fn sending(&self) -> MutexGuard<'_, Sending> {
+        self.sending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn dispatch(self: &Arc<Self>, hooks: &[WebhookConfig], event: &Event<'_>, store: &Arc<Mutex<Store>>) {
-        for hook in hooks {
+    fn change(&self, change: impl FnOnce(&mut Sending)) {
+        change(&mut self.sending());
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn dispatch(self: &Arc<Self>, cfg: &Config, event: &Event<'_>, store: &Arc<Mutex<Store>>) {
+        for (number, hook) in (1_usize..).zip(&cfg.webhook) {
             if !hook.wants(event.name) {
                 continue;
             }
-            let (hook, body) = (hook.clone(), event.body(hook.full_data));
+            let mask = hook.full_data.then(|| cfg.outside_mask());
+            let (hook, body) = (hook.clone(), event.body(mask.as_ref()));
             let (name, repo, issue) = (event.name, event.repo.to_string(), event.issue);
             let store = Arc::clone(store);
-            *self.count() += 1;
+            self.change(|s| s.in_flight += 1);
             let sending = InFlight(Arc::clone(self));
             let spawned = std::thread::Builder::new()
                 .name("drover-webhook".into())
                 .spawn(move || {
-                    let _sending = sending;
-                    if let Err(err) = send(&hook, name, &body) {
-                        let detail = json!({ "event": name, "error": format!("{err:#}") });
-                        if let Ok(store) = store.lock() {
-                            drop(store.append_event(&repo, issue, "webhook-skipped", "drover", &detail));
+                    sending.0.deliver(&hook, name, &body, |kind, mut said| {
+                        if let Some(fields) = said.as_object_mut() {
+                            fields.insert("event".into(), name.into());
+                            fields.insert("webhook".into(), number.into());
                         }
-                    }
+                        if let Ok(store) = store.lock() {
+                            drop(store.append_event(&repo, issue, kind, "drover", &said));
+                        }
+                    });
                 });
             drop(spawned);
         }
     }
 
+    fn deliver(&self, hook: &WebhookConfig, event: &str, body: &str, record: impl Fn(&str, Value)) {
+        let tries = PAUSES.len() + 1;
+        for (n, pause) in (1_usize..).zip(PAUSES.map(Some).into_iter().chain([None])) {
+            let input = match load(hook, body) {
+                Ok(input) => input,
+                Err(err) => return record("webhook-skipped", json!({ "error": format!("{err:#}") })),
+            };
+            match send(event, &input) {
+                Ok(()) if n == 1 => return,
+                Ok(()) => return record("webhook-delivered", json!({ "try": n })),
+                Err(why) => record("webhook-failed", json!({ "try": n, "of": tries, "error": why })),
+            }
+            if let Some(pause) = pause {
+                drop(
+                    self.changed
+                        .wait_timeout_while(self.sending(), pause, |s| s.drains == 0),
+                );
+            }
+        }
+    }
+
     pub(crate) fn drain(&self) {
-        drop(self.done.wait_timeout_while(self.count(), DRAIN, |count| *count > 0));
+        self.change(|s| s.drains += 1);
+        drop(
+            self.changed
+                .wait_timeout_while(self.sending(), DRAIN, |s| s.in_flight > 0),
+        );
+        self.change(|s| s.drains = s.drains.saturating_sub(1));
     }
 }
 
-fn send(hook: &WebhookConfig, event: &str, body: &str) -> Result<()> {
-    let input = curl_input(&hook.load_url()?, hook.load_secret()?.as_deref(), body);
-    let (_, written) = crate::process::feed_stdin(&mut curl(event), input.as_bytes()).context("running curl")?;
-    written.context("writing to curl")
+fn load(hook: &WebhookConfig, body: &str) -> Result<String> {
+    Ok(curl_input(&hook.load_url()?, hook.load_secret()?.as_deref(), body))
+}
+
+fn send(event: &str, input: &str) -> Result<(), String> {
+    let (out, _) = crate::process::run_with_stdin(&mut curl(event), input.as_bytes())
+        .map_err(|err| format!("curl did not run: {err:#}"))?;
+    let status = String::from_utf8_lossy(&out.stdout);
+    match (out.status.code(), status.trim()) {
+        (Some(0), code) if code.starts_with('2') => Ok(()),
+        (Some(0), code) => Err(format!("the receiver answered HTTP {code}")),
+        (Some(6), _) => Err("the host name was not found".into()),
+        (Some(7), _) => Err("no connection to the receiver".into()),
+        (Some(28), _) => Err(format!("no answer within {MAX_TIME_SECS} seconds")),
+        (code, _) => Err(format!("curl ended with code {}", code.unwrap_or(-1))),
+    }
 }
 
 pub(crate) fn curl(event: &str) -> Command {
     let mut cmd = Command::new("curl");
     cmd.args(["-sS", "--globoff", "--max-time", MAX_TIME_SECS, "-X", "POST"])
+        .args(["-o", "/dev/null", "-w", "%{http_code}"])
         .args(["-H", "Content-Type: application/json"])
         .args(["-H", &format!("X-Drover-Event: {event}")])
         .args(["--config", "-"]);

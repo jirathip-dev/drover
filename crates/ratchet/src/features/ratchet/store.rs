@@ -1,24 +1,26 @@
+use super::fixed_bugs::IMPORTED;
 use super::link::{self, Idea, Ideas};
+use super::lower_counts::recount::rows_to_move;
 use super::recipe::Better;
 use super::share::Share;
-use super::verdict::{compare, verdict, Row, Verdict};
+use super::verdict::{compare, Row, Verdict};
 use crate::db::Store;
 use crate::jobs::JOB_SKIPPED;
 use crate::model::EventRecord;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 
 pub const SEEDED: &str = "ratchet-seeded";
 pub const MOVED: &str = "ratchet-moved";
 pub const SLIPPED: &str = "ratchet-slipped";
+pub const RECOUNT: &str = "ratchet-recount";
 pub const RUN: &str = "ratchet-run";
 pub const ROW: &str = "ratchet-row";
-pub(crate) const NETWORK_BREACH: &str = "ratchet-network-breach";
-pub(crate) const NETWORK_FINDING_DELIVERED: &str = "ratchet-network-finding-delivered";
 pub(crate) const FILED: &str = "ratchet-filed";
 pub(crate) const SLICE: &str = "ratchet-slice";
+
+pub use super::fixed_bugs::fixed_bug_issues;
 
 pub(crate) const LAW_CHANGE: &str = "law-list-change";
 pub(crate) const LAW_DECISION: &str = "law-list-decision";
@@ -45,10 +47,9 @@ fn f(d: &Value, k: &str) -> Option<f64> {
 
 pub(crate) fn held_in(events: &[EventRecord], job: &str, metric: &str) -> Option<Held> {
     let mut held: Option<Held> = None;
-    for e in events
-        .iter()
-        .filter(|e| s(&e.data, "job") == job && s(&e.data, "metric") == metric)
-    {
+    let of_metric = |e: &&EventRecord| s(&e.data, "job") == job && s(&e.data, "metric") == metric;
+    for e in events.iter().filter(of_metric) {
+        held = held.filter(|_| e.kind != RECOUNT);
         let value = match e.kind.as_str() {
             SEEDED => f(&e.data, "value"),
             MOVED => f(&e.data, "to"),
@@ -75,7 +76,7 @@ pub(crate) fn held_in(events: &[EventRecord], job: &str, metric: &str) -> Option
 
 pub fn held(store: &Store, repo: &str, job: &str, metric: &str) -> Result<Option<Held>> {
     Ok(held_in(
-        &store.events_of_kinds(repo, &[SEEDED, MOVED, SLIPPED])?,
+        &store.events_of_kinds(repo, &[SEEDED, MOVED, SLIPPED, RECOUNT])?,
         job,
         metric,
     ))
@@ -199,12 +200,7 @@ pub(crate) fn last_job_issue(store: &Store, repo: &str, job: &str) -> Result<Opt
 }
 
 pub(crate) fn record_skip(store: &Store, repo: &str, job: &str, why: &str, actor: &str) -> Result<bool> {
-    let last = store
-        .events_of_kinds(repo, &[JOB_SKIPPED])?
-        .into_iter()
-        .rev()
-        .find(|e| s(&e.data, "job") == job);
-    if last.is_some_and(|e| s(&e.data, "why") == why) {
+    if skip_reason(store, repo, job)?.as_deref() == Some(why) {
         return Ok(false);
     }
     store.append_event(repo, None, JOB_SKIPPED, actor, &json!({"job": job, "why": why}))?;
@@ -249,12 +245,14 @@ pub(crate) fn rows_at(
     base_sha: Option<&str>,
 ) -> Result<Vec<RowAt>> {
     let mut out: Vec<RowAt> = Vec::new();
-    for e in store
-        .events_of_kinds(repo, &[ROW])?
-        .into_iter()
-        .filter(|e| e.issue == Some(issue))
-    {
-        if s(&e.data, "head_sha") != head_sha || base_sha.is_some_and(|b| s(&e.data, "base_sha") != b) {
+    for e in store.events_of_kinds(repo, &[ROW, IMPORTED])? {
+        if e.kind == IMPORTED {
+            out.retain(|r| r.row.job != "bug-tests");
+        }
+        if e.issue != Some(issue)
+            || s(&e.data, "head_sha") != head_sha
+            || base_sha.is_some_and(|b| s(&e.data, "base_sha") != b)
+        {
             continue;
         }
         let Ok(row) = serde_json::from_value::<Row>(e.data.clone()) else {
@@ -272,145 +270,6 @@ pub(crate) fn rows_at(
         {
             Some(slot) => *slot = at,
             None => out.push(at),
-        }
-    }
-    Ok(out)
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct NetworkBreachKey<'a> {
-    pub repo: &'a str,
-    pub issue: u64,
-    pub job: &'a str,
-    pub head_sha: &'a str,
-    pub base_sha: &'a str,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NetworkCache {
-    pub breaches: Vec<String>,
-    pub metrics: Vec<String>,
-    pub findings: Vec<crate::har::HarFinding>,
-}
-
-pub(crate) fn record_network_measurement(
-    store: &Store,
-    key: &NetworkBreachKey<'_>,
-    rows: &[RowAt],
-    breaches: &[String],
-    findings: &[crate::har::HarFinding],
-    actor: &str,
-) -> Result<()> {
-    let metrics: Vec<&str> = rows.iter().map(|r| r.row.metric.as_str()).collect();
-    store.in_immediate_tx(|s| {
-        for at in rows {
-            record_row(s, key.repo, key.issue, at, actor)?;
-        }
-        s.append_event(
-            key.repo,
-            Some(key.issue),
-            NETWORK_BREACH,
-            actor,
-            &json!({
-                "job": key.job,
-                "head_sha": key.head_sha,
-                "base_sha": key.base_sha,
-                "breaches": breaches,
-                "metrics": metrics,
-                "findings": findings,
-            }),
-        )?;
-        Ok(())
-    })
-}
-
-pub(crate) fn network_breaches_at(store: &Store, key: &NetworkBreachKey<'_>) -> Result<Option<NetworkCache>> {
-    let latest = store
-        .events_of_kinds(key.repo, &[NETWORK_BREACH])?
-        .into_iter()
-        .rev()
-        .find(|e| {
-            e.issue == Some(key.issue)
-                && s(&e.data, "job") == key.job
-                && s(&e.data, "head_sha") == key.head_sha
-                && s(&e.data, "base_sha") == key.base_sha
-        });
-    let Some(ev) = latest else {
-        return Ok(None);
-    };
-    let Some(breaches_arr) = ev.data.get("breaches").and_then(Value::as_array) else {
-        return Ok(None);
-    };
-    let Some(metrics_arr) = ev.data.get("metrics").and_then(Value::as_array) else {
-        return Ok(None);
-    };
-    let breaches: Option<Vec<String>> = breaches_arr
-        .iter()
-        .map(|v| v.as_str().map(ToString::to_string))
-        .collect();
-    let metrics: Option<Vec<String>> = metrics_arr
-        .iter()
-        .map(|v| v.as_str().map(ToString::to_string))
-        .collect();
-    let findings: Vec<crate::har::HarFinding> = match ev.data.get("findings") {
-        Some(val) => match serde_json::from_value(val.clone()) {
-            Ok(parsed) => parsed,
-            Err(_) => return Ok(None),
-        },
-        None => Vec::new(),
-    };
-    match (breaches, metrics) {
-        (Some(breaches), Some(metrics)) if !metrics.is_empty() => Ok(Some(NetworkCache {
-            breaches,
-            metrics,
-            findings,
-        })),
-        _ => Ok(None),
-    }
-}
-
-pub fn record_network_findings_delivered(
-    store: &Store,
-    repo: &str,
-    issue: u64,
-    head_sha: &str,
-    base_sha: &str,
-    dedupe_keys: &[String],
-    actor: &str,
-) -> Result<()> {
-    if dedupe_keys.is_empty() {
-        return Ok(());
-    }
-    store.append_event(
-        repo,
-        Some(issue),
-        NETWORK_FINDING_DELIVERED,
-        actor,
-        &json!({
-            "head_sha": head_sha,
-            "base_sha": base_sha,
-            "dedupe_keys": dedupe_keys,
-        }),
-    )?;
-    Ok(())
-}
-
-pub(crate) fn delivered_network_findings_at(
-    store: &Store,
-    repo: &str,
-    issue: u64,
-    head_sha: &str,
-    base_sha: &str,
-) -> Result<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
-    for e in store.events_of_kinds(repo, &[NETWORK_FINDING_DELIVERED])? {
-        if e.issue != Some(issue) || s(&e.data, "head_sha") != head_sha || s(&e.data, "base_sha") != base_sha {
-            continue;
-        }
-        if let Some(arr) = e.data.get("dedupe_keys").and_then(Value::as_array) {
-            for k in arr.iter().filter_map(Value::as_str) {
-                out.insert(k.to_string());
-            }
         }
     }
     Ok(out)
@@ -558,45 +417,6 @@ pub fn has_open_law_ask(store: &Store, repo: &str, issue: u64, digest: &str) -> 
         .map(|a| a.id))
 }
 
-fn event_marks_bug(e: &EventRecord) -> bool {
-    let has_bug_label = e.data.get("labels").and_then(Value::as_array).is_some_and(|arr| {
-        arr.iter().filter_map(Value::as_str).any(|label| {
-            crate::config::labels::BUG_LABELS
-                .iter()
-                .any(|b| label.eq_ignore_ascii_case(b))
-        })
-    });
-    let is_repro = e.data.get("repro").and_then(Value::as_bool) == Some(true)
-        || e.data
-            .get("playbook")
-            .and_then(Value::as_str)
-            .is_some_and(|p| p.eq_ignore_ascii_case("repro"));
-    let is_counterexample = e.kind == FILED && s(&e.data, "kind") == "counterexample";
-    has_bug_label || is_repro || is_counterexample
-}
-
-pub(crate) fn fixed_bug_issues_in(events: &[EventRecord]) -> BTreeSet<u64> {
-    let mut merged = BTreeSet::new();
-    let mut bugs = BTreeSet::new();
-    for e in events {
-        let Some(issue) = e.issue else { continue };
-        if e.kind == "merged" || e.kind == crate::model::events::BUNDLE_CLOSED_EVENT {
-            merged.insert(issue);
-        }
-        if event_marks_bug(e) {
-            bugs.insert(issue);
-        }
-    }
-    merged.intersection(&bugs).copied().collect()
-}
-
-pub fn fixed_bug_issues(store: &Store, repo: &str) -> Result<BTreeSet<u64>> {
-    Ok(fixed_bug_issues_in(&store.events_of_kinds(
-        repo,
-        &["merged", crate::model::events::BUNDLE_CLOSED_EVENT, "queued", FILED],
-    )?))
-}
-
 fn ideas_in(events: &[EventRecord]) -> Ideas {
     events
         .iter()
@@ -665,10 +485,7 @@ pub fn on_merge(
     actor: &str,
 ) -> Result<Vec<String>> {
     let mut moved = Vec::new();
-    for at in rows_at(store, repo, issue, head_sha, None)? {
-        if verdict(&at.row) != Verdict::Better {
-            continue;
-        }
+    for at in rows_to_move(store, repo, (issue, pr), head_sha, actor)? {
         let r = &at.row;
         match held(store, repo, &r.job, &r.metric)? {
             Some(h) if h.host == at.host => {
@@ -886,14 +703,17 @@ mod tests {
     #[test]
     fn job_skipped_logs_once_per_changed_reason() -> Result<()> {
         let store = Store::open_memory()?;
-        assert!(record_skip(&store, "demo", "speed-app", "no recipe for rust", "t")?);
-        assert!(!record_skip(&store, "demo", "speed-app", "no recipe for rust", "t")?);
-        assert!(record_skip(&store, "demo", "shrink", "no recipe for rust", "t")?);
-        assert!(record_skip(&store, "demo", "speed-app", "no recipe for rust, ts", "t")?);
-        assert_eq!(
-            skip_reason(&store, "demo", "speed-app")?.as_deref(),
-            Some("no recipe for rust, ts")
-        );
+        let skip = |job, why| record_skip(&store, "demo", job, why, "t");
+        assert!(skip("speed-app", "no recipe for rust")?);
+        assert!(!skip("speed-app", "no recipe for rust")?);
+        assert!(skip("shrink", "no recipe for rust")?);
+        assert!(skip("speed-app", "no recipe for rust, ts")?);
+        let reason = || skip_reason(&store, "demo", "speed-app");
+        assert_eq!(reason()?.as_deref(), Some("no recipe for rust, ts"));
+        record_job_issue(&store, "demo", "speed-app", 5, None, "t")?;
+        assert_eq!(reason()?, None);
+        assert!(skip("speed-app", "no recipe for rust, ts")?);
+        assert_eq!(reason()?.as_deref(), Some("no recipe for rust, ts"));
         Ok(())
     }
 }

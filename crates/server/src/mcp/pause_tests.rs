@@ -8,11 +8,9 @@ use drover_core::host::RepoHost;
 use drover_core::shed::{FakeLaneRunner, LaneRunner};
 use drover_core::DroverService;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,41 +19,20 @@ const FILE: &str = "# by hand\nmax_heavy_in_flight = 3\n\n[repo.a]\nprovider = \
 
 struct Trees;
 impl WorktreeManager for Trees {
-    fn prepare(&self, _: &str, _: &RepoConfig, _: u64, _: &str) -> Result<PathBuf> {
-        Ok(std::env::temp_dir())
-    }
-    fn run_checks(&self, _: &Path, _: &str, _: &BTreeMap<String, String>) -> Result<(bool, String)> {
-        Ok((true, String::new()))
-    }
-    fn prepare_job(&self, _: &str, _: &RepoConfig, _: &str) -> Result<PathBuf> {
-        Ok(std::env::temp_dir())
-    }
+    drover_core::folders!(self, _ => std::env::temp_dir());
+    drover_core::checks_pass!();
 }
 
 struct Rig {
-    dir: PathBuf,
+    dir: drover_core::ScratchDir,
     host: FakeHost,
     lanes: Arc<FakeLaneRunner>,
 }
 
-impl Drop for Rig {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.dir));
-    }
-}
-
 impl Rig {
     fn new() -> Result<Self> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "drv-pause-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let dir = std::env::temp_dir().join(name);
-        std::fs::create_dir(&dir)?;
         let rig = Self {
-            dir,
+            dir: drover_core::ScratchDir::new("pause")?,
             host: FakeHost::new(),
             lanes: Arc::new(FakeLaneRunner::new()),
         };

@@ -13,7 +13,8 @@ slug = "my-repo"                    # "owner/repo" for GitHub, "org/project/repo
 api_url = "http://127.0.0.1:7781"
 integration = "staging"             # the only branch drover merges into
 check_cmd = "./.gatekeeper/run check"
-required_checks = []                # optional required host CI check names (GitHub/Azure)
+required_checks = []                # GitHub/Azure: the CI checks that must pass; without it no PR merges
+allow_skipped_checks = false        # GitHub/Azure: a skipped required check counts as passed
 protected_ci_paths = []             # extra CI/policy paths requiring owner approval on host-CI repos
 trusted_authors = []                # authors whose PRs Drover may adopt on remote hosts (besides repo owner & agent)
 drover_push = true                  # default true on GitHub/Azure: agents commit locally, Drover leak-scans & pushes
@@ -26,7 +27,8 @@ effort = "high"                     # optional reasoning effort for impl/fix lan
 review_agent = "codex"              # optional agent override for review/verify lanes
 review_model = "gpt-5.4"            # optional model override (falls back to `model`)
 review_effort = "high"              # optional reasoning effort (falls back to `effort`)
-private_names = ["Client Co"]       # $DROVER_PRIVATE_NAMES for checks and lanes; scrubbed from stored logs
+private_names = ["Client Co"]       # $DROVER_PRIVATE_NAMES for checks and lanes; masked in logs and issues, refused in pushes (commit authors too)
+private_names_files = ["~/.config/drover/secrets/private-names.txt"]  # more of them, from a file on this host
 mcp = ["docs"]                      # the only MCP servers lanes get, from the worktree's .mcp.json
 hook_secret = "…"                   # optional Anvil webhook signing secret
 
@@ -42,9 +44,36 @@ processes do not overwrite each other. See [stdio and a running server](mcp.md#s
 Lanes never inherit the user's global MCP servers from `~/.claude.json`: Claude lanes run with
 `strictMcpConfig`.
 
+### Required checks on GitHub and Azure
+
+On a `github` or `azure` repo the host runs the checks, and Drover merges only when it knows which ones count:
+
+```toml
+[repo.my-repo]
+required_checks = ["test", "lint"]
+```
+
+- Use the names the host shows. On Azure DevOps a status with a genre is `<genre>/<name>`.
+- Without `required_checks` Drover reviews and merges no PR of the repo. A green licence or preview check, or a fast first job, does
+  not prove that the tests ran. `drover status` and `drover waiting` then give the reason with the names of the checks at
+  that head, a `pr-held` event records it, and `drover doctor` lists the repo. A failed check still starts a fix round.
+- A check that is missing or still runs keeps the PR waiting.
+- A required check that the host skipped (`skipped` or `neutral` on GitHub, `notApplicable` on Azure) does not count as
+  passed, unless another run with the same name passed. Set `allow_skipped_checks = true` if your CI skips a required
+  job on purpose, for example for changes to the docs only.
+
+### Repo names
+
+Shed knows a lane by its name, and Drover builds that name from the repo's: every character that is not a letter from a to
+z, in either case, or a digit becomes `-`. So `a.b` and `a-b` would share their lanes' names. Drover refuses such a pair when it
+starts, when it reads the file again, and in `drover attach`. The error names both repos: give one of them another name.
+
 ### Host logins
 
-`token_file` is the path of a file that holds the repo's API token, readable only by you. Without it, a `github` or
+`token_file` is the path of a file that holds the repo's API token. It must belong to the user Drover runs as and be
+closed to everyone else (`chmod 600 <file>`; `400` works too). Drover does not use a token file that another user could
+read or change: the repo stops with an error that names the file, other repos go on, and `drover doctor` shows a failed
+`token_file <repo>` row. This also applies to a secret that is mounted readable for a group. Without `token_file`, a `github` or
 `azure` repo uses a login of this machine, but only one that belongs to the server in `api_url`:
 
 | Server | Login without `token_file` |
@@ -58,11 +87,129 @@ If no login fits another server, Drover reports an error that names `token_file`
 `drover move`, which takes `--token-file`. For these two providers `api_url` must start with `https://`, unless it points
 to this machine.
 
+For a `forgejo` repo, Drover also hands the token to Git, for clone, fetch, push and the steps that can load LFS files.
+It is passed in Git's environment, never on the command line, and only for the server in the repo's `clone_url`, or in
+`api_url` when no `clone_url` is set. A submodule or LFS server at another address does not get it. If the server
+redirects to another address, Git stops with an error, because it would send the token on: set the final address in the
+config. This needs Git 2.31 or newer.
+
+Drover's own clone follows the config for every provider: when `clone_url` or `api_url` changes the clone address, Drover
+sets it as the `origin` of the clone it already has before the next fetch. You do not need to clone again. A redirect in
+that fetch stops the repo with the error above.
+
+### Private names from a file
+
+`private_names` stand in `drover.toml`. If that file is kept in a Git repo, put a longer list in a file of its own:
+
+```toml
+[repo.my-repo]
+private_names_files = ["~/.config/drover/secrets/private-names.txt"]
+```
+
+- A path starts with `/` or `~/`. A new or other path in `drover.toml` counts after Drover starts again; an edit of the file
+  itself counts at once.
+- The file has one name per line. Empty lines and lines that start with `#` or `?` are skipped. Use `?` for a name that
+  is also an ordinary word.
+- The names add to `private_names` and work in the same places: `$DROVER_PRIVATE_NAMES`, the scan of commits, PR texts
+  and prompts before they leave this host, and the scrubbing of stored logs and events.
+- Drover reads the file each time it needs the names. An edit counts for every lane, check and push that starts after it. A
+  lane or check that already runs, and the repeat of a failed check, goes on with the names it started with. Drover's own
+  events and logs still mask a name that was taken out, until Drover starts again. It never copies a name into `drover.toml`.
+- As with `private_names`, a push is refused when a new line only contains a name inside a longer word. The scan of
+  PR texts, of commit authors, of prompts and new lines for a cloud machine, and of the commits of a check on another
+  machine does the same. The other scans look for the whole word.
+- Upper and lower case do not matter, also for letters such as `É`.
+
+**A file that cannot be used never means "no names".** This is so when a file is missing, is open to other users of the
+machine (run `chmod 600`), belongs to another user, is not a plain file or not UTF-8, holds no name, or has a name of fewer
+than 3 characters or with a control character. The drive of that repo then stops with an error: it starts no lane or
+check, pushes no branch, merges nothing and sends nothing to a mirror or a cloud machine. What already runs goes on. No
+try is used up, and work goes on by itself once the file is right. If the file breaks in the seconds while a drive is
+under way, that drive can still finish a merge it had begun, or count one failed try. Until the file is right:
+
+- each drive records a `drive-error` event that names the file, and the line if one is wrong, but never a name
+- `drover doctor` shows a failure in the row `private_names_files <repo>`
+- text that Drover would have scrubbed is replaced by the reason, because a name could be in it
+
+**Remove `DROVER_PRIVATE_NAMES=…` from the start of `check_cmd`** when you use a file. Such a prefix replaces the whole
+list for that check, so the names from the file would be missing there.
+
+### Private names in what Drover sends
+
+Everything Drover writes on a tracker goes through one place, and so does everything it sends to an outside service (#555).
+
+| Text | Goes to | With a private name |
+| --- | --- | --- |
+| What a person or an agent typed: `drover issue create`, `amend`, `triage bundle`, `triage fold`, `triage unbundle --why`, `ratchet file`, and the same through the API or MCP | a public tracker | Refused, and nothing is changed. The error names the line and not the name |
+| A PR title or text, also from `drover prs edit` | any tracker | Refused, also for a secret |
+| What Drover writes itself, also when it writes an issue text again that already had the name | a public tracker | The name becomes `***` |
+| A signal | any tracker | The name becomes `***`, see [held texts](public-contracts.md#held-texts) |
+| A label | a public tracker | Refused |
+| A webhook with `full_data`, and a push to a browser or phone | an outside service | The names of every repo become `***`, and a note says that Drover has the whole text |
+| `drover move`, also the authors of comments | the new tracker | The move stops, see [private names in authors](architecture/multi-host.md#private-names-in-authors) |
+
+GitHub counts as a public tracker, every other host as a private one. A name counts in any case and inside a longer word,
+and needs at least 3 characters. When a file with names cannot be used, a public tracker gets nothing, and an outside
+service gets a fixed text in place of each text.
+
+Left out on purpose:
+
+- **A lane on this host** gets the issue text and the diff of a PR as they are, with private names. It needs the real text
+  to work, and it runs here. What it writes back is scanned: commits and PR texts before a push, notes and findings before
+  they go on a tracker. For a cloud lane, see [cloud lanes](architecture/cloud-lanes.md).
+- **A private tracker** gets a typed issue, note or reason as it is.
+- **The name of a repo in `drover.toml`, ids and kinds** stay in webhooks and pushes, because a receiver needs them to tell
+  events apart. The id of a mirror item holds the mirror's address. Do not put a client's name in the name of a repo when
+  you send events to an outside service.
+- **Text that is already on a tracker** stays there until somebody edits it.
+
 ## Outbound mirrors and checks
 
 Anvil repos can opt into `batch_mirrors` to leave Git pushes to the periodic mirror worker. Batching needs a
 local bare clone path. Mirror sync skips a branch whose push receipt is current, and pushes again when the
-receipt is over a day old or the forge reported a different tip.
+receipt is over a day old, the forge reported a different tip or a failure was recorded after it.
+
+A push in the mirror pass has two minutes to finish. Other calls to Anvil, and the push right after a merge, keep
+`host_timeout_secs`. A push is done when Anvil names the commit that Drover read before it. When no answer comes in time,
+or the answer names another commit, the mirror pass reads the branch on the mirror with `git ls-remote`. A commit that is
+there counts as pushed, but not as scanned, and one that is not is recorded as `mirror-failed` and tried again. Anvil may
+still be working on a push that got no answer, so the pass starts no second push of that branch for ten minutes and only
+looks whether the commit has arrived. When `clone_url` is not a local path, Drover asks Anvil for the branch's commit.
+
+The push right after a merge is sent without a record, and its answer is dropped. It can overlap with the mirror pass,
+and a failed one is noticed only by the next pass, so with `mirror_push_secs = 0` only by `drover mirror-sync` (#524).
+
+A failed push is recorded with one `reason`. Texts from Git, SSH or Anvil can hold logins, so Drover neither stores nor
+shows them. Older events are shown with a reason too, and the stored rows do not change.
+
+| `reason` | Meaning |
+|---|---|
+| `leak-refused` | The leak scan refused the push |
+| `login-refused` | The mirror refused the login |
+| `names-unknown` | A [file with private names](#private-names-from-a-file) cannot be used, and `detail` says why. Nothing was sent |
+| `no-answer` | The push got no clear answer, and the commit was not seen on the mirror |
+| `not-reachable` | Anvil or the mirror could not be reached |
+| `source-unreadable` | The branch to push could not be read |
+| `other` | Any other failure |
+
+When a mirror keeps failing, you get one ask per branch and mirror, with the time of the first failure and the reason.
+It opens after three failed pushes in a row over at least an hour, so a short outage of the mirror's host asks nothing.
+Pushes that nobody could confirm count neither as failures nor for that hour. The ask is not repeated while the failure
+lasts, also when you answered it, and it closes by itself after a successful push. `drover doctor` has a row for each
+mirror whose last push failed.
+
+A push the leak scan refuses asks at once, and the mirror pass does not try that commit again. It goes on when the branch
+gets a new commit. The ask names the commit, but not what the scan found. To see the rule and the file, run this on the
+machine that runs Anvil:
+
+```sh
+anvil mirror <repo> <mirror address> --branch <branch>
+```
+
+It runs the same scan, and **it pushes the branch to the mirror if the scan finds nothing**. The ask shows the address
+without login and query, so add them if the push needs them. Then run `drover mirror-sync`, so that Drover tries that
+commit too.
+
 The [outbound CI pilot](outbound-ci.md) documents status publication for checked commits and
 the separate Linux runner. Both are disabled by default.
 
@@ -105,8 +252,9 @@ three things through the `gh` CLI:
    the ask, drover asks again.
 3. **Comment.** When the copy's PR, or the PR of the bundle that holds the copy, has merged and GitHub shows that
    commit on a mirrored branch, drover posts one comment on the GitHub issue with a link to the commit. It never
-   closes the issue. A comment that contains one of the repo's `private_names` or looks like a secret is refused, and
-   the pass reports the error.
+   closes the issue. A PR that [does only part of the copy](workflow.md#around-the-main-path) gets no comment. A
+   comment that contains one of the repo's `private_names` or looks like a secret is refused, and the pass reports the
+   error.
 
 A GitHub error is reported and changes nothing, so the next pass tries again. The events hold issue numbers, never
 the outside text. Agents see these asks without the text over MCP and in a lane's CLI, and can't answer them there.
@@ -122,7 +270,7 @@ max_running = 1                     # checks at once, 1 to 16; default 1
 timeout_secs = 7200                 # one run of a check; a repeat gets its own; default: no limit
 label = "Host"                      # the machine's name in apps and status; default "Host", others: the runner's name
 
-[check_runner.runners]              # the `runners` tool: Boat VMs or SSH machines
+[check_runner.runners]              # the `runners` tool: cloud VMs or SSH machines
 enabled = true                      # default false
 repos = ["my-repo"]                 # repos whose code may go there; every other repo skips it
 max_running = 3                     # default 1
@@ -154,8 +302,8 @@ and, with `heavy_commands`, no command slot. When it falls back to this host, it
 outage never starts more local checks than `[check_runner.local] max_running` allows.
 
 **Stopping and waiting.** A check that passes its time limit is asked to stop (`SIGTERM` to it and everything it
-started) and is killed 30 seconds later. The same happens to a check that a crashed or killed Drover left running,
-before a new one starts in that folder. If something of a check is still there after the kill, its result does not count.
+started) and is killed 30 seconds later. The same happens to a check that a stopped, crashed or killed Drover left running,
+before a new one starts in that folder, unless Drover [takes it back](operations.md#a-restart-during-a-check). If something of a check is still there after the kill, its result does not count.
 While Drover can not make sure that none is left, the checks of that repo wait with the reason, and each drive looks
 again. This needs `ps` on the `PATH` of Drover. A command or adapter that waits for a machine can create the file named in
 `DROVER_CHECK_WAITING` and remove it when the work begins. The time limit stands still meanwhile, for at most
@@ -233,6 +381,11 @@ label = "Nimbus"              # the machine's name in apps and status, 1 to 40 c
 Restart Drover after a change. The provider, machine size, lifetime and number of VMs are in the `[cloud]` section of
 Shed's own `config.toml`, which must be on too.
 
+**Before you take a repo out of `repos`, or turn `enabled` off,** pause the repo and wait `vm_ttl_mins`, at
+least 30 minutes, because Shed can work on a start for up to 20. Then `shed ls --json` must show no lane of the repo
+with a `cloud` field. Now change the file, restart Drover and resume the repo. A machine that comes up after the
+change is no longer covered by the scan of [messages to running lanes](architecture/cloud-lanes.md).
+
 **Which lanes go.** The first try of an impl lane in a listed repo without `mcp` servers. A retry runs here, and so does
 every other role. An issue gets one lane on a VM: after that, "Retry impl", "Retry lane" and unparking run here too. Before the start, Drover scans the prompt and every commit that is not on the integration branch yet.
 A private name or a secret in either keeps the lane here, even if a later commit removed it.
@@ -287,7 +440,8 @@ removes the lane:
   work is complete, so Drover opens no PR and asks you too.
 - **The agent was cut off in the middle of its turn**, for example by the VM's lifetime, a usage limit, an expired
   login, a crash or a kill: the commits that came back are unfinished work. Drover opens no PR for them and goes on
-  here, on the same branch.
+  here, on the same branch. A [`cloud-lane-seen` event](api.md#where-a-lane-runs) keeps what Drover saw of the lane
+  right before closing it, with the kinds of its last steps.
 - **Only uncommitted work was lost** after the agent ended its turn: the PR opens as usual, and the drive reports the
   loss.
 
@@ -300,32 +454,101 @@ Antigravity agents do not work on a VM yet (a limit in Shed 0.5). Why it is buil
 
 ## Light checks in fix lanes
 
-By default a fix lane runs the repo's full check before it finishes, and the official check then runs it again. A
-repo can leave the full run to the official check:
+By default a fix lane runs the repo's full check before it finishes, and the official check then runs it again. Each of
+these runs [waits for its turn](#one-full-check-at-a-time). A repo can leave the full run to the official check:
 
 ```toml
 [repo.my-repo]
-light_fix_checks = true   # default false
+light_fix_checks = true             # default false
+whole_suite_gates = ["rust/test"]   # default none: gates that run the whole test suite
 ```
 
 A fix lane then runs, on the exact commit it pushed:
 
-1. Each gate that failed in the last official check, on its own.
+1. Each gate that failed in the last official check, on its own. Of a gate in `whole_suite_gates`, only the tests that
+   failed, by name.
 2. The core gates (`--pack core`), which take seconds and include `core/pr-body`.
 3. Tests related to its change, with the repo's own quick command if its instructions name one.
 
+**Gates that run the whole suite.** Such a gate can keep the host busy for many minutes, so list it in
+`whole_suite_gates`, by its Gatekeeper name. A fix lane is then not asked to run it on its own. For each such
+gate Drover takes up to 50 names of failed tests from the `failed:` and `flaky:` lines that Gatekeeper writes to the log of
+a gate that times each test, such as `rust/test`. A check on another machine sends these lines back. For a gate without
+such lines Drover has no names, and the lane is told to take them from the check's output or the gate's log. The official
+check still runs the gate itself. A gate that is not on the list is asked for whole when it fails. The list does nothing
+without `light_fix_checks`: Drover then collects no names.
+
+**No failed gate on record.** Without a readable Gatekeeper report Drover knows only the command that failed. The lane is
+then told to rerun a failing command from the findings, but never the full check or a gate in `whole_suite_gates`.
+
 **Two failed fix rounds in a row.** When the official check has failed on two fix rounds of the same PR with no pass
-in between, each later fix lane also runs the full check once, until the official check passes.
+in between, each later fix lane also runs the full check once, until the official check passes. That run includes the
+gates in `whole_suite_gates`, and it waits for its turn.
 
 **What does not change.** `drover/checks` on the exact commit still decides the merge, and a lane's own check never
 counts for it. A repo whose `check_cmd` does not start with `./.gatekeeper/run check` or `gatekeeper check` keeps the
 full check. A `DROVER_PRIVATE_NAMES=…` prefix that repeats the repo's `private_names` is fine.
+
+**Why it is off by default,** also for a repo with Gatekeeper:
+
+- The turns already keep full checks from running at the same time, with the setting on or off.
+- With one local slot, the official check reuses the gate results of the lane. The setting then saves little, and a
+  failure that the lane would have found costs a fix round.
+- It needs `whole_suite_gates` to be right for the repo. Without that list, a lane runs a failed test gate whole, and
+  such a single gate takes no turn.
 
 **Before you turn it on.** The official check reuses gate results from lanes, so without them it has more to run. Give
 the repo a [remote check runner](#check-runners) or more than one local slot first. Start with one repo and restart the
 daemon after the edit. For a few days compare its failure rate, fix rounds per PR and host load with the days before.
 `checks-fail` and `batch-checks-fail` events list the gates that failed in `failed_gates`, which is empty when no gate
 was named. Turn the setting off again if fix rounds rise.
+
+## One full check at a time
+
+Full checks of several lanes at once overload the host, and tests that depend on time then fail. So a full check on this
+host waits for its turn, across all repos. This needs no setting.
+
+| Who | What it runs | Takes a turn |
+|---|---|---|
+| Impl lane | What the issue and the repo's own instructions ask for. Drover's prompt says "run tests", not which. If it runs the full check or the whole test suite, it is told to do so in its turn | For those two, yes |
+| Fix lane | The full check, or the [light check](#light-checks-in-fix-lanes) and after two failed rounds the full check once | For the full check, yes |
+| Official check and batch check on this host | The repo's check command, with its repeats and ratchet part | Yes |
+| Official check on another machine | The same, there | No |
+| Lane on a [cloud VM](#cloud-lanes) | The same as an impl lane, there | No |
+| Single gates, tests of a change, scheduled [jobs](jobs.md) | | No |
+
+A lane takes its turn with a command that its prompt spells out:
+
+```sh
+drover full-check --repo my-repo --issue 12 --role fix -- ./.gatekeeper/run check
+```
+
+It waits, runs the command in a process group of its own, and ends with the same exit code. What the command leaves
+running in that group is ended with it, and then the turn ends. When `drover full-check` gets a stop signal, it asks the
+whole group to stop and ends what is left after 30 seconds. If `drover full-check` itself is killed, the command goes on
+and keeps the turn until it ends. A lane that does not use `drover full-check` is not held back, so the turns depend on lanes following
+their prompt.
+
+- **How many at once.** As many as this host may run official checks: `max_running` under
+  [`[check_runner.local]`](#check-runners), 1 by default. A change counts at once, also for checks that wait already.
+  With a lower number, running checks go on and the next one starts when there is room.
+- **Order.** First come, first served. Official checks and fix lanes go before impl lanes, but after two of them in a
+  row the longest waiting impl lane is next.
+- **Seeing it.** A check that waits for its turn keeps its place and shows as `checks running`. `drover waiting` names the
+  lane or check it waits for, with its process group. A manual `drover drive` does not wait: the check says `waiting until another full check on this host ends` and is tried again at
+  the next drive.
+- **Ending one that hangs.** A turn has no time limit. If `drover waiting` says `process group 4321`, run
+  `kill -TERM -- -4321`, with the `--` and the minus sign before the number. Without the `--`, `kill` can fail on Linux.
+  If it is still there after a minute, run `kill -KILL -- -4321`. That ends this check only, and it counts as failed. A
+  check that Drover started never shows the process of Drover itself: `between two steps of Drover` means that nothing of
+  it runs at the moment, so look again.
+- **With [command limits](#command-limits-for-heavy-repos).** A full check takes its turn first and then its build slots.
+- **Restarts.** A check that goes on while Drover restarts keeps its turn, and the new Drover takes both back. If such a
+  check has no turn, for example because an older Drover started it, it counts at once, even beside a lane that has the
+  only turn. Nothing else starts until there is room again.
+
+The turns are kept in the `.full-checks` directory next to the state database. `state_db` must be an absolute path, as it
+is by default. With a relative one there are no turns.
 
 ## The PR body gate
 
@@ -396,7 +619,12 @@ Before a green PR starts review, Drover tries a local `git merge-tree --write-tr
 eligible PR sharing a changed file, in queue order. A clean result lets it check the next peer. The first
 conflict or inconclusive probe holds review. The probe uses the two exact heads in the bare cache and makes
 no extra fetch. It never checks out a branch or changes a lane's index. A new head gets a new comparison.
+With Git 2.41 or newer it follows the `.gitattributes` of the earlier PR, so files set to `merge=union` do not conflict.
+A conflict only in [`resolve_files`](#conflicts-in-generated-files) counts as clean.
 A PR whose issue is parked, waits on an ask or is claimed by an outside agent holds nobody.
+A PR in a fix lane holds nobody either: it has to be repaired before it can land. The PR behind it gets its review and can
+land first. When that review starts, a `passed-over` event names the PR in front, its fix round and the files both change.
+No queue position changes. To make one PR land first in any case, use `blocked_by`.
 Setting `serialize_overlaps = false` skips these probes and holds. Neither setting transfers approvals,
 waives dependencies or changes heavy scheduling priority, which still uses the changed files.
 
@@ -437,6 +665,7 @@ rebuild them instead:
 [repo.my-repo]
 resolve_cmd = "node scripts/regen.mjs --resolve"   # unset (the default): every conflict goes to a fix lane
 resolve_timeout_secs = 300                         # default 300; a run past it counts as failed
+resolve_files = ["gen/routes.json"]                # default none; the files the command rebuilds
 ```
 
 The command runs with `sh -lc` in the PR's checkout, in the middle of the merge, with the same environment as the
@@ -454,6 +683,11 @@ Drover commits the merge and pushes it only when all of this holds:
 Otherwise Drover restores the checkout and starts the fix lane with the original list of conflicts. The
 `update-conflict` event then has the reason in `resolve_error`. After a rebuild, `pure-update` lists the files in
 `rebuilt`. The new commit needs its own check and review, like any other update.
+
+`resolve_files` is for the [hold of overlapping PRs](#overlapping-pull-requests). Two PRs that conflict only in these
+files do not wait for each other, because the command repairs that conflict once the first one lands. Write each file as
+its path from the top of the repo; folders and patterns do not work. The setting needs `resolve_cmd`. It does not limit
+what the command may resolve.
 
 Drover does not check that each conflicted file is marked generated. If the command resolves a code file, Drover
 accepts it, so keep that refusal in the command.
@@ -480,6 +714,51 @@ Drover reports them as [unfinished edits](operations.md#unfinished-edits-before-
 Batches do not use the command. Their members are already reviewed, so a file rebuilt in the combined commit would land
 without a review. A member that conflicts drops out as before. Once the batch lands, that PR is updated on its own,
 where the command runs and the result is reviewed.
+
+## A quick check right before a merge
+
+Two PRs can each pass the full check against the same integration branch and still be wrong together, without a text
+conflict: a migration that is older than one that just landed, or a generated file with a stamp over many sources. A
+command of the repo can look for that on the tree the merge would create:
+
+```toml
+[repo.my-repo]
+premerge_cmd = "node scripts/premerge.mjs"   # unset (the default): no such check
+premerge_timeout_secs = 60                   # default 60; a run past it blocks the merge
+```
+
+Right before Drover merges a PR, it merges the PR's head into the current integration branch in the scratch worktree
+`<work_dir>/<repo>/premerge` and runs the command there with `sh -lc`, with the same environment as the check. The
+merge is the checked-out commit, and `origin/<integration>` is the branch it lands on. Nothing is installed there and
+nothing is pushed.
+
+| Result | What Drover does |
+|---|---|
+| Exit 0 | Merges, if the integration branch is still at the same commit. |
+| The integration branch moved during the run | Runs it again on the new tree, up to three times. After that the merge waits for the next pass. |
+| Any other exit | Does not merge. The PR gets a fix round with the command's output, and a `premerge-failed` event. |
+| No result: it timed out, was killed, could not start (exit 126 or 127), or the disk is full | Does not merge and blames no PR. `drover waiting` shows why. It tries again like a [failed merge](operations.md#anvil-reviewed-merges) and asks you after three tries. |
+| The PR conflicts with the integration branch | Does not run the command. The PR is updated, like after a merge the host refused. |
+
+The command is not a review and does not replace `drover/checks`, which must still pass on the PR's exact head. It does
+not run while landing is paused, or for a merge you make yourself.
+
+A [batch](#batches-of-reviewed-pull-requests) is judged on the combined commit it would land, after its check passed. If
+the command fails there, Drover runs it on the batch with one PR, then two, and so on, to find the PR that breaks it.
+Only that PR gets a fix round. The batch is dissolved, and the others form a new one that is checked again. If the
+integration branch moved, the batch is dissolved as usual. No result counts as a host error of the landing.
+
+When the host did not answer a merge request for a batch, the command runs again before Drover repeats the request. If it
+fails then, Drover does not ask again. It waits to see whether the first request still lands, and after 30 minutes it
+dissolves the batch, so each PR is checked and judged alone.
+
+The run happens inside the drive pass, and other repos wait for it. Use it for checks that take seconds. It takes no
+heavy slot itself: with `heavy_commands` on a `heavy` repo, a build tool inside it waits for a slot like in a lane, and
+that time counts toward the limit. If it gets no slot, for example with `max_heavy_in_flight = 0`, the run gives no result
+and no PR is blamed.
+
+Hosts offer no merge that pins the base, so a push by someone else in the moment between the last look and the merge is
+not judged.
 
 ## Batches of reviewed pull requests
 
@@ -537,8 +816,10 @@ again right before each check starts.
 **Landing.** The checked commit is pushed as `drover/batch-<sha>` and merged through one batch PR. `drover/checks`
 is posted on that commit only, never on a member's head. If the integration branch or a member changed since the
 stack was built, the batch is dissolved, and the PRs are stacked and checked again. Afterwards Drover marks each
-member merged, closes its issue and closes its PR. On a host that cannot close a PR (Anvil today) the PR is
-renamed `MERGED via #<batch PR>: …` instead.
+member merged, closes its issue and closes its PR. The issue stays open if the member's PR
+[does only part of it](workflow.md#around-the-main-path). Drover reads the members' PR bodies again right before each
+merge request and updates the batch PR, so an edit made during the check counts. On a host that cannot close
+a PR (Anvil today) the PR is renamed `MERGED via #<batch PR>: …` instead.
 
 **Failing.** A failed batch is split in halves until one PR is found. Only that PR gets a fix round, with the log.
 The PRs below it land on their own passing check, and the ones above it join the next batch. A full disk, a
@@ -637,7 +918,10 @@ These turns and the recent drive order live in memory and reset on restart. List
 
 Each impl or fix lane of a `heavy` repo holds a slot while it is building (`starting`, `running` or `working`). A
 lane stuck on the owner or a quota (`blocked`, `waiting-approval`, `rate-limited`) does not, and neither does a
-[cloud lane](#cloud-lanes), which builds on its VM. With overflow checks
+[cloud lane](#cloud-lanes), which builds on its VM. A lane that Drover closes gives its slot back in the same drive.
+If Shed cannot close it, the lane stays tracked, keeps its slot and is closed at a later drive. The same holds for a new
+lane whose first prompt failed (`lane-unclosed` event), also when its issue has left the queue meanwhile.
+While Shed cannot list the lanes, no slot and no `serial` lock counts as free. With overflow checks
 enabled, the fleet starts ready lanes before running synchronous heavy checks. Repos then take turns running one
 check at a time. A check uses a free slot without keeping it. When slots are full, the fleet shares up to
 `max_heavy_checks` overflow passes per tick. With overflow disabled, each heavy repo keeps its checks ahead of
@@ -693,6 +977,54 @@ Use `drover heavy status` to see active and waiting commands, role, repo, issue,
 seconds spent waiting. The same data is in `heavy.commands` on the status endpoint. For a tool
 outside the wrapper list run `drover heavy run --repo example --wait-secs 300 -- ./build.sh`.
 Subcommands can use their own parallelism. Set suitable thread counts inside each build.
+
+#### Long commands on a build machine
+
+A repo can let its lanes send long builds and tests to a machine of the `runners` tool. Agents and worktrees stay on
+this host. Off by default, and turning it on is the owner's decision:
+
+```toml
+[check_runner.runners]              # the same permission as for PR checks
+enabled = true
+repos = ["example"]
+
+[repo.example]
+heavy = true
+heavy_remote = ["nextest", "gatekeeper"]   # default: none
+```
+
+An entry is `gatekeeper`, `nextest`, `clippy`, or `cargo` with a subcommand, such as `cargo test`. More words narrow it.
+`nextest` also covers `cargo nextest`. Anything else is refused: macOS tools need a Mac, and JavaScript tools need
+installed packages, which are not sent. List only commands that take minutes. A small job on a machine that already runs
+takes about 50 seconds in total.
+
+The wrapper hands the arguments to `runners run --tag linux --or-local`. It works on a copy of the lane's checkout, kept in
+the checkout's Git folder as `drover-sent`, so edits and fetches during the run change nothing that is sent. A path to the
+checkout in an argument or in the output is translated. A Gatekeeper check uses the version the repo pins. Changed source
+files come back; files that Git ignores, such as `target/`, stay there. Variables set for the command and its standard input
+are not sent. The spend cap and machine limit of `runners` stay in force.
+
+- **Slots.** A command on another machine holds no slot. If no machine takes it, it waits for a slot on this host and then
+  runs as usual, so an outage starts no extra builds. `drover heavy status` shows the machine in `runs_on` and the reason
+  in `fell_back`.
+- **Lost connection.** The wrapper says that it is an infrastructure error and exits with 76. The command does not start
+  again by itself. Stopping the lane's command also stops it on the machine.
+- **Changed files.** They go into the checkout together, or not at all. If the lane has edited the same lines meanwhile, the
+  wrapper exits with 76 and names a patch file that holds them.
+- **What is sent.** The files of `HEAD`, of the integration branch and of the commit where the two split, and changed and new
+  files that Git does not ignore. Drover first scans all of these, their names, links and the command for private names and
+  secrets. A hit, or an `.env` file, keeps the command here. The history is not sent: the machine sees a few commits by
+  `drover` instead, and of the branches only `origin/<integration>`. A command that reads old commits, tags or other branches
+  gives another result there, so do not list it.
+- **Where it may start.** Only in a checkout that Drover made for this repo. In any other folder, and in a Git hook, the
+  command stays here. So does a second command of the same checkout while the first one is away.
+- **Gatekeeper.** A check that includes `core/hygiene` or a gate for macOS stays here, and so does one with `--pr-body` or
+  a `--base` other than the integration branch, and every check of a repo that pins no release (`pin = "checkout"`). In a
+  repo that uses `core/hygiene`, name the long gates: `gatekeeper check --gate rust/clippy`. `./.gatekeeper/run` is a path,
+  so it does not pass through the wrapper.
+- **Nested tools.** A tool that a command on this host starts stays on this host.
+
+Try one long command in one repo first, and compare the time and the load of this host with local runs.
 
 Use a single local absolute state database path for all processes. Before either switching modes
 or changing that path, drain existing checks, jobs and agents. Restart Drover and start new sessions.
@@ -754,10 +1086,11 @@ before giving an implementation a turn. At the default of two and one free slot,
 starts give the first waiting implementation priority for the next opportunity. Ticks with zero repair
 starts earn no credit. Uncontested work can use all available slots.
 
-The normal in-flight cap and recovery policy still apply. Tracked PRs count toward the cap, so a large
-import may temporarily leave no eligible new starts. Check `drover waiting` for the reason. To revert,
-set `finish_prs_first = false` and reload the configuration. Setting the bypass limit to zero also
-disables this ordering. Queue positions are preserved throughout.
+The normal in-flight cap and recovery policy still apply. Tracked PRs count toward the cap, except those of a
+claimed issue while no lane and no check of it runs. So a large import may temporarily leave no eligible
+new starts. Check `drover waiting` for the reason. To revert, set `finish_prs_first = false` and reload
+the configuration. Setting the bypass limit to zero also disables this ordering. Queue positions are
+preserved throughout.
 
 ## Review rounds
 
@@ -785,6 +1118,39 @@ drops it, and the new head or PR gets its own review.
 ended without a result while nobody had claimed the issue. A repair by someone else is not counted, so it never brings
 the question closer. "Give one more fix round" gives one back, and the review round still goes on from where it was.
 
+## Answers Drover may give itself
+
+Without rules, Drover asks you everything. A rule lets it give one routine answer itself, so that no ask opens:
+
+```toml
+[[repo.my-repo.auto_answer]]
+kind = "merge-stuck"
+answer = "Retry the merge"
+limit = 1                      # default 1, counted per PR
+
+[[repo.my-repo.auto_answer]]
+kind = "escalate"
+answer = "Give one more fix round"
+```
+
+These are the only rules there are:
+
+| `kind` | `answer` | Given when |
+| --- | --- | --- |
+| `merge-stuck` | `Retry the merge` | Checks and review passed at the current head, and Git shows no conflict. The merge gets one more try |
+| `escalate` | `Give one more fix round` | The last fix round changed the code, and it now fails in another way |
+| `escalate` | `Rebase in another fix round` | The same, for a conflict |
+
+- Everything else goes to you: plans, laws, ratchet baselines, promotion to main, spending, dependencies and deletions. A
+  rule for another kind or answer is a config error, and so is `limit = 0`.
+- Once a PR used up `limit`, the next ask opens as usual. So does one whose conditions do not hold or cannot be known.
+- A merge by Drover of the integration branch into the PR is not a change of the code.
+- A failure is another one when it is of another kind (a check, a review, a conflict), names other conflicting files, or
+  has other words in its report. Numbers do not count, so a new duration or line number is no difference. A review that
+  puts the same finding in other words does count as another failure.
+- Each answer records an `ask-auto-answered` event with `pr`, `kind`, `answer`, `times`, `limit` and the `evidence`: the
+  heads, the failures and the tries it was based on.
+
 ## Stalled lanes and account rotation
 
 ```toml
@@ -795,12 +1161,25 @@ stall_timeout_secs = 1200             # 0 turns the stall watch off
 ```
 
 Each drive tick fingerprints every live lane's recent output. A lane with no new output for `stall_timeout_secs`
-is nudged once; still silent a timeout later, it is closed and its stage respawned, at most `max_rounds` times
+is nudged once (if the text cannot be delivered, the report says so and the clock runs on); still silent a timeout later, it is closed and its stage respawned, at most `max_rounds` times
 before an owner ask (`lane-stalled` events). New output a timeout or more after the nudge or respawn counts as
 recovery: the lane's next silence is nudged again, and its respawn count starts over. A lane that reports
 `rate-limited` makes drover switch to the next account in `accounts` that shed shows with headroom (signed in, no
 running limit, every usage window under 100%) and respawn it there (`account-rotated`). New lanes of that
-provider then start on the picked account, ahead of `[repo].account` and `default_account`. `/api/v1/status`
+provider then start on the picked account, ahead of `[repo].account` and `default_account`.
+
+Drover also asks Shed before it starts a lane, for an issue or a scheduled job. If the account it would use has no
+headroom, it switches to the next one in the same way, and the `account-rotated` event then has `new_lane` instead of
+`lane`. If no account has headroom, no lane starts: `drover waiting` shows
+`no account has room for claude lanes: the first limit ends <time>`, and a job is `deferred` and stays due. The same
+happens if Shed refuses the start with `ACCOUNT_LIMITED`. If Shed cannot list the accounts, or none of them is at a limit
+(for example, the only one is signed out), Drover keeps the account it would use. A cloud lane of a repo without
+`account` is left alone, because Shed picks its account.
+
+A fix lane that is respawned at the same PR head for either reason goes on with its fix round, so it uses up no round of `max_rounds`.
+Its end is logged as `lane-ended` with `reason: "stalled"` or `"rate-limited"`, and the next lane goes on with the local
+edits or the unfinished merge it left. If Shed cannot close a lane, Drover keeps the reason and tries again at each drive.
+`/api/v1/status`
 lists each provider's active account, rotation order and quota under `accounts`. Scheduled job lanes (`issue == 0`)
 are also reaped when their log stays empty past `min(stall_timeout_secs, 300)` seconds or unchanged past
 `stall_timeout_secs`, logging a `lane-ended` event with `reason: "stalled"`.
@@ -822,7 +1201,8 @@ lanes, repos with `stall_timeout_secs = 0` and paused repos. Without drives, an 
 ### Lanes that wait for their own task
 
 An impl or fix lane whose turn ended while a task it started still runs stays open for up to an hour, without
-stall nudges. After that drive closes it like any finished lane.
+stall nudges. After that drive closes it like any finished lane. It makes no difference if Shed shows that task or still
+shows a step of the agent that was never closed. Any other lane, such as a review, is finished when its turn is.
 
 ## Jobs
 
@@ -837,6 +1217,35 @@ enabled = false        # switch it off
 ```
 
 See [jobs](jobs.md).
+
+## Host names of the server
+
+`/api/v1` asks for no key, so `drover serve` checks who a request is for and where it comes from. It answers to `localhost`
+and to every IP address. Any other name you use to reach it must be listed, at the top of the file, before the first
+`[table]`:
+
+```toml
+allowed_hosts = ["drover.example.com"]
+```
+
+- **You need this** when a browser or the phone app opens Drover under a host name: behind a reverse proxy, or with the
+  name of the machine on a private network. Restart `drover serve` after a change.
+- **You do not need it** for the CLI, for addresses such as `http://127.0.0.1:7780`, for webhooks and for `/mcp`. A webhook
+  has its own signature and `/mcp` its key, so both work under any name. Set `hook_secret` for an Anvil repo: without it
+  Drover takes its webhooks unsigned, and a page that gets through can start a drive tick, but nothing else.
+- An entry is a full host name without `https://` or a path. Wildcards are not supported. The port of a request does not
+  matter for this check.
+
+A request for another name gets `403` with the name in the error. This stops a web page that points its own host name at
+your machine (DNS rebinding).
+
+A page of another site cannot change anything either: a request other than `GET` or `HEAD` is refused with `403` when the
+browser says that it comes from elsewhere, in `Sec-Fetch-Site` or `Origin`. Programs that send neither, such as `curl` and
+native apps, are not affected. If your reverse proxy changes the `Host` header and the UI runs over plain `http://`, add the
+address of the UI as the browser shows it, with its port: `allowed_hosts = ["my-mac:8080"]`.
+
+The listener of `--hooks-bind` follows the same rules: a webhook works there under any name, one sent by a page of
+another site is refused, and `/api/v1/health` under a host name needs that name in `allowed_hosts`.
 
 ## Self-update and the UI
 
@@ -859,7 +1268,7 @@ repo = "drover-ui"
 
 `ui_sync_repo` and `[self_update.ui]` are two ways to keep the UI current. Use one: `self-update` leaves a
 `ui_dir` that is inside a git checkout to `ui_sync_repo`. The commands are in
-[commands](commands.md#services-and-self-update).
+[commands](commands.md#services-and-self-update). A file in `ui_dir` that is a symlink to a place outside it is not served.
 
 ### Automatic updates
 
@@ -880,7 +1289,8 @@ auto = true               # drover serve installs newer builds of `channel` by i
 3. swaps the binary and restarts when no check is left. If the new build is not healthy in time, the old one is put back.
 
 If checks still run after `max_wait_secs`, `"later"` lets checks start again and waits anew after `retry_secs`.
-`"restart"` updates anyway, and the checks that still run start over.
+`"restart"` updates anyway. Drover then [takes back](operations.md#a-restart-during-a-check) the checks of single pull
+requests that still run on this host, and the others start over.
 
 It never installs a build that does not contain the installed commit. Each build is tried once: after a rollback Drover
 waits for a newer one, and `drover self-update` tries the same one again by hand. The server must run as
@@ -1028,7 +1438,8 @@ apply are left out:
 Look the ask up by its id to read it. Each new ask sends one `ask.opened`, whether a person, an agent or a drive
 opened it. With `full_data = true` the event also has `data`: the whole ask, the `needs_you` item, or
 `{"summary": "…"}` for `pr.merged`.
-That text can hold client details and words quoted from public issues.
+That text can hold client details and words quoted from public issues. Private names in it become `***`, and the event then
+has a `note` that says so. See [private names in what Drover sends](#private-names-in-what-drover-sends).
 
 - `url_file` and `secret_file` are read for every event, so a new value needs no restart. `~` is expanded and
   surrounding whitespace is trimmed. Setting a value and its file together is a config error.
@@ -1038,7 +1449,15 @@ That text can hold client details and words quoted from public issues.
   repeats the event name.
 - The address and secret are kept out of logs, status, errors and process arguments. Config errors give the line
   number and never quote the line.
-- An event is sent once, with an 8 second limit. A failed delivery is not retried or recorded.
+- A delivery counts when the receiver answers with a 2xx code within 8 seconds. Redirects are not followed. A failed one
+  is tried again after 5 seconds, 30 seconds and 2 minutes, and then given up. When Drover stops or a CLI command ends,
+  the tries that are left follow at once, for at most 10 seconds.
+- Each failed try records a `webhook-failed` event with `webhook` (the number of the hook in the file, from 1), `event`,
+  `try`, `of` and `error`. A later success records `webhook-delivered`. Neither holds the address, the secret or the
+  body. `drover events` shows them.
+- The same event can arrive twice, for example when the first answer was lost, and a retried one can arrive late. Read
+  the ask by its id before you act on it.
+- To let a woken agent answer, give it a [key for some ask kinds](mcp.md#keys-that-may-answer-some-asks).
 
 ### Watch what needs you
 
@@ -1070,7 +1489,7 @@ events = ["needs_you.opened", "needs_you.cleared"]
 ## Housekeeping
 
 ```toml
-worktree_budget_gb = 120          # total work_dir size limit (counts repo.git/.claude/worktrees; evicts idle issue/job worktrees when over)
+worktree_budget_gb = 120          # total work_dir size limit (counts repo.git/.claude/worktrees and scratch folders; evicts idle issue/job worktrees when over)
 # min_free_disk_gb = 32           # override the default of 10% of the work volume, capped at 32 GiB (0 disables)
 derived_data_max_age_hours = 24   # macOS: prune Xcode DerivedData dirs older than this (0 disables; 1h hard floor)
 # derived_data_dir = "~/Library/Developer/Xcode/DerivedData"  # optional override
@@ -1080,9 +1499,10 @@ derived_data_max_age_hours = 24   # macOS: prune Xcode DerivedData dirs older th
 worktrees under `<repo>/repo.git/.claude/worktrees/*` (with `git worktree prune`; skipped if shed cannot list lanes, and
 holding any with uncommitted or unpushed work or unreadable git state in `held`, matching `drover clean`), and on macOS
 removes stale subdirectories under `~/Library/Developer/Xcode/DerivedData/*` (never touching directories modified within
-the last hour). It also removes the [temporary directories](#temporary-directories-of-agent-lanes) of lanes that are gone. Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
-`worktree_budget_gb`. When over budget, a pass first empties idle Cargo profiles, then evicts the oldest idle
-`issue-*`/`job-*` worktrees until under budget. When the filesystem
+the last hour). It also removes the [temporary directories](#temporary-directories-of-agent-lanes) of lanes that ended a day ago, or an hour ago when disk space is short. Total `work_dir` usage (including `repo.git/.claude/worktrees`) is then checked against
+`worktree_budget_gb`. When over budget, a pass first empties idle Cargo profiles and removes idle build output in
+[scratch folders](#scratch-folders-of-lanes), then evicts the oldest idle `issue-*`/`job-*` worktrees and scratch folders
+until under budget. When the filesystem
 holding `work_dir` exceeds 85% capacity, it emits a `disk-warning` event.
 
 Worktree removal requires a lane inventory and an idle drive. A synchronous PR check owns both its issue checkout
@@ -1142,6 +1562,117 @@ after the lock is released, so drives go on. Cargo's locks stay held until the f
 one `disk-reclaimed` event on its issue, with the freed size in `bytes`. `removed` names each emptied profile, or the
 single directories when only a part of a profile could be moved. `kept` names what could not be moved and is still there.
 
+### Build output while a check runs elsewhere
+
+A pull request that is checked on [another machine](#check-runners) does not need the debug build in its own checkout
+meanwhile. When free space is below `min_free_disk_gb`, Drover removes what is in `target/debug` of such a checkout. It
+takes these folders largest first and stops when there is enough space. The next local build in that checkout starts from
+nothing. All of this must be true:
+
+- The check of this one pull request runs on another machine. A check on this host counts as use, and so does a batch.
+- No lane or job works in the checkout or its `issue-N-ratchet-base`, and no process of this user has its working
+  directory, program or an open file in the checkout.
+- The checkout is clean and its commits are on origin.
+- `target/debug` is a real directory that Git ignores, every Cargo lock can be taken, and nothing in it changed within
+  five minutes.
+
+Drover looks at all of it, and at the free space, again under the drive lock, right before the move: the check may have
+ended or moved to this host, and there may be enough space by then. What cannot be read counts as use. Cargo's lock files and everything else in `target/` stay. So does each entry
+of `target/debug` with another Cargo profile or lock, or a Git repository in it, at any depth, such as the output of a
+build script that runs Cargo or clones something. Any other file in `target/debug` goes with it, as with `cargo clean`: a
+note or a capture that must stay belongs in another folder of `target/`. Each folder gets one `disk-reclaimed` event on its issue. When something
+stayed, `removed` names the entries that went and `kept` the others.
+
+### Old copies in a lane's build folder
+
+Cargo keeps every copy of a program or library it built before, for example with an older dependency or other features.
+Right before a lane or a local check starts, also when it waits for disk space, Drover removes old copies from every Cargo
+profile under `target/` of that `issue-N` checkout. A copy goes only when Cargo cannot use it again, for one of these
+reasons:
+
+- It is a registry package in a version that no `Cargo.lock` of the checkout names any more, also none inside `target/`.
+  A crate that only includes a file from the registry does not count as one.
+- A source file in the checkout that it was built from changed after it was built, so Cargo compiles it again in any
+  case. Only files that Cargo itself lists for the copy count. It lists no sources of registry and Git dependencies, also
+  when they are vendored in the checkout, so a new time on those files removes nothing.
+- It was built with a copy that goes, directly or through others, also across target triples.
+
+Every other copy stays, however old it is. Two commands of one check can each need their own copy, for example with `-p`
+and with `--workspace`, or `cargo check` and `cargo clippy`. Cargo leaves no trace when it uses a copy again, so a newer
+copy is no proof that the older one is unused. The next build therefore compiles nothing that it would not compile
+anyway. Going back to an older `Cargo.lock` builds the older versions again.
+
+Drover reads this from the fingerprints and source lists Cargo writes, in both of its layouts (`.fingerprint` with `deps`,
+and `build/<package>/<hash>`).
+
+Another workspace can build into the same `target/`, for example with `--target-dir`. A `Cargo.lock` inside `target/`
+therefore counts like the others. A crate that no lockfile names comes from a workspace Drover does not know, or was
+renamed or removed: it stays, together with everything it was built with.
+
+That workspace can also have a package with the same name as one of yours. A copy built from a local source therefore
+goes only when its own files record that it was compiled in this checkout. Without such a record it stays, with
+everything it was built with. A program compiled without debug information has no record of its own and goes only
+together with the library of its package.
+
+The folder stays whole when a lane is in it, a process of this user has its working directory, program or an open file
+there, a Cargo lock is held, the checkout has uncommitted or unpushed work, `target/` is not Git-ignored, there is no
+`Cargo.lock` outside `target/`, one of them cannot be read, names no package or misses a package that another one needs,
+or a fingerprint or source list cannot be read or is incomplete. A source list is complete when every output in it names
+the same sources that it lists, and one of those outputs is the list itself. A link or a pipe in place of one of these
+files counts as one that cannot be read. Cargo leaves an incomplete fingerprint when a crate fails to compile, until it
+compiles again. With the older layout, `cargo doc` can put two fingerprints in one folder, which also keeps everything.
+A copy with a file changed within five minutes also stays. This limit counts per copy and not for the whole folder,
+because a check starts right after the lane's last build.
+
+Only files with a name that Cargo or rustc gives to this kind of copy are removed: a library, a program, or a build
+script and its run. One other file with the same hash, or in a directory of the copy, keeps the whole copy. Files
+generated by a build script can have any name, also one that Cargo uses, so its output stays when it generated some.
+`incremental`, finished binaries directly in a profile, and the output of a workspace with its own `Cargo.lock` inside
+`target/` are not touched. A `Cargo.lock` directly in `target/` keeps everything in it.
+
+Each time it removes something, the issue gets one `disk-reclaimed` event: `old_copies` is the number of copies, `removed`
+names the profiles that held them, and `bytes` is the space freed. The checkout of a batch is not covered.
+
+### Scratch folders of lanes
+
+A lane sometimes needs another checkout, or builds outside its worktree. Every lane Drover starts on this host in an
+issue or job worktree gets one folder for that, and `DROVER_SCRATCH` names it: `<work_dir>/<repo>/scratch-issue-<N>`, or
+`scratch-job-<name>` for a scheduled job. All lanes of one issue share it, so a fix lane finds the build output of the
+lane before. The prompt tells the lane to put extra checkouts and build output there and nowhere else, and to reuse one
+target folder. Nothing forces it to: what a lane puts elsewhere is still not counted. Drover also names the folder to Shed
+as an extra root of the session, so a Codex lane can write there from its sandbox. Cloud lanes get no such folder.
+
+The folder is part of `work_dir`, so it counts towards `worktree_budget_gb`. Drover removes from it:
+
+- **After the issue has merged or closed:** the whole folder. `drover serve` looks every minute, and housekeeping looks
+  too. If a checkout in it holds work, the folder stays, only its build output goes, and `held` in the housekeeping
+  report names each such checkout and the reason.
+- **When free space is below [the limit](#free-space-for-builds):** build output, largest first, until there is enough,
+  also while the issue is open.
+- **When `work_dir` is over `worktree_budget_gb`:** build output, and then whole folders without such work, oldest first.
+
+Work means uncommitted changes, commits that are not on `origin` (the merged head counts as published), a repository without
+an `origin`, a bare repository, and anything that cannot be read. Where the history goes with the folder, as for a clone and
+for every submodule, a stash, another branch or a tag that is not on a remote is work too. Git does not record which tags came
+from a remote, so a tag outside every remote branch counts as work unless the lane's own repository has it. A worktree that
+is locked, was moved by hand or is not registered stays as well. Files outside a Git checkout are not work and go with the
+folder.
+
+Build output is a directory with Cargo's lock file, or one marked as a cache with a `CACHEDIR.TAG`, as Cargo marks each
+target folder it creates. It stays when Git tracks a file in it, and when a checkout inside it holds work. The one exception
+is Cargo's folder for the files of tests, `tmp` in a target folder: a repository there without a remote, or with remotes only
+in that same folder, is a test's and goes with the output.
+
+Nothing goes while the folder is in use, by the same rules as for a worktree: a lane, check or job works on the issue, a
+process of this user has its working directory, program or an open file in the folder, a Cargo lock at any depth of what
+would go is held or cannot be read, or something in it changed within five minutes. Each removal by the pass that runs
+every minute, or for low space, gives one `disk-reclaimed` event. A removal by the hourly pass is in `removed_worktrees`
+or `removed_build_output` of its report. `drover clean` does not touch these folders.
+
+When space is still low after a housekeeping pass, its `housekeep` event and report name the five largest entries of all
+scratch folders in `largest_scratch`, each with `dir` and `bytes`. These may belong to a lane that is still running. Run
+`drover housekeep` to get the list at once.
+
 ### Free space for builds
 
 `min_free_disk_gb` applies to free space on the entire volume containing `work_dir`. Choose a reserve large
@@ -1151,7 +1682,9 @@ applying the separate worktree budget.
 
 Under pressure, housekeeping and a drive you ask for first clear [merged issues](#build-output-of-merged-issues) by the
 rules above, one folder at a time until the reserve is met, before they take the drive lock for the rest. The daemon's own
-drives leave that to the pass that runs every minute, and a drive of an unknown repo clears nothing. Then Drover tries the oldest idle Cargo `target/debug/incremental`
+drives leave that to the pass that runs every minute, and a drive of an unknown repo clears nothing. The
+debug output of checkouts [checked on another machine](#build-output-while-a-check-runs-elsewhere) and the build output in
+idle [scratch folders](#scratch-folders-of-lanes) go next in the same way. Then Drover tries the oldest idle Cargo `target/debug/incremental`
 directories, including the supported Apple debug targets. This step never touches the folder of a merged issue, so a
 folder that the rules above protect stays whole. Only registered issue and ratchet checkouts with clean, published work qualify.
 The cache must be Git-ignored, untracked, free of links and recognizable as compiler output. Drover takes Cargo's
@@ -1181,7 +1714,7 @@ usual timeout. Only one periodic pass can run at a time on a daemon. The directo
 drive lock and gives dispatch its usual access. Explicit requests wait one second per turn.
 The `housekeep` event
 records the budget, bytes before and after, removal counts and whether the pass was busy, lacked inventory,
-held work, ended still below the disk reserve (`low-disk`, with the `disk_wait` reason), reclaimed space or had
+held work, ended still below the disk reserve (`low-disk`, with the `disk_wait` reason and `largest_scratch`), reclaimed space or had
 nothing to do. `stop` says why removals ended: `budget-met`, `no-safe-candidates` (the rest is held or in use, or no
 budget is set), `lock-contention` or `inventory-unavailable`. `held_why` counts held items by reason and `in_use`
 counts checkouts a lane, check or job was using. Repeated empty results are coalesced for five minutes, unless the
@@ -1200,21 +1733,37 @@ already runs it: by name on `PATH`, or as an absolute path in `RUSTC_WRAPPER` or
 It never changes which wrapper Cargo selects, so a nested project keeps its own. An absolute `sccache` path in a
 Cargo config file is not intercepted; write `rustc-wrapper = "sccache"` there instead.
 
+Checks, ratchet measures and lanes on this host run with `CARGO_CACHE_RUSTC_INFO=0`, unless `[repo.<name>.env]` sets another value. Cargo otherwise
+saves the compiler's first answer in the build folder, also when it is an error. A review in a sandbox that cannot
+reach `sccache` would then make the next check fail. Each Cargo call takes a little longer. `sccache` counts this
+variable as part of its key, so Drover removes it before it starts `sccache`. Where Drover does not intercept
+`sccache`, as in a ratchet measure, older cache entries may not be found.
+
 ### Temporary directories of agent lanes
 
 Every Shed lane Drover starts (`impl`, `fix`, reviews, scheduled jobs and the rest) gets its own `TMPDIR`, so files
-left by `cargo mutants`, test runs or a killed agent go away with the lane. Drover creates
+left by `cargo mutants`, test runs or a killed agent go away after the lane. Drover creates
 `drv-<pid>-<n>-lane/` with mode `0700` in the host's temporary directory, or in `/tmp` on macOS when that path is too
 long for nested Unix sockets. The lane's `TMPDIR` is `t/` inside it. An `owner.json` next to it records the Shed
 socket and the lane name.
 
-- **Lane end:** Drover removes the directory after it closes, harvests or kills the lane. A respawn starts with a
-  new directory and removes the previous one. Stopping a lane keeps it until the lane is harvested.
-- **Housekeeping:** a pass removes directories whose lane Shed no longer lists, or lists as `exited` or `gone`, and
-  reports them in `removed_lane_tmp`. Running, sleeping and finished but unharvested lanes keep theirs, and
+- **Lane end:** the directory stays when Drover closes, harvests, stops or kills the lane, because a process that the
+  lane started may still run in it. Only housekeeping removes it. A respawn starts with a new directory. The events
+  `lane-closed`, `lane-stopped` and `lane-killed` say until when it stays (`temp_folder_until`) and give the name and
+  number of each process below the lane that still runs (`still_running`). Drover does not end such a process.
+- **Housekeeping:** a pass removes directories whose run ended at least 24 hours ago and reports them in
+  `removed_lane_tmp`. If Shed no longer lists the lane, or lists it as `exited` or `gone`, the first pass that sees this
+  counts as the end. If Shed did not list the lane and has it again later, the time starts anew at the real end.
+  Running, sleeping and finished but unharvested lanes keep theirs, and
   each pass refreshes their timestamps so macOS does not clean them out of `/tmp`. Directories younger than five
   minutes wait for a later pass, because Shed may still be starting the lane. Nothing is removed when Shed cannot
-  list its lanes. A directory that cannot be removed is reported in `held`.
+  list its lanes.
+- **Low disk:** while free space is below [Drover's limit](#free-space-for-builds), a pass may remove a directory from
+  1 hour after its run ended, biggest first, until there is enough space. The `housekeep` event lists these with their
+  size in `removed_early_on_low_disk`.
+- **In use:** right before each removal, Drover looks for a process that names the directory in its command or
+  environment, or has a file open in it. Then the directory stays, also when this cannot be read, and is reported in
+  `held`. The system hides the environment of some programs and the processes of other users from this look.
 - **Safety:** Drover only removes a real directory owned by its user, on the same volume as its parent, with a
   record naming its own Shed socket. It leaves the directory alone if another volume is mounted inside. It never
   sweeps anything else in the host's temporary directory, including files left there before this version.

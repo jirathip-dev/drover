@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const STARTED: &str = "checks-started";
+pub const TAKEN_BACK: &str = "checks-taken-back";
 
 impl Check {
     /// The data of the `checks-started` event: the runner that has the check, and why others are left out for this commit.

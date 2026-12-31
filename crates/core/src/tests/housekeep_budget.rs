@@ -11,7 +11,7 @@ use crate::scratch::ScratchDir;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
 use anyhow::{anyhow, Result};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,12 +122,12 @@ fn checkouts_that_become_active_or_gain_work_mid_pass_are_kept_with_reasons() ->
         return Err(anyhow!("four checkouts"));
     };
     let lanes = Arc::new(FakeLaneRunner::new());
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         store,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     )
     .with_drive_lock_for_test(tmp.join("drive.lock"));
     let report = svc.housekeep_with_budget_for_test(
@@ -176,12 +176,12 @@ fn an_unreadable_lane_inventory_is_its_own_stop_reason() -> Result<()> {
     let (cfg, store, checkouts) = fixture(&tmp, 1)?;
     let lanes = Arc::new(FakeLaneRunner::new());
     lanes.with_state(|s| s.fail_list = true)?;
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         store,
         lanes,
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     );
     let report = svc.housekeep_with_budget_for_test("test", 1, &mut |_| {}, &mut |_| {})?;
     assert_eq!(report.stop, Some(StopReason::InventoryUnavailable));
@@ -331,12 +331,12 @@ fn a_merged_folder_is_cleared_off_the_drive_lock_unless_a_lane_or_check_uses_it(
     });
     serde_json::to_writer(&check, &claim)?;
     let lock = tmp.join("drive.lock");
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         store,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     )
     .with_drive_lock_for_test(lock.clone());
 
@@ -351,7 +351,7 @@ fn a_merged_folder_is_cleared_off_the_drive_lock_unless_a_lane_or_check_uses_it(
         [(idle.clone(), true)],
         "a drive can run before the files are deleted"
     );
-    assert_eq!(done.iter().map(|c| c.issue).collect::<Vec<_>>(), [1]);
+    assert_eq!(done.iter().map(|c| c.issue).collect::<Vec<_>>(), [Some(1)]);
     assert!(!idle.join("target/debug/deps").exists());
     for wt in [lane, checked] {
         assert!(wt.join("target/debug/deps/libapp.rlib").is_file(), "{}", wt.display());
@@ -424,5 +424,103 @@ fn housekeeping_keeps_a_merged_checkout_while_a_file_in_it_is_open() -> Result<(
     drop(open);
     let done = svc.housekeep("test")?;
     assert!(!wt.exists(), "{done:?}");
+    Ok(())
+}
+
+fn running_check(tmp: &Path, store: &Store, issue: u64, slot: &str, runner: &str) -> Result<std::fs::File> {
+    store.queue_add("demo", issue, None, None, "test")?;
+    let check = lockfile::open(&tmp.join(format!("state.{slot}.lock")))?;
+    check.try_lock()?;
+    let claim = serde_json::json!({
+        "repo": "demo", "issue": issue, "pr": issue, "branch": "b", "head": "abc",
+        "heavy": false, "overflow": false, "runner": runner,
+    });
+    serde_json::to_writer(&check, &claim)?;
+    Ok(check)
+}
+
+#[test]
+fn space_that_comes_back_during_the_wait_for_the_drive_lock_keeps_the_output() -> Result<()> {
+    let tmp = ScratchDir::new("budget-recovered")?;
+    let (mut cfg, _, checkouts) = fixture(&tmp, 1)?;
+    cfg.state_db = tmp.join("state.db");
+    let store = Store::open(&cfg.state_db)?;
+    let _running = running_check(&tmp, &store, 1, "ci-runners-0", "runners")?;
+    let wt = checkouts.first().ok_or_else(|| anyhow!("one checkout"))?;
+    build_output(wt)?;
+    let svc = budget_service(cfg, store).with_drive_lock_for_test(tmp.join("drive.lock"));
+    let low = Cell::new(true);
+    let turns = Cell::new(0);
+    let pass = |recovers: bool| {
+        low.set(true);
+        let acquire = |file: &std::fs::File, wait| {
+            turns.set(turns.get() + 1);
+            low.set(!recovers);
+            lockfile::lock_within(file, wait)
+        };
+        svc.clear_merged_for_test(acquire, &|_| low.get())
+    };
+    assert_eq!(pass(true)?, []);
+    assert_eq!(turns.get(), 1, "the pass got as far as the drive lock");
+    assert!(wt.join("target/debug/deps/libapp.rlib").is_file());
+    assert_eq!(pass(false)?.len(), 1, "space that stays low clears it");
+    assert!(!wt.join("target/debug/deps").exists());
+    Ok(())
+}
+
+#[test]
+fn low_space_clears_the_output_of_an_issue_checked_on_another_machine_not_of_one_checked_here() -> Result<()> {
+    let tmp = ScratchDir::new("budget-elsewhere")?;
+    let (mut cfg, _, checkouts) = fixture(&tmp, 2)?;
+    cfg.state_db = tmp.join("state.db");
+    cfg.min_free_disk_gb = Some(u64::MAX);
+    let store = Store::open(&cfg.state_db)?;
+    let _running = [
+        running_check(&tmp, &store, 1, "ci-runners-0", "runners")?,
+        running_check(&tmp, &store, 2, "ci", "local")?,
+    ];
+    for wt in &checkouts {
+        build_output(wt)?;
+    }
+    let done = budget_service(cfg, store).reclaim_merged_output("test")?;
+    let removed: Vec<_> = done.iter().flat_map(|c| &c.removed).collect();
+    assert_eq!(removed, ["demo/issue-1/target/debug"]);
+    let built = checkouts.iter().map(|wt| wt.join("target/debug/deps").exists());
+    assert_eq!(built.collect::<Vec<_>>(), [false, true]);
+    Ok(())
+}
+
+#[test]
+fn a_scratch_folder_counts_towards_the_budget_and_is_named_when_space_stays_low() -> Result<()> {
+    let tmp = ScratchDir::new("budget-scratch")?;
+    let (mut cfg, store, checkouts) = fixture(&tmp, 1)?;
+    let wt = checkouts.first().ok_or_else(|| anyhow!("one checkout"))?;
+    let scratch = wt.with_file_name("scratch-issue-1");
+    let build = |dir: &Path| -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(".cargo-lock"), "")?;
+        std::fs::write(dir.join("lib"), vec![0_u8; 2 << 20])?;
+        set_tree_mtime(&scratch, fake_now())
+    };
+    build(&scratch.join("loom"))?;
+    let budget = dir_size_bytes(&cfg.work_dir) - MIB;
+    let run = |cfg: &Config, store| {
+        budget_service(cfg.clone(), store).housekeep_with_budget_for_test("test", budget, &mut |_| {}, &mut |_| {})
+    };
+    let report = run(&cfg, store)?;
+    assert_eq!(report.removed_build_output, ["demo/scratch-issue-1/loom"], "{report:?}");
+    assert_eq!((report.stop, wt.exists()), (Some(StopReason::BudgetMet), true));
+
+    build(&scratch.join("plush"))?;
+    let open = std::fs::File::open(scratch.join("plush/lib"))?;
+    cfg.min_free_disk_gb = Some(u64::MAX);
+    let store = Store::open_memory()?;
+    store.queue_add("demo", 1, None, None, "test")?;
+    let svc = budget_service(cfg, store);
+    let report = svc.housekeep("test")?;
+    drop(open);
+    assert!(report.disk_wait.is_some());
+    let named = serde_json::json!([{"dir": "demo/scratch-issue-1/plush", "bytes": 2 << 20}]);
+    assert_eq!(last_event(&svc)?["largest_scratch"], named);
     Ok(())
 }

@@ -36,6 +36,7 @@ fn retry(rig: &Rig, tries: u32, retry_at: i64, update_error: Option<&str>) -> Re
         unconfirmed: false,
         refresh: false,
         update_error: update_error.map(String::from),
+        fix: false,
     })
 }
 

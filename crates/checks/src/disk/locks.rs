@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-const MARKERS: [&str; 3] = [".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock"];
+pub(super) const MARKERS: [&str; 3] = [".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock"];
 const NEAR: u8 = 2;
 
 #[derive(Default)]
@@ -43,6 +43,11 @@ impl Held {
             }
         }
         (current.is_file() && held.is_file()).then_some(())
+    }
+
+    fn verified(self) -> Option<Self> {
+        self.0.keys().try_for_each(|path| self.verify(path))?;
+        Some(self)
     }
 
     fn sessions(&mut self, cache: &Path) -> Option<()> {
@@ -96,6 +101,12 @@ impl Held {
     }
 }
 
+pub(super) fn all_locks(dir: &Path) -> Option<Held> {
+    let mut held = Held::default();
+    held.profiles(dir, 0)?;
+    held.verified()
+}
+
 pub fn checkout_locks(wt: &Path) -> Option<Held> {
     let mut held = Held::default();
     match wt.symlink_metadata() {
@@ -106,8 +117,5 @@ pub fn checkout_locks(wt: &Path) -> Option<Held> {
     for target in targets(wt).ok()? {
         held.profiles(&target, NEAR)?;
     }
-    for path in held.0.keys() {
-        held.verify(path)?;
-    }
-    Some(held)
+    held.verified()
 }

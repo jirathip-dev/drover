@@ -74,14 +74,14 @@ impl Lab {
     fn restart(&mut self) -> Result<()> {
         self.svc = None;
         let host = self.host.clone();
-        let svc = DroverService::with_components(
+        let svc = crate::tests::service_on(
             self.cfg.clone(),
             Store::open(&self.dir.join("state.db"))?,
             Arc::new(FakeLaneRunner::new()),
             Arc::new(GitWorktreeManager {
                 work_dir: self.cfg.work_dir.clone(),
             }),
-            Arc::new(move |_| Ok(Box::new(host.clone()))),
+            &host,
         );
         self.svc = Some(svc.with_drive_lock_for_test(self.dir.join("drive.lock")));
         Ok(())
@@ -106,12 +106,10 @@ impl Lab {
     fn squash(&self, files: &str) -> Result<String> {
         let forge = self.dir.join("forge.git");
         let tree = format!("{files}^{{tree}}");
-        let commit = git(
+        git(
             &forge,
             &["commit-tree", &tree, "-p", "refs/heads/staging", "-m", "squash"],
-        )?;
-        git(&forge, &["update-ref", "refs/heads/staging", &commit])?;
-        Ok(commit)
+        )
     }
 
     fn check(&self, issue: u64, pr: u64, head: &str, kind: &str) -> Result<()> {
@@ -137,6 +135,7 @@ impl Lab {
             if let Some(p) = s.prs.get_mut(&pr) {
                 p.head_sha.clone_from(&head);
             }
+            s.origin = Some(self.dir.join("forge.git"));
             s.merge_commits.insert(pr, commit.clone());
         })?;
         let merge = Merge {

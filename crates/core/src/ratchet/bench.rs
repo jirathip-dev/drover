@@ -3,6 +3,7 @@ use crate::db::Store;
 use crate::drive::WorktreeManager;
 use crate::host::fake::FakeHost;
 use crate::model::{IssueStage, QueueEntry, WorkflowState};
+use crate::process::{last_words, Ends};
 use crate::ratchet::recipe::package_has_script;
 use crate::service::DroverService;
 use crate::shed::FakeLaneRunner;
@@ -19,6 +20,10 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_STATUS_ITERS: u32 = 50;
 /// Default idle drive pass benchmark iterations.
 pub const DEFAULT_IDLE_PASSES: u32 = 10;
+const SAID: Ends = Ends {
+    lines: 20,
+    chars: 1_500,
+};
 
 struct BenchWorktree;
 
@@ -171,19 +176,6 @@ pub(crate) fn parse_time_l_max_rss_bytes(stderr: &str) -> Option<f64> {
     None
 }
 
-fn stderr_tail(bytes: &[u8]) -> String {
-    let stderr = String::from_utf8_lossy(bytes);
-    stderr
-        .lines()
-        .rev()
-        .take(6)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 pub(crate) fn measure_child_peak_rss_mib(exe: &Path, args: &[&str]) -> Result<f64> {
     let out = Command::new("/usr/bin/time")
         .arg("-l")
@@ -199,7 +191,7 @@ pub(crate) fn measure_child_peak_rss_mib(exe: &Path, args: &[&str]) -> Result<f6
             "peak RSS child `{}` failed ({}): {}",
             exe.display(),
             out.status,
-            stderr_tail(&out.stderr)
+            last_words(&out, SAID, str::to_owned)
         );
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -488,12 +480,16 @@ fn run_checked(cwd: &Path, program: &str, args: &[&str], label: &str) -> Result<
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .with_context(|| format!("starting {label}"))?;
     if !out.status.success() {
-        bail!("{label} failed ({}): {}", out.status, stderr_tail(&out.stderr));
+        bail!(
+            "{label} failed ({}): {}",
+            out.status,
+            last_words(&out, SAID, str::to_owned)
+        );
     }
     Ok(())
 }
@@ -620,11 +616,8 @@ pub fn wall_ms(cwd: &Path, spec: &WallSpec) -> Result<f64> {
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("drv-bench-{name}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+    fn temp_dir(name: &str) -> Result<crate::scratch::ScratchDir> {
+        Ok(crate::scratch::ScratchDir::new(&format!("bench-{name}"))?)
     }
 
     #[test]
@@ -707,7 +700,6 @@ mod tests {
         let fp2 = pm_install_fingerprint(&dir, PackageManager::Pnpm);
         assert_ne!(fp1, fp2);
 
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -725,7 +717,6 @@ mod tests {
             bail!("expected post-install stamp to skip second npm install")
         })?;
         assert!(!ran_second);
-        drop(std::fs::remove_dir_all(&npm_dir));
 
         let pnp_dir = temp_dir("pm-yarn-pnp")?;
         std::fs::write(pnp_dir.join("package.json"), r#"{"name":"pnp"}"#)?;
@@ -740,7 +731,6 @@ mod tests {
         })?;
         assert!(!pnp_second);
         drop(std::fs::remove_file(pm_stamp_path(&pnp_dir)));
-        drop(std::fs::remove_dir_all(&pnp_dir));
         Ok(())
     }
 
@@ -815,7 +805,6 @@ mod tests {
         );
         std::fs::write(dir.join("Cargo.lock"), "version = 4\n")?;
         assert_eq!(record(&dir)?.len(), 2, "lockfile change must re-warm deps");
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 
@@ -835,11 +824,13 @@ mod tests {
         let err = wall_ms(
             &dir,
             &WallSpec {
-                cmd: vec!["false".into()],
+                cmd: ["sh", "-c", "echo 'test a ... FAILED'; echo 1 failed >&2; exit 1"]
+                    .map(String::from)
+                    .into(),
                 ..WallSpec::default()
             },
         );
-        assert!(err.is_err());
+        assert!(err.is_err_and(|e| e.to_string().ends_with("(exit status: 1): 1 failed\ntest a ... FAILED")));
 
         std::fs::write(
             dir.join("package.json"),
@@ -878,7 +869,6 @@ mod tests {
         assert!(stamped_ms.is_finite() && stamped_ms >= 0.0, "stamped_ms={stamped_ms}");
 
         assert!(wall_ms(&dir, &WallSpec::default()).is_err());
-        drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }
 }

@@ -182,50 +182,15 @@ pub enum WholeGoal {
     NotPossible { command: String, output: String },   // the measured reason, both fenced
 }
 
-## Network leg (S9): `[network]` in a speed-app recipe
-
-```rust
-#[serde(deny_unknown_fields)]
-pub struct Network {
-    pub capture: String,                 // sh in the checkout; writes $DROVER_HAR_DIR/<screen>.har
-    pub slow_ms: u64,
-    #[serde(default)]
-    pub allow_hosts: Vec<String>,        // empty: every host but the app's own origin is a finding
-    #[serde(default = "three")]
-    pub runs: u32,
-    #[serde(default)]
-    pub noise_pct: f64,
-}
-
-/// har::numbers(&[Scrubbed]) -> Vec<(metric, f64)>: net-requests, net-bytes, net-dupes, net-slow, each also :<screen>.
-pub struct Scrubbed(Har);                // only har::scrub builds one; numbers and findings take only this
-
-pub struct HarFinding {
-    pub kind: Unsafe,
-    pub screen: String,
-    pub host: String,
-    pub path: String,                    // no query string
-    pub entry: String,                   // the redacted HAR entry, JSON
-}
-
-pub enum Unsafe {
-    SecretInUrl { param: String },       // the name only; security::Class::SecretLeak
-    LooseCookie { name: String, missing: Vec<&'static str> },   // Secure | HttpOnly | SameSite; MissingGuard
-    WildcardCorsWithCredentials,         // MissingGuard
-    MixedContent,                        // MissingGuard
-    UnknownHost,                         // Other
-}
-```
-
 ## Events
 
 | Kind | Data | Written by |
 |---|---|---|
 | `ratchet-seeded` | `job, metric, value, unit, sha, host, why: "first" \| "host"` | the job's run |
 | `ratchet-moved` | `job, metric, from, to, sha, pr` | `drover merge`, from the head's row |
+| `ratchet-recount` | `job, metric, base, head, sha, pr` | `drover merge`, for an approved lower count |
 | `ratchet-slipped` | `job, metric, held, value, band_pct, sha, prs` | the job's run |
 | `ratchet-filed` | `kind, job, from: <issue>, issue, title, share` (+ undo) | `drover ratchet file` |
-| `har-finding` | `kind, screen, host, path, issue \| held: "public"` | `har` scan, through `security::file` |
 | `job-skipped` | `job, why` (once per changed why) | `jobs::run` |
 | `setup-scanned` | `gaps: [Gap]` (the whole list) | `drover setup scan` |
 | `gap-closed` | `job, item, issue, sha` | `jobs::run` with `close_gone` |

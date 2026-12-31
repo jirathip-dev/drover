@@ -150,12 +150,52 @@ fn has_url_credentials(line: &str) -> bool {
     false
 }
 
-fn matches_private_name(line_lower: &str, name: &str) -> bool {
-    let needle = name.trim().to_ascii_lowercase();
-    if needle.len() < 3 {
-        return false;
+fn fold(text: &str) -> String {
+    let lower = text.chars().flat_map(char::to_lowercase);
+    let upper = lower.flat_map(char::to_uppercase);
+    upper.flat_map(char::to_lowercase).collect()
+}
+
+pub(crate) struct Names {
+    ascii: Vec<Vec<String>>,
+    other: Vec<String>,
+}
+
+impl Names {
+    pub(crate) fn new(names: &[String]) -> Self {
+        let (mut ascii, mut other) = (vec![Vec::new(); 128], Vec::new());
+        for name in names.iter().map(|n| n.trim()).filter(|n| n.len() >= 3) {
+            let folded = fold(name);
+            if !name.is_ascii() {
+                other.push(folded.clone());
+            }
+            let first = folded.bytes().next().filter(|_| folded.is_ascii());
+            if let Some(same) = first.and_then(|b| ascii.get_mut(usize::from(b))) {
+                same.push(folded);
+            }
+        }
+        Self { ascii, other }
     }
-    line_lower.contains(&needle)
+
+    pub(crate) fn are_in(&self, line: &str) -> bool {
+        let is_other = || {
+            let line = fold(line);
+            self.other.iter().any(|name| line.contains(name))
+        };
+        self.ascii_are_in(line.as_bytes()) || (!self.other.is_empty() && !line.is_ascii() && is_other())
+    }
+
+    fn ascii_are_in(&self, line: &[u8]) -> bool {
+        line.iter().enumerate().any(|(at, first)| {
+            let same = self.ascii.get(usize::from(first.to_ascii_lowercase()));
+            same.is_some_and(|names| {
+                names.iter().any(|name| {
+                    let here = line.get(at..at + name.len());
+                    here.is_some_and(|here| here.eq_ignore_ascii_case(name.as_bytes()))
+                })
+            })
+        })
+    }
 }
 
 fn detect_secret_kinds(line: &str) -> Vec<&'static str> {
@@ -198,9 +238,8 @@ fn detect_secret_kinds(line: &str) -> Vec<&'static str> {
 }
 
 #[must_use]
-pub(crate) fn scan_text(location: &str, text: &str, private_names: &[String]) -> Vec<LeakFinding> {
+pub(crate) fn scan_text(location: &str, text: &str, names: &Names) -> Vec<LeakFinding> {
     let mut out = Vec::new();
-    let has_private = private_names.iter().any(|n| n.trim().len() >= 3);
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
         for kind in detect_secret_kinds(line) {
@@ -210,15 +249,12 @@ pub(crate) fn scan_text(location: &str, text: &str, private_names: &[String]) ->
                 line: Some(line_no),
             });
         }
-        if has_private {
-            let lower = line.to_ascii_lowercase();
-            if private_names.iter().any(|n| matches_private_name(&lower, n)) {
-                out.push(LeakFinding {
-                    kind: "private-name".to_string(),
-                    location: location.to_string(),
-                    line: Some(line_no),
-                });
-            }
+        if names.are_in(line) {
+            out.push(LeakFinding {
+                kind: "private-name".to_string(),
+                location: location.to_string(),
+                line: Some(line_no),
+            });
         }
     }
     out
@@ -265,9 +301,9 @@ mod tests {
     #[test]
     fn url_credentials_ignore_placeholders_and_catch_real_secrets() {
         let safe = "https://user:<redacted>@example.com/repo.git and https://user:$TOKEN@example.com";
-        assert_eq!(scan_text("doc", safe, &[]), Vec::<LeakFinding>::new());
+        assert_eq!(scan_text("doc", safe, &Names::new(&[])), Vec::<LeakFinding>::new());
         let bad = "https://bot:supersecret9988@dev.azure.com/org/proj/_git/repo";
-        let hits = scan_text("doc", bad, &[]);
+        let hits = scan_text("doc", bad, &Names::new(&[]));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits.first().map(|h| h.kind.as_str()), Some("url-credentials"));
     }

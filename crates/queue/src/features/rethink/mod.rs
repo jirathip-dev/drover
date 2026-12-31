@@ -3,6 +3,7 @@ use crate::config::{RepoConfig, ScheduledJobConfig};
 use crate::db::{Store, StoreAccess};
 use crate::host::RepoHost;
 use crate::model::{HostIssue, HostPr, LaneInfo};
+use crate::records::part::PrText;
 use crate::records::pr_match::match_pr_for_issue;
 use crate::shed::LaneRunner;
 use anyhow::{anyhow, Result};
@@ -11,13 +12,15 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
+mod left_out;
+pub(crate) use left_out::not_fixed;
+
 pub use crate::jobs::RETHINK as JOB_NAME;
 pub(crate) const WINDOW_SECS: i64 = 14 * 86_400;
 pub(crate) const THRESHOLD: usize = 3;
 
 pub(crate) const TITLE_PREFIX: &str = "rethink: ";
 pub(crate) const DIGEST_PREFIX: &str = "follow-ups: ";
-const NOT_FIXED_TITLE: &str = "not fixed";
 pub const FOLLOW_THROUGH_PENDING: &str = "rethink follow-through pending";
 
 #[must_use]
@@ -529,52 +532,6 @@ fn file_due(
     filing.settle(&filed, &due.subsystem, &children, &keys, report)
 }
 
-#[must_use]
-pub(crate) fn not_fixed(texts: &[&str]) -> HashSet<u64> {
-    let mut out = HashSet::new();
-    for text in texts {
-        let mut inside = false;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(title) = section_title(trimmed) {
-                inside = is_not_fixed_title(title);
-                continue;
-            }
-            if inside {
-                out.extend(issue_refs(trimmed));
-            }
-        }
-    }
-    out
-}
-
-fn section_title(line: &str) -> Option<&str> {
-    let (marker, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    if !marker.is_empty() && marker.chars().all(|c| c == '#') {
-        return Some(rest.trim());
-    }
-    let inner = line.strip_prefix("**")?.strip_suffix("**")?;
-    (!inner.is_empty() && !inner.contains("**")).then_some(inner.trim())
-}
-
-fn is_not_fixed_title(title: &str) -> bool {
-    let core = title
-        .trim_matches(|c: char| c == '*' || c == '_' || c.is_whitespace())
-        .trim_end_matches(':')
-        .trim_end();
-    core.eq_ignore_ascii_case(NOT_FIXED_TITLE)
-}
-
-fn issue_refs(text: &str) -> Vec<u64> {
-    text.split('#')
-        .skip(1)
-        .filter_map(|rest| {
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            digits.parse().ok()
-        })
-        .collect()
-}
-
 fn listed_lines(body: &str) -> Vec<String> {
     body.lines()
         .filter_map(|l| l.trim().strip_prefix("- "))
@@ -797,23 +754,30 @@ pub fn on_merged_with_access(
     let pr_link = format!("#{pr_number} ({})", pr.url);
     let mut texts = notes.to_vec();
     texts.push(pr.body.as_str());
-    let keep = not_fixed(&texts);
+    let mut keep = not_fixed(&texts);
     let child_issues: Vec<u64> = store
         .with(|s| s.queue_list(Some(repo), false))?
         .into_iter()
         .filter(|e| e.blocked_by.contains(&issue))
         .map(|e| e.issue)
         .collect();
+    let text = PrText::of(&pr);
+    let part = text.does_part_of(issue);
+    if part {
+        keep.extend(child_issues.iter().filter(|n| !text.closes(**n)));
+    }
     for n in child_issues {
         m.follow_through_child(n, &keep, &pr_link, &mut out)?;
     }
-    m.follow_through_digest(&rethink.body, &mut out);
+    if !part {
+        m.follow_through_digest(&rethink.body, &mut out);
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{digest_lines, find_due, not_fixed, repo_paths, subsystem_of, tick_lines, THRESHOLD, WINDOW_SECS};
+    use super::{digest_lines, find_due, repo_paths, subsystem_of, tick_lines, THRESHOLD, WINDOW_SECS};
     use crate::model::HostIssue;
 
     const NOW: i64 = 1_797_674_400;
@@ -984,35 +948,6 @@ mod tests {
     }
 
     #[test]
-    fn not_fixed_section_lists_issue_refs() {
-        let adr = "# ADR\n## Decision\nfix #1\n## Not fixed\n- #7 separate cause\n- #8\n## Notes\n#9";
-        let mut got: Vec<u64> = not_fixed(&[adr, ""]).into_iter().collect();
-        got.sort_unstable();
-        assert_eq!(got, vec![7, 8]);
-    }
-
-    #[test]
-    fn not_fixed_matches_any_heading_level_colon_case_and_bold() {
-        let forms = [
-            "### Not fixed\n- #7",
-            "## Not fixed:\n- #7",
-            "## NOT FIXED\n- #7",
-            "#### not fixed :\n- #7",
-            "**Not fixed**\n- #7",
-            "**Not fixed:**\n- #7",
-            "## **Not fixed**\n- #7",
-        ];
-        for form in forms {
-            let text = format!("## Decision\nfixes #1\n{form}\n## Notes\n#9");
-            let got: Vec<u64> = not_fixed(&[&text]).into_iter().collect();
-            assert_eq!(got, vec![7], "{form:?}");
-        }
-        let text = "## Not fixed\n- #7\n**Fixed**\n- #8\n## Not fixed yet\n- #9\n## Fixed\n#10 not fixed";
-        let got: Vec<u64> = not_fixed(&[text]).into_iter().collect();
-        assert_eq!(got, vec![7]);
-    }
-
-    #[test]
     fn a_repeated_digest_line_counts_once() {
         let issues = vec![bug(1, "crates/core/src/drive.rs", 1)];
         let line = "drive stalls crates/core/src/drive.rs".to_string();
@@ -1043,10 +978,9 @@ mod lock_tests {
     use crate::db::Store;
     use crate::host::fake::FakeHost;
     use crate::host::RepoHost;
-    use crate::model::{CheckState, HostIssue, HostPr};
+    use crate::model::{HostIssue, HostPr};
     use crate::shed::FakeLaneRunner;
     use anyhow::Result;
-    use drover_laws::merge::MayMerge;
     use std::sync::Mutex;
 
     struct LockProbe<'a> {
@@ -1066,31 +1000,17 @@ mod lock_tests {
     }
 
     impl RepoHost for LockProbe<'_> {
-        fn provider_name(&self) -> &'static str {
-            self.inner.provider_name()
-        }
+        crate::host::fake::host_calls!(self.inner:
+            provider_name get_issue comment_issue edit_issue_body close_issue add_labels get_pr create_pr
+            edit_pr mark_pr_ready pr_diff pr_checks post_commit_status merge_pr
+        );
         fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
             self.probe("list_issues");
             self.inner.list_issues(open_only)
         }
-        fn get_issue(&self, number: u64) -> Result<HostIssue> {
-            self.inner.get_issue(number)
-        }
         fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
             self.probe("create_issue");
             self.inner.create_issue(title, body, labels)
-        }
-        fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
-            self.inner.comment_issue(number, body)
-        }
-        fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
-            self.inner.edit_issue_body(number, body)
-        }
-        fn close_issue(&self, number: u64) -> Result<()> {
-            self.inner.close_issue(number)
-        }
-        fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
-            self.inner.add_labels(number, labels)
         }
         fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
             self.probe("list_prs");
@@ -1099,30 +1019,6 @@ mod lock_tests {
         fn list_open_prs(&self) -> Result<Vec<HostPr>> {
             self.probe("list_open_prs");
             self.inner.list_open_prs()
-        }
-        fn get_pr(&self, number: u64) -> Result<HostPr> {
-            self.inner.get_pr(number)
-        }
-        fn create_pr(&self, title: &str, body: &str, head: &str, base: &str) -> Result<HostPr> {
-            self.inner.create_pr(title, body, head, base)
-        }
-        fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
-            self.inner.edit_pr(pr_number, title, body)
-        }
-        fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
-            self.inner.mark_pr_ready(pr_number)
-        }
-        fn pr_diff(&self, number: u64) -> Result<String> {
-            self.inner.pr_diff(number)
-        }
-        fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
-            self.inner.pr_checks(pr)
-        }
-        fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
-            self.inner.post_commit_status(sha, state, context, description)
-        }
-        fn merge_pr(&self, target: &crate::model::PendingMerge, grant: &MayMerge) -> Result<()> {
-            self.inner.merge_pr(target, grant)
         }
     }
 

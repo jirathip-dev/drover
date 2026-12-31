@@ -55,6 +55,15 @@ pub struct CheckRunInfo {
     pub details_url: Option<String>,
 }
 
+const SKIPPED: [&str; 3] = ["skipped", "neutral", "notapplicable"];
+
+impl CheckRunInfo {
+    fn was_skipped(&self) -> bool {
+        let said = self.conclusion.as_deref().map_or("", str::trim);
+        self.state == CheckState::Pass && SKIPPED.iter().any(|s| said.eq_ignore_ascii_case(s))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostIssue {
     pub number: u64,
@@ -102,6 +111,9 @@ pub struct HostPr {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    /// Opened with the login Drover itself uses. Only looked up for branches under `drover/`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_login: bool,
     /// Zero when the host does not say.
     #[serde(default)]
     pub created_at: i64,
@@ -180,6 +192,15 @@ pub(crate) fn unconfirmed_merge(host: &str, pr: u64, why: &anyhow::Error) -> any
 pub struct MergeRefused {
     pub reason: String,
     pub refresh: bool,
+    /// The host found nothing to merge: the integration branch already has the PR's content.
+    pub empty: bool,
+}
+
+impl MergeRefused {
+    pub(crate) fn new(reason: String, refresh: bool) -> Self {
+        let empty = reason.contains("no changes to squash");
+        Self { reason, refresh, empty }
+    }
 }
 
 impl std::fmt::Display for MergeRefused {
@@ -283,31 +304,9 @@ pub struct ImportSummary {
     pub comments_imported: usize,
 }
 
-/// Evaluate a slice of host check runs against optional `required_checks` (fail-closed).
+/// The state of all reported runs together. Only a run that failed or passed says something about the head: a green result does not prove that every check was reported.
 #[must_use]
-pub fn evaluate_check_runs(runs: &[CheckRunInfo], required_checks: &[String]) -> CheckState {
-    if !required_checks.is_empty() {
-        let mut any_pending = false;
-        for req in required_checks {
-            let matching: Vec<&CheckRunInfo> = runs.iter().filter(|r| r.name.eq_ignore_ascii_case(req)).collect();
-            if matching.is_empty() {
-                any_pending = true;
-                continue;
-            }
-            if matching.iter().any(|r| r.state == CheckState::Fail) {
-                return CheckState::Fail;
-            }
-            if matching.iter().any(|r| r.state != CheckState::Pass) {
-                any_pending = true;
-            }
-        }
-        return if any_pending {
-            CheckState::Pending
-        } else {
-            CheckState::Pass
-        };
-    }
-
+pub fn evaluate_check_runs(runs: &[CheckRunInfo]) -> CheckState {
     if runs.is_empty() {
         return CheckState::None;
     }
@@ -318,6 +317,31 @@ pub fn evaluate_check_runs(runs: &[CheckRunInfo], required_checks: &[String]) ->
         return CheckState::Pending;
     }
     CheckState::Pass
+}
+
+/// The state of a head on a repo whose CI runs on the host. It passes only when every name in `required` passed, so never without one. A skipped run counts only with `allow_skipped`.
+#[must_use]
+pub fn evaluate_required_checks(runs: &[CheckRunInfo], required: &[String], allow_skipped: bool) -> CheckState {
+    if required.is_empty() {
+        return match evaluate_check_runs(runs) {
+            CheckState::Fail => CheckState::Fail,
+            _ => CheckState::Pending,
+        };
+    }
+    let mut any_pending = false;
+    for name in required {
+        let matching: Vec<&CheckRunInfo> = runs.iter().filter(|r| r.name.eq_ignore_ascii_case(name)).collect();
+        if matching.iter().any(|r| r.state == CheckState::Fail) {
+            return CheckState::Fail;
+        }
+        let ran = matching.iter().any(|r| allow_skipped || !r.was_skipped());
+        any_pending |= !ran || matching.iter().any(|r| r.state != CheckState::Pass);
+    }
+    if any_pending {
+        CheckState::Pending
+    } else {
+        CheckState::Pass
+    }
 }
 
 /// Evaluate whether `drover/checks` specifically passed (for local `check_cmd` repos, closing #202).
@@ -350,26 +374,49 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_check_runs_fails_closed_on_empty_and_missing_required() {
-        assert_eq!(evaluate_check_runs(&[], &[]), CheckState::None);
-        assert_eq!(
-            evaluate_check_runs(&[run("ci", CheckState::Pass)], &["ci".into(), "lint".into()]),
-            CheckState::Pending
-        );
-        assert_eq!(
-            evaluate_check_runs(
-                &[run("ci", CheckState::Pass), run("lint", CheckState::Fail)],
-                &["ci".into(), "lint".into()]
+    fn a_host_ci_head_passes_only_on_required_checks_that_really_passed() {
+        use CheckState::{Fail, Pass, Pending};
+        let skipped = |name: &str, said: &str| CheckRunInfo {
+            conclusion: Some(said.into()),
+            ..run(name, Pass)
+        };
+        let both: &[&str] = &["ci", "lint"];
+        let cases: [(&[&str], Vec<CheckRunInfo>, bool, CheckState); 17] = [
+            (&[], vec![], false, Pending),
+            (&[], vec![run("license/cla", Pass)], false, Pending),
+            (&[], vec![run("lint", Pass), run("test", Pending)], true, Pending),
+            (&[], vec![run("lint", Pass), run("test", Fail)], false, Fail),
+            (both, vec![], false, Pending),
+            (both, vec![run("ci", Pass)], false, Pending),
+            (both, vec![run("ci", Pass), run("lint", Pending)], false, Pending),
+            (both, vec![run("ci", Pass), run("lint", Fail)], false, Fail),
+            (both, vec![run("CI", Pass), run("lint", Pass)], false, Pass),
+            (
+                both,
+                vec![run("ci", Pass), run("lint", Pass), run("x", Fail)],
+                false,
+                Pass,
             ),
-            CheckState::Fail
-        );
-        assert_eq!(
-            evaluate_check_runs(
-                &[run("ci", CheckState::Pass), run("lint", CheckState::Pass)],
-                &["ci".into(), "lint".into()]
+            (&["ci"], vec![skipped("ci", "SKIPPED")], false, Pending),
+            (&["ci"], vec![skipped("ci", "neutral")], false, Pending),
+            (&["ci"], vec![skipped("ci", "notApplicable")], false, Pending),
+            (&["ci"], vec![skipped("ci", "SKIPPED")], true, Pass),
+            (&["ci"], vec![skipped("ci", "SUCCESS")], false, Pass),
+            (&["ci"], vec![skipped("ci", "SKIPPED"), run("ci", Pass)], false, Pass),
+            (
+                &["ci"],
+                vec![skipped("ci", "SKIPPED"), run("ci", Pending)],
+                true,
+                Pending,
             ),
-            CheckState::Pass
-        );
+        ];
+        for (required, runs, allow_skipped, want) in cases {
+            let names: Vec<String> = required.iter().map(ToString::to_string).collect();
+            let got = evaluate_required_checks(&runs, &names, allow_skipped);
+            assert_eq!(got, want, "{required:?} {runs:?} allow {allow_skipped}");
+        }
+        assert_eq!(evaluate_check_runs(&[]), CheckState::None);
+        assert_eq!(evaluate_check_runs(&[run("ci", Pass)]), Pass);
     }
 
     #[test]

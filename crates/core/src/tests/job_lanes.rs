@@ -57,8 +57,7 @@ fn lane_ended_events(svc: &DroverService) -> Result<Vec<serde_json::Value>> {
 #[test]
 fn a_paused_repo_keeps_the_review_verdict_and_waits_to_merge_until_resume() -> Result<()> {
     let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-    let issue = host.create_issue("Add widget", "AC", &[])?;
-    svc.queue_add("demo", issue.number, "test")?;
+    crate::tests::queued(&svc, &host, "Add widget", "AC")?;
     host.create_pr("Add widget", "Fixes #1", "drover/issue-1", "staging")?;
     svc.drive_now(Some("demo"), "test")?;
     assert!(acted(&svc.drive_now(Some("demo"), "test")?, "spawned review"));
@@ -186,8 +185,7 @@ fn a_drive_tick_closes_finished_job_lanes() -> Result<()> {
 
 #[test]
 fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("drover-job-hk-test-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&tmp));
+    let tmp = crate::scratch::ScratchDir::new("job-hk-test")?;
     let live_wt = tmp.join("demo/job-audit");
     super::housekeep::managed_worktree(&tmp, "demo", "issue-0")?;
     std::fs::create_dir_all(&live_wt)?;
@@ -205,17 +203,16 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
     );
     let cfg = Config {
         repo: repos,
-        work_dir: tmp.clone(),
+        work_dir: tmp.to_path_buf(),
         derived_data_max_age_hours: 0,
         ..Config::default()
     };
-    let host_clone = host.clone();
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         Store::open_memory()?,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host_clone.clone()))),
+        &host,
     );
     let spec = |name: &str, cwd: &PathBuf| crate::shed::SpawnSpec {
         name: name.into(),
@@ -241,7 +238,6 @@ fn housekeep_closes_finished_job_lanes_and_keeps_live_worktrees() -> Result<()> 
     assert!(live_wt.exists(), "a live job lane's worktree is kept");
     let live: Vec<String> = lanes.list_lanes(Some("demo"))?.into_iter().map(|l| l.name).collect();
     assert_eq!(live, vec!["drv-demo-job-audit".to_string()]);
-    drop(std::fs::remove_dir_all(&tmp));
     Ok(())
 }
 
@@ -481,12 +477,12 @@ fn sendmeter_job_service() -> Result<(DroverService, Arc<FakeLaneRunner>)> {
     };
     let store = Store::open_memory()?;
     store.set_active_account("antigravity-acp", "work-syn")?;
-    let svc = DroverService::with_components(
+    let svc = crate::tests::service_on(
         cfg,
         store,
         lanes.clone(),
         Arc::new(DummyWorktree { checks_ok: true }),
-        Arc::new(move |_| Ok(Box::new(host.clone()))),
+        &host,
     );
     Ok((svc, lanes))
 }
@@ -530,8 +526,7 @@ fn scheduled_job_lanes_respect_repo_agent_job_override_and_active_account() -> R
 fn bug_153_paused_repo_harvests_finished_lanes_without_spawning_or_merging() -> Result<()> {
     for verdict in ["PASS", "FAIL"] {
         let (svc, host, lanes) = demo_service(RepoConfig::default())?;
-        let issue = host.create_issue("Paused harvest", "AC", &[])?;
-        svc.queue_add("demo", issue.number, "test")?;
+        crate::tests::queued(&svc, &host, "Paused harvest", "AC")?;
         host.create_pr("Paused harvest", "Fixes #1", "drover/issue-1", "staging")?;
         let check_reports = svc.drive_now(Some("demo"), "test")?;
         assert_eq!(check_reports.first().map(|r| r.repo.as_str()), Some("demo"));

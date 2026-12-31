@@ -53,6 +53,8 @@ flowchart TD
 <!-- end of workflow diagram -->
 
 A lane that ends without a result starts again at the same step. If that keeps happening, Drover asks the owner.
+An impl lane that finds that no PR is needed or possible says so, and
+[Drover asks at once](operations.md#an-impl-lane-that-ends-without-a-pr).
 
 ## Step by step
 
@@ -66,10 +68,10 @@ one, the command that moves it. The limits and switches behind each step are in 
 | Code lane | A lane works in its own checkout, pushes a branch and opens a PR. | The lane; in repos with big builds, also a build slot | Read it with `drover lanes tail <name>` |
 | Behind or conflicting? | Drover compares the PR with `staging`. It asks this again after every new commit. | Nothing | A draft PR, or one from a fork, stops here and `waiting` says so |
 | Update | Drover merges `staging` into the PR itself, with no lane. A repo command can [rebuild conflicting generated files](configuration.md#conflicts-in-generated-files). The new commit needs a new check. | A clean, unused checkout | See [unfinished edits](operations.md#unfinished-edits-before-an-update) |
-| Official check | Drover runs the repo's check command on the exact PR commit. With Gatekeeper, the [PR body](configuration.md#the-pr-body-gate) must pass its own gate first. | Its turn. By default checks run one at a time on the Drover host, where big builds may also need a slot. A repo can use other check runners (see below) | `checks running` is normal. `waiting` names the runners a check waits for, or says why none can take it. For an error see [local checks](operations.md#local-checks-during-a-daemon-drive) or [check runners](configuration.md#check-runners) |
+| Official check | Drover runs the repo's check command on the exact PR commit. With Gatekeeper, the [PR body](configuration.md#the-pr-body-gate) must pass its own gate first. | Its turn. By default full checks run one at a time on the Drover host, [those of lanes included](configuration.md#one-full-check-at-a-time), and big builds may also need a slot. A repo can use other check runners (see below) | `checks running` is normal. `waiting` names the runners a check waits for, or says why none can take it. For an error see [local checks](operations.md#local-checks-during-a-daemon-drive) or [check runners](configuration.md#check-runners) |
 | Independent review | A separate lane reads the PR and answers pass or fail. | The lane, or an earlier PR that changes the same files (see below) | Read the review lane |
 | Second review | Optional (`verify`). Another lane tests the PR against the issue's acceptance criteria. | The lane | Read the verify lane |
-| Merge | Drover merges the reviewed commit and no other. The stage stays `review` or `verify` until it lands. | A landing hold, if one is set, or the pause after a failed merge. After three failed tries it asks you | `drover land status`, then `drover land resume`. For a failed merge see [reviewed merges](operations.md#anvil-reviewed-merges) |
+| Merge | Drover merges the reviewed commit and no other. A repo can set a [quick check](configuration.md#a-quick-check-right-before-a-merge) of the merged tree that must pass first. The stage stays `review` or `verify` until it lands. | A landing hold, if one is set, or the pause after a failed merge. After three failed tries it asks you | `drover land status`, then `drover land resume`. For a failed merge see [reviewed merges](operations.md#anvil-reviewed-merges) |
 | Fix lane | A lane gets the failure or conflict and pushes a new commit, which starts again from the top of the loop. | The lane, and a build slot as for the code lane | Read the fix lane |
 | Ask the owner | Drover stops and asks when the fix rounds are used up, or at once when a fix changed neither the code nor the PR description and the check failed again. | Your answer | `drover asks ls`, then `drover asks answer` |
 | Parked | Drover leaves the issue alone. | You | `waiting` prints the command that queues it again |
@@ -113,6 +115,17 @@ one, the command that moves it. The limits and switches behind each step are in 
   review again. After a second error at the same commit it asks the owner. This does not use up a fix round.
   A fail from such a turn still counts, and the findings then start with a note that some may be missing. The second
   review (`verify`) works the same way.
+- **A PR that does only part of its issue** leaves the issue open. The rule: the PR body has `Refs #N` or `Part of #N`
+  for its own issue, and no closing word right before that number, such as `Fixes #N` or `Closes #N`. A body with
+  neither closes the issue, and so does a body with both. Drover reads the body when the PR merges. A closing word does
+  not count in code, in a quote, in struck out text, or right after a word like "not", "partly" or "instead of", so
+  "does not close #N" is fine. It covers the number right after it and a list joined by commas or `and`, not the next
+  line or list item. A number that names another repo, such as `org/other#N` or a link to it, never counts.
+  The issue then leaves the queue as merged, with a comment that names the PR and says that the rest is still to do.
+  Drover does not queue it again by itself. File the rest as a new issue, or run `drover queue rm <repo> <N>` and then
+  `drover queue add <repo> <N>`. An issue that waits on it may start, as after any merge. The `merged` event has
+  `part: true`. The lane that writes the code is told this rule. A bundle issue always closes, because the issues its PR
+  does not finish [go back to the queue](operations.md#bundles) on their own.
 - **Spikes** answer a question instead of shipping code. They have a time limit and never get a PR, a check, a review
   or a merge. A spike ends with a findings note, and the owner promotes it into new issues or drops it.
   See [spikes](operations.md#drover-queue-add-repo-issue---spike---spike-timebox-2h).
@@ -129,7 +142,8 @@ one, the command that moves it. The limits and switches behind each step are in 
 - **Check runners** are the places an official check can run. The default is the Drover host alone. A repo can list
   other machines in order of preference, and each runner can be set to take more than one check at once. A check goes
   to the first runner in the list with a free slot. If a runner is unavailable or gives no verdict, the next one gets
-  the check. That is not a failed check and uses no fix round. If no runner is left, the issue waits. Batches are
+  the check. That is not a failed check and uses no fix round. If no runner is left, the issue waits. A check that
+  this host breaks, such as with a full disk, [runs again](operations.md#a-check-that-the-host-breaks). Batches are
   always checked on the Drover host, and none form while another machine is the repo's first choice.
   See [check runners](configuration.md#check-runners).
 - **A paused repo** starts nothing: no lanes, checks, reviews, merges or scheduled jobs. Lanes already running carry
@@ -159,11 +173,13 @@ flowchart TD
 ```
 
 - **The lane's own check** lets the lane find and fix failures while it still has the work in hand. Drover does not
-  count it. A repo can make it a short one for fix lanes.
-  See [light checks](configuration.md#light-checks-in-fix-lanes).
+  count it. An impl lane runs the tests that the issue and the repo's instructions ask for. A fix lane runs the full
+  check, or a short one if the repo wants that. See [light checks](configuration.md#light-checks-in-fix-lanes).
 - **The official check** is the run Drover starts itself, on its own host or on another check runner. The result is
   recorded as `drover/checks` on that one commit, so a new commit needs a new run. For a batch, that commit is the
   combined one.
+- **One at a time.** A full check on the Drover host waits until no other one runs there, whether a lane or Drover
+  started it. See [one full check at a time](configuration.md#one-full-check-at-a-time).
 - **Nightly jobs** run slower checks on code that is already merged. A trusted red run files a bug.
   See [jobs](jobs.md).
 - **The mirror's own CI** runs on the merged commit, on the mirror's host. It can hold back a promotion or a release,

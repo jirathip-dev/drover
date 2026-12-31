@@ -3,7 +3,7 @@
 ## Summary
 
 Decision: five weekly built-in jobs (speed-app, speed-build, shrink, bug-tests, invariants), each with a number drover measures itself, A/B in the PR's check, and keeps per fleet in the event log; a job PR that worsens a number never merges, and one that improves nothing merges only as a slice or spike of a filed idea issue it names. Every run aims at the whole goal (100x, half the code, every bug, every invariant): it must name an idea that would reach it alone, biggest ideas are queued first, and a checked PR-body line enforces it. A repo file `.drover/ratchet/<job>.toml` (else drover's built-in recipe for the repo's language) says how to measure; with neither the job skips quietly. Gaps: every feature declares what it needs in one collected folder; a daily `setup` job files each gap once and closes it when fixed; tools add their own gaps through `<tool> setup --json`.
-Slices: S1 ratchet and recipe core, S2 gap registry and `setup` job, S3 Setup screen (design first), S4 speed-app, S5 speed-build, S6 shrink (absorbs prune), S7 bug-tests, S8 invariants, S9 speed-app's network leg (#3214: HAR capture in verify and explore, unsafe requests filed as repro bugs).
+Slices: S1 ratchet and recipe core, S2 gap registry and `setup` job, S3 Setup screen (design first), S4 speed-app, S5 speed-build, S6 shrink (absorbs prune), S7 bug-tests, S8 invariants, S9 speed-app's network leg (#3214: HAR capture in verify and explore, unsafe requests filed as repro bugs). S9 was built and removed again, because no repo used it (#472).
 Open questions: none. The owner accepted (q6844) that src lines gate only shrink's own PRs; a slip is restored by the next run.
 
 Read on staging `cc8581428`. No product code here.
@@ -104,24 +104,6 @@ REFUSED RATCHET_AIM: `Whole goal: #3322` is a 3x idea; speed-app's goal is 100x 
 ```
 
 Flat passes, worse is still `RATCHET_WORSE`. `#3321` must be an idea `drover ratchet file` filed for this job.
-
-### speed-app's network leg (S9, #3214)
-
-A web repo adds one table to its speed-app recipe; verify and explore save one scrubbed HAR per screen:
-
-```toml
-[network]
-capture = "pnpm exec playwright test e2e/screens --reporter=line"   # writes $DROVER_HAR_DIR/<screen>.har
-slow_ms = 800
-allow_hosts = ["api.example.dev", "cdn.example.dev"]
-runs = 3
-noise_pct = 2
-```
-
-The check's `ratchet` part runs `capture` at base and head and drover counts, per screen and in total:
-`net-requests`, `net-bytes`, `net-dupes`, `net-slow`. An unsafe request found in any HAR (a token in a URL, a
-loose cookie, `*` CORS with credentials, mixed content, a host off the allowlist) is filed by drover as a
-`--repro` bug on top with the redacted entry as proof.
 
 ### Gaps: one daily job
 

@@ -29,14 +29,14 @@ fn scheduler_and_queue_writes_finish_while_status_post_is_blocked() -> Result<()
         }
     }
 
-    let svc = Arc::new(DroverService::with_components(
+    let svc = Arc::new(crate::tests::service_on(
         config(repo(route())?),
         Store::open_memory()?,
         Arc::new(FakeLaneRunner::new()),
         Arc::new(GitWorktreeManager {
             work_dir: "unused".into(),
         }),
-        Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+        &FakeHost::new(),
     ));
     mirror(svc.as_ref(), SHA, true)?;
     gate(svc.as_ref(), SHA, true)?;
@@ -87,7 +87,7 @@ fn batched_mirror_reports_an_unreadable_source_while_ordinary_mirrors_stay_quiet
             assert!(!results.is_empty(), "{path:?}");
             assert!(results
                 .iter()
-                .all(|r| !r.ok && r.detail.contains("not a readable bare repository")));
+                .all(|r| !r.ok && r.detail == "the branch to push could not be read"));
             assert_eq!(failed.len(), results.len());
         } else {
             assert!(results.is_empty() && failed.is_empty(), "{path:?} batched={batched}");

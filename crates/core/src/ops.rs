@@ -1,6 +1,4 @@
-use crate::config::{
-    home_dir, Config, MirrorConfig, ProviderKind, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS,
-};
+use crate::config::{home_dir, Config, RepoConfig, ScheduledJobConfig, DEFAULT_STALL_TIMEOUT_SECS};
 use crate::db::{JobHistory, Store, StoreAccess};
 use crate::disk::evict::{kind_of, Candidate, Evict, Eviction, Sweep, Trash, Verdict};
 use crate::disk::recheck::claude_worktree_is_live;
@@ -8,21 +6,20 @@ pub use crate::disk::report::HousekeepReport;
 pub use crate::disk::report::StopReason;
 use crate::disk::usage::{dir_size_bytes, disk_usage, has_recent_mtime, mtime_secs, DiskUsage};
 use crate::disk::{issue_number, real_dir, Inventory};
-use crate::git::{bare_branch_sha, resolve_mirror_branches};
-use crate::host::anvil::AnvilHost;
 use crate::jobs::{is_builtin_job, is_ratchet_job_skipped_event, job_lane_name, NIGHTLY_JOB_NAME};
-use crate::liveness::{fingerprint, finish_job_lane, format_job_tail, job_lane_stalled, LaneAccounts};
+use crate::liveness::{fingerprint, finish_job_lane, format_job_tail, job_lane_stalled};
 use crate::mirror_watch::nightly::{self, RemoteNightly};
 use crate::model::{EventRecord, LaneInfo};
-use crate::ratchet::recipe::Better;
+use crate::ratchet::{job::all_ratchet_jobs, recipe::Better};
 use crate::repo_ctx::RepoConventions;
 use crate::service::DroverService;
 pub use crate::shed::HeldWorktree;
-use crate::shed::{lane_mcp_servers, paused_candidate, LaneRunner, SpawnSpec};
+use crate::shed::{close_recorded, lane_mcp_servers, paused_candidate, LaneRunner};
 use crate::worktree::hold::{prune_git_worktrees, worktree_hold};
 use crate::worktree::{run_repo_check, run_repo_command_stdout};
 use crate::{hotspots, rethink, setup_scan};
 use anyhow::{anyhow, Result};
+pub use drover_mirrors::mirror_sync::MirrorSyncResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,14 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MirrorSyncResult {
-    pub repo: String,
-    pub remote_url: String,
-    pub branch: String,
-    pub ok: bool,
-    pub detail: String,
-}
+mod agent_job;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRunReport {
@@ -45,18 +35,6 @@ pub struct JobRunReport {
     pub job: String,
     pub status: String,
     pub detail: String,
-}
-
-fn is_bare_repo(repo_cfg: &RepoConfig) -> bool {
-    Command::new("git")
-        .args([
-            "--git-dir",
-            &repo_cfg.resolved_clone_url(),
-            "rev-parse",
-            "--is-bare-repository",
-        ])
-        .output()
-        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true")
 }
 
 pub(crate) fn bare_contains(repo_cfg: &RepoConfig, old: &str, new: &str) -> Option<bool> {
@@ -73,86 +51,6 @@ pub(crate) fn bare_contains(repo_cfg: &RepoConfig, old: &str, new: &str) -> Opti
         Some(1) => Some(false),
         _ => None,
     }
-}
-
-/// Push configured mirrors for one or all attached Anvil repos (with leak check).
-pub fn sync_mirrors(svc: &DroverService, repo: Option<&str>, actor: &str) -> Result<Vec<MirrorSyncResult>> {
-    let (cfg_all, schedule) = svc.scheduling_snapshot()?;
-    let targets = schedule.mirror_sync.targets(&cfg_all, repo, |rcfg| {
-        !rcfg.mirror.is_empty() && rcfg.provider == ProviderKind::Anvil
-    })?;
-    let mut results = Vec::new();
-    for name in targets {
-        let rcfg = cfg_all.repo(&name)?;
-        let ah = crate::host::anvil_host(rcfg)?;
-        let unreadable = rcfg.batch_mirrors && !is_bare_repo(rcfg);
-        for m in &rcfg.mirror {
-            for br in resolve_mirror_branches(rcfg, &m.branch) {
-                let Some(pushed) = push_branch(svc, &name, rcfg, &ah, m, &br, unreadable)? else {
-                    continue;
-                };
-                let (kind, ok, detail) = match pushed {
-                    Ok(sha) => ("mirror-pushed", true, sha),
-                    Err(error) => ("mirror-failed", false, format!("{error:#}")),
-                };
-                let event = if ok {
-                    json!({"remote_url":m.remote_url,"branch":br,"sha":detail,"leak_check":m.leak_check})
-                } else {
-                    json!({"remote_url":m.remote_url,"branch":br,"error":detail})
-                };
-                drop(svc.append_event(&name, None, kind, actor, &event));
-                results.push(MirrorSyncResult {
-                    repo: name.clone(),
-                    remote_url: m.remote_url.clone(),
-                    branch: br,
-                    ok,
-                    detail,
-                });
-            }
-        }
-    }
-    Ok(results)
-}
-
-fn push_branch(
-    svc: &DroverService,
-    name: &str,
-    rcfg: &RepoConfig,
-    ah: &AnvilHost,
-    m: &MirrorConfig,
-    br: &str,
-    unreadable: bool,
-) -> Result<Option<Result<String>>> {
-    if unreadable {
-        let url = rcfg.resolved_clone_url();
-        return Ok(Some(Err(anyhow!(
-            "batched mirror source {url} is not a readable bare repository"
-        ))));
-    }
-    let Some(head_sha) = bare_branch_sha(rcfg, br) else {
-        return Ok(None);
-    };
-    let tip = crate::db::outbound::MirrorTip {
-        repo: name,
-        remote: &m.remote_url,
-        branch: br,
-        require_scan: rcfg.outbound_ci.as_ref().is_some_and(|r| r.enabled) && m.leak_check,
-    };
-    if svc
-        .with_read_store(|s| s.last_mirror_tip(&tip, Store::now_ts()))?
-        .as_deref()
-        == Some(head_sha.as_str())
-    {
-        return Ok(None);
-    }
-    Ok(Some(ah.trigger_mirror(&m.remote_url, br, m.leak_check).and_then(
-        |sha| {
-            if rcfg.batch_mirrors {
-                crate::outbound::confirm_tip(&head_sha, &sha)?;
-            }
-            Ok(sha)
-        },
-    )))
 }
 
 pub(crate) const MIN_DERIVED_DATA_AGE_SECS: u64 = 3600;
@@ -265,17 +163,6 @@ fn scan_claude_worktrees(
     }
 }
 
-fn orphan_har_dir(base: &Path, name: &str, har_path: &Path, inventory: &Inventory) -> Option<Candidate> {
-    let issue = crate::har::issue_har_owner_number(name)?;
-    let owner = format!("issue-{issue}");
-    let checkout = har_path.with_file_name(&owner);
-    (matches!(checkout.try_exists(), Ok(false)) && !inventory.in_use(&checkout, &owner)).then(|| Candidate {
-        base: base.to_path_buf(),
-        path: har_path.to_path_buf(),
-        kind: Eviction::Har(issue),
-    })
-}
-
 #[derive(Default)]
 struct Found {
     orphans: Vec<Candidate>,
@@ -298,12 +185,7 @@ fn scan_repo(repo_path: &Path, inventory: &Inventory, sweep: &mut Sweep<'_, '_>,
         if !wt_entry.file_type().is_ok_and(|ty| ty.is_dir()) {
             continue;
         }
-        let Some(kind) = kind_of(&name) else {
-            if !inventory.in_use(&path, &name) {
-                found.orphans.extend(orphan_har_dir(&base, &name, &path, inventory));
-            }
-            continue;
-        };
+        let Some(kind) = kind_of(&name) else { continue };
         if inventory.in_use(&path, &name) {
             sweep.rep.in_use += 1;
             continue;
@@ -366,6 +248,10 @@ fn housekeep_work_dir(
             }
         }
     }
+    let scratch = crate::disk::scratch::scan(&inventory, &mut sweep);
+    found.orphans.extend(scratch.finished);
+    found.outputs.extend(scratch.outputs);
+    found.idle.extend(scratch.idle);
     sweep.run(&found.orphans);
     for base in &found.bases {
         if base.join("worktrees").exists() || base.join(".claude").join("worktrees").exists() {
@@ -437,7 +323,7 @@ pub(crate) fn housekeep_probed(
     let pressure = crate::disk::maintain_with(cfg, access, actor, lanes, &mut *probe);
     let mut report = housekeep_at_with_access(cfg, access, live_cwds, None, &mut evict, actor, now)?;
     report.removed_caches = pressure.removed;
-    report.disk_wait = crate::disk::settle(cfg, pressure.wait, probe);
+    report.settle(cfg, pressure.wait, probe);
     record_housekeep(access, actor, &report, false, live_cwds.is_some())?;
     Ok(report)
 }
@@ -533,7 +419,6 @@ pub(crate) fn record_housekeep(
     .any(|removed| !removed.is_empty());
     let outcome = housekeep_outcome(rep, busy, listed, changed);
     let stop = json!(rep.stop);
-    let held_why = held_reasons(rep);
     store.with(|s| {
         if !changed
             && s.list_events(Some("drover"), None, &["housekeep".into()], 1)?
@@ -560,10 +445,12 @@ pub(crate) fn record_housekeep(
                 "removed_caches": rep.removed_caches.len(),
                 "removed_derived_data": rep.removed_derived_data.len(),
                 "removed_lane_tmp": rep.removed_lane_tmp.len(),
+                "removed_early_on_low_disk": rep.early_lane_tmp,
                 "held": rep.held.len(),
-                "held_why": held_why,
+                "held_why": held_reasons(rep),
                 "in_use": rep.in_use,
                 "disk_wait": rep.disk_wait,
+                "largest_scratch": rep.largest_scratch,
                 "budget_bytes": rep.budget_bytes,
                 "bytes_before": rep.bytes_before,
                 "bytes_after": rep.bytes_after,
@@ -1094,24 +981,20 @@ fn apply_ratchet_event(state: &mut RatchetJobState, ev: &EventRecord) {
     use crate::ratchet::store as rs;
 
     match ev.kind.as_str() {
-        rs::SEEDED => {
-            let (Some(metric), Some(value)) = (
-                non_empty_str(&ev.data, "metric"),
-                ev.data.get("value").and_then(Value::as_f64),
-            ) else {
-                return;
-            };
-            record_held_metric(state, metric, value, None, &ev.data, false);
-        }
-        rs::MOVED => {
-            let (Some(metric), Some(value)) = (
-                non_empty_str(&ev.data, "metric"),
-                ev.data.get("to").and_then(Value::as_f64),
-            ) else {
+        rs::SEEDED | rs::MOVED => {
+            let moved = ev.kind == rs::MOVED;
+            let value = ev.data.get(if moved { "to" } else { "value" }).and_then(Value::as_f64);
+            let (Some(metric), Some(value)) = (non_empty_str(&ev.data, "metric"), value) else {
                 return;
             };
             let from = ev.data.get("from").and_then(Value::as_f64);
-            record_held_metric(state, metric, value, from, &ev.data, true);
+            record_held_metric(state, metric, value, from, &ev.data, moved);
+        }
+        rs::RECOUNT => {
+            if let Some(metric) = non_empty_str(&ev.data, "metric") {
+                state.metrics.remove(&metric);
+                state.metric_order.retain(|m| *m != metric);
+            }
         }
         rs::SLIPPED => {
             if let Some(acc) = non_empty_str(&ev.data, "metric").and_then(|m| state.metrics.get_mut(&m)) {
@@ -1185,10 +1068,9 @@ fn hydrate_ratchet_row_meta(store: &Store, repo: &str, by_job: &mut HashMap<Stri
 fn collect_ratchet_repo_state(store: &Store, repo: &str) -> Result<HashMap<String, RatchetJobState>> {
     use crate::ratchet::store as rs;
 
-    let events = store.events_of_kinds(
-        repo,
-        &[rs::SEEDED, rs::MOVED, rs::SLIPPED, rs::RUN, crate::jobs::JOB_SKIPPED],
-    )?;
+    let held = [rs::SEEDED, rs::MOVED, rs::SLIPPED, rs::RECOUNT];
+    let kinds = [&held[..], &[rs::RUN, crate::jobs::JOB_SKIPPED]].concat();
+    let events = store.events_of_kinds(repo, &kinds)?;
     let mut by_job: HashMap<String, RatchetJobState> = HashMap::new();
     for ev in &events {
         let Some(job) = non_empty_str(&ev.data, "job") else {
@@ -1501,10 +1383,8 @@ fn reap_stalled_job_lane(
     actor: &str,
 ) -> Result<bool> {
     let repo = lane.repo.as_deref().unwrap_or("drover");
-    let stall_timeout_secs = cfg
-        .repo
-        .get(repo)
-        .map_or(DEFAULT_STALL_TIMEOUT_SECS, |r| r.stall_timeout_secs);
+    let rcfg = cfg.repo.get(repo);
+    let stall_timeout_secs = rcfg.map_or(DEFAULT_STALL_TIMEOUT_SECS, |r| r.stall_timeout_secs);
     if stall_timeout_secs == 0 {
         return Ok(false);
     }
@@ -1517,10 +1397,11 @@ fn reap_stalled_job_lane(
     let Some(silent_secs) = job_lane_stalled(&watch, now, stall_timeout_secs, empty_log) else {
         return Ok(false);
     };
-    if lanes.close_lane(&lane.name).is_err() {
+    let own = rcfg.filter(|_| lane.repo.is_some());
+    if close_recorded(lanes, store, (repo, own), None, &lane.name, actor).is_err() {
         return Ok(false);
     }
-    let tail = format_job_tail(cfg.repo.get(repo), &raw_tail);
+    let tail = format_job_tail(rcfg, &raw_tail);
     store.with(|s| {
         s.lane_watch_forget(&lane.name)?;
         s.append_event(
@@ -1629,7 +1510,7 @@ pub(crate) fn list_due_ratchet_jobs(
         if rcfg.paused && !force {
             continue;
         }
-        for (jname, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
+        for (jname, jcfg) in all_ratchet_jobs(rcfg) {
             if jcfg.enabled && svc.with_store_ro(|s| ratchet_job_is_due(s, &name, &jname, jcfg.interval(), force))? {
                 due.push((name.clone(), jname));
             }
@@ -1658,9 +1539,9 @@ pub(crate) fn run_due_ratchet_jobs(
         .ratchets
         .targets(&cfg_all, repo, |rcfg| !rcfg.paused || force)?;
     let mut reports = Vec::new();
-    for name in targets {
+    for name in targets.into_iter().take_while(|_| !svc.stopping()) {
         let rcfg = cfg_all.repo(&name)?;
-        for (jname, jcfg) in crate::ratchet::job::all_ratchet_jobs(rcfg) {
+        for (jname, jcfg) in all_ratchet_jobs(rcfg).into_iter().take_while(|_| !svc.stopping()) {
             if jcfg.enabled && svc.with_store_ro(|s| ratchet_job_is_due(s, &name, &jname, jcfg.interval(), force))? {
                 let Some(_running) = svc.try_reserve_running_job(&name, &jname) else {
                     reports.push(deferred_already_running(&name, &jname));
@@ -1688,7 +1569,7 @@ pub(crate) fn run_due_non_ratchet_jobs(
     drop(svc.harvest_job_lanes_now(actor));
 
     let mut reports = Vec::new();
-    for name in targets {
+    for name in targets.into_iter().take_while(|_| !svc.stopping()) {
         let rcfg = cfg_all.repo(&name)?;
         let noop_harvest = |_: &[String]| {};
         let ctx = JobRunCtx {
@@ -1889,22 +1770,25 @@ fn run_custom_job(
         return wait_or_error_report(ctx, jname, jcfg, record_wait_as_error, wait);
     }
 
+    let lane_name = job_lane_name(ctx.name, jname);
+    if let Some(wait) = agent_job::room_wait(ctx, jcfg, &lane_name) {
+        return wait_or_error_report(ctx, jname, jcfg, record_wait_as_error, wait);
+    }
     let prepared = match prepare_custom_agent_job(ctx, jname, jcfg) {
         Ok(prep) => prep,
         Err(err) => return record_custom_job_report(ctx, jname, jcfg, "error".into(), format!("{err:#}")),
     };
 
-    let lane_name = job_lane_name(ctx.name, jname);
     let (outcome, harvested) = {
         let lane_guard = ctx.svc.lock_job_lanes();
         let (repo_job_lanes, harvested) = live_repo_job_lanes(ctx, &lane_guard);
         let outcome = ctx
             .svc
             .claim_agent_job_slot(ctx.name, jname, repo_job_lanes.as_deref(), ctx.rcfg.max_job_lanes)
-            .map(|()| {
-                let (status, detail) = spawn_prepared_agent_job(ctx, jname, &lane_name, prepared);
+            .and_then(|()| {
+                let spawned = agent_job::spawn(ctx, jname, &lane_name, prepared);
                 ctx.svc.bump_job_lane_gen();
-                record_custom_job_report(ctx, jname, jcfg, status, detail)
+                spawned.map(|(status, detail)| record_custom_job_report(ctx, jname, jcfg, status, detail))
             });
         (outcome, harvested)
     };
@@ -1928,8 +1812,8 @@ struct JobRunCtx<'a> {
 
 impl JobRunCtx<'_> {
     fn is_due(&self, job: &str, interval: u64, force: bool) -> Result<bool> {
-        self.svc
-            .with_store_ro(|s| job_is_due(s, self.name, job, interval, force))
+        let due = |s: &Store| job_is_due(s, self.name, job, interval, force);
+        Ok(!self.svc.stopping() && self.svc.with_store_ro(due)?)
     }
 
     fn run_reserved(
@@ -2024,7 +1908,7 @@ fn run_local_nightly_job(ctx: &JobRunCtx<'_>) -> JobRunReport {
             json!({ "ok": true, "tail": tail }),
         ),
         Ok((false, tail)) => {
-            drop(ctx.svc.create_issue(
+            drop(ctx.svc.file_issue(
                 ctx.name,
                 &format!("nightly: {} checks failed", ctx.name),
                 &format!(
@@ -2083,50 +1967,6 @@ fn prepare_custom_agent_job(ctx: &JobRunCtx<'_>, jname: &str, jcfg: &ScheduledJo
         prompt,
         mcp_servers,
     })
-}
-
-fn spawn_prepared_agent_job(
-    ctx: &JobRunCtx<'_>,
-    jname: &str,
-    lane_name: &str,
-    prepared: PreparedAgentJob,
-) -> (String, String) {
-    let accounts = LaneAccounts {
-        default: ctx.cfg_all.default_account.as_deref(),
-        rotation: &ctx.cfg_all.accounts,
-    };
-    let spawn_res = ctx
-        .svc
-        .with_store(|s| accounts.for_spawn(StoreAccess::Direct(s), &prepared.agent, ctx.rcfg.account.as_deref()))
-        .and_then(|account| {
-            ctx.svc.spawn_job_lane(&SpawnSpec {
-                name: lane_name.to_string(),
-                repo: ctx.name.to_string(),
-                issue: 0,
-                role: jname.to_string(),
-                cwd: prepared.cwd,
-                agent: prepared.agent,
-                model: prepared.model,
-                effort: prepared.effort,
-                account,
-                prompt: prepared.prompt,
-                env: ctx.rcfg.agent_env("job", None)?,
-                mcp_servers: prepared.mcp_servers,
-            })
-        });
-    match spawn_res {
-        Ok(lane) => {
-            let now = Store::now_ts();
-            let fp = fingerprint(&lane.state, "");
-            drop(ctx.svc.with_store(|s| {
-                s.lane_watch_forget(&lane.name)?;
-                let _ = s.lane_watch_observe_job(&lane.name, &fp, now)?;
-                Ok(())
-            }));
-            ("spawned".into(), lane.name)
-        }
-        Err(e) => ("error".into(), format!("{e:#}")),
-    }
 }
 
 fn resolve_job_agent(rcfg: &RepoConfig, jcfg: &ScheduledJobConfig) -> (String, Option<String>, Option<String>) {

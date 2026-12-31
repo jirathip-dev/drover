@@ -43,6 +43,7 @@ the actor is `mcp:<key name>`.
 ```sh
 drover key create my-agent        # prints the key once; only its sha256 is stored
 drover key create watcher --read-only   # can list and read, cannot change anything
+drover key create woken --answers merge-stuck,escalate   # can also answer asks of these kinds
 drover key revoke my-agent        # the key stops working at once
 ```
 
@@ -58,18 +59,30 @@ drover key revoke my-agent        # the key stops working at once
 }
 ```
 
+The key is enough under any host name: [`allowed_hosts`](configuration.md#host-names-of-the-server) does not apply to `/mcp`.
 A missing, unknown or revoked key gets `401`. Each `tools/call` over HTTP also ticks the event stream
 (`/api/v1/stream`), unless the key is read-only.
 
 ### Read-only keys
 
 A key made with `--read-only` can use the tools marked "yes" in the [table](#the-25-tools). The others are left out of
-its `tools/list` and refused if called. In the lane output it reads, the `private_names` of every repo are replaced by
-`***`. Issues, diffs, asks and events are shown as they are. `drover key ls` shows which keys are read-only. Creating a
+its `tools/list` and refused if called. Issues, diffs, asks and events are shown as they are. `drover key ls` shows which keys are read-only. Creating a
 key under an existing name replaces the old key and its access.
 
 The limit holds for `/mcp` only. The REST API under `/api/v1` asks for no key, so do not give a watcher on another
 machine access to that.
+
+### Keys that may answer some asks
+
+A key made with `--answers <kind,…>` is a read-only key that can also call `drover_ask_answer`, for asks of the listed
+kinds only. Any other ask is refused, so an agent that a [webhook](configuration.md#outgoing-webhooks) woke cannot approve
+an owner decision. Use it like this:
+
+1. The hook sends `ask.opened` with `ask_id` and `ask_kind`.
+2. The agent reads the ask with `drover_asks_list`.
+3. It answers with `drover_ask_answer`, or leaves the ask to the owner.
+
+An older Drover treats such a key as read-only. As above, the limit holds for `/mcp` and not for the REST API.
 
 ## Watch Drover from any tool
 
@@ -125,3 +138,6 @@ fails returns its error as text with `isError: true`.
 | `drover_drive` | no | `repo` | Run one drive tick now: sync checks, harvest reviews, spawn lanes, merge verified PRs |
 
 Every tool's input schema is in its `tools/list` entry.
+
+`drover_lane_read` reads any lane that Drover started, for every key and over stdio. It refuses other Shed sessions, and it
+replaces the `private_names` of every repo by `***`.

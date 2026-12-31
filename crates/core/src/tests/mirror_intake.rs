@@ -183,8 +183,7 @@ fn intake_config_refuses_a_useless_or_looping_mirror() {
 
 #[test]
 fn one_issue_gives_one_ask_across_passes_and_a_restart() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("drover-intake-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
+    let dir = crate::scratch::ScratchDir::new("intake")?;
     let open = |db: &Path| -> Result<DroverService> {
         let rcfg = RepoConfig {
             provider: ProviderKind::Forgejo,
@@ -195,12 +194,12 @@ fn one_issue_gives_one_ask_across_passes_and_a_restart() -> Result<()> {
             repo: BTreeMap::from([("demo".to_string(), rcfg)]),
             ..Config::default()
         };
-        Ok(DroverService::with_components(
+        Ok(crate::tests::service_on(
             cfg,
             Store::open(db)?,
             Arc::new(FakeLaneRunner::new()),
             Arc::new(DummyWorktree { checks_ok: true }),
-            Arc::new(|_| Ok(Box::new(FakeHost::new()))),
+            &FakeHost::new(),
         ))
     };
     let db = dir.join("drover.db");
@@ -224,7 +223,6 @@ fn one_issue_gives_one_ask_across_passes_and_a_restart() -> Result<()> {
     ] {
         assert!(ask.question.contains(part), "{part} missing in {}", ask.question);
     }
-    drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
 
@@ -446,6 +444,16 @@ fn a_fix_that_landed_in_a_bundle_links_the_commit_of_the_bundle() -> Result<()> 
 }
 
 #[test]
+fn a_pr_that_does_part_of_the_copy_is_no_fix_yet() -> Result<()> {
+    let gh = Gh::with_issues([12])?;
+    gh.set(|s| s.on_mirror = true)?;
+    let svc = merged_copy(repo(true), &gh, &json!({ "pr": 77, "part": true }))?;
+    assert_eq!(statuses(&pass(&svc, &gh)?), ["pending"]);
+    assert_eq!(gh.set(|s| s.comments.len())?, 0);
+    Ok(())
+}
+
+#[test]
 fn a_comment_with_a_private_name_is_refused() -> Result<()> {
     let gh = Gh::with_issues([12])?;
     let mut rcfg = repo(true);
@@ -460,6 +468,20 @@ fn a_comment_with_a_private_name_is_refused() -> Result<()> {
     assert!(reports
         .iter()
         .all(|r| r.detail.contains("private name") && !r.detail.to_lowercase().contains("acme")));
+    assert_eq!(gh.set(|s| s.comments.len())?, 0);
+    Ok(())
+}
+
+#[test]
+fn no_comment_is_sent_while_a_names_file_cannot_be_read() -> Result<()> {
+    let gh = Gh::with_issues([12])?;
+    let mut rcfg = repo(true);
+    rcfg.private_names_files = vec!["/nowhere/names.txt".into()];
+    gh.set(|s| s.on_mirror = true)?;
+    let svc = merged_copy(rcfg, &gh, &json!({ "pr": 77 }))?;
+    let reports = pass(&svc, &gh)?;
+    assert_eq!(statuses(&reports), ["error"]);
+    assert!(reports.iter().all(|r| r.detail.contains("/nowhere/names.txt")));
     assert_eq!(gh.set(|s| s.comments.len())?, 0);
     Ok(())
 }

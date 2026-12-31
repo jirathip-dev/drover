@@ -12,7 +12,7 @@ pub(crate) const MERGE_TRIES: u32 = 3;
 const REFUSED_SECS: i64 = 60;
 pub(crate) const UNCONFIRMED_SECS: i64 = 600;
 
-fn pause(first: i64, tries: u32) -> i64 {
+pub(super) fn pause(first: i64, tries: u32) -> i64 {
     first.saturating_mul(1_i64 << tries.saturating_sub(1).min(6))
 }
 
@@ -92,14 +92,16 @@ impl Merging<'_> {
             }
         }
         let (repo, cfg) = (self.ctx.repo_name, self.ctx.cfg);
-        let conflicts = self
-            .worktrees
-            .conflicts_with_integration(repo, cfg, &self.pr.head_sha)
-            .unwrap_or_else(|err| {
-                self.say(entry, report, &format!("conflict check failed: {err:#}"));
-                false
-            });
+        let conflicts = self.worktrees.conflicts_with_integration(repo, cfg, &self.pr.head_sha);
+        let clean = matches!(conflicts, Ok(false));
+        let conflicts = conflicts.unwrap_or_else(|err| {
+            self.say(entry, report, &format!("conflict check failed: {err:#}"));
+            false
+        });
         if retry.tries >= MERGE_TRIES && (!conflicts || retry.update_error.is_some()) {
+            if clean && self.retry_by_rule(entry, expected, &retry, report)? {
+                return Ok(Gate::Go);
+            }
             self.ask(entry, expected, &retry, report, opened_asks)?;
             return Ok(Gate::Wait);
         }
@@ -130,7 +132,14 @@ impl Merging<'_> {
         expected: &ExpectedPrState,
         err: &anyhow::Error,
         report: &mut DriveReport,
+        opened_asks: &mut Vec<AskRecord>,
     ) -> Result<bool> {
+        let empty = err.downcast_ref::<MergeRefused>().is_some_and(|r| r.empty);
+        if empty && self.all_published(entry).is_ok() {
+            let left = self.nothing_left().ok().flatten();
+            self.ask_empty(entry, expected, left, report, opened_asks)?;
+            return Ok(true);
+        }
         let (reason, unconfirmed, refresh) = if let Some(deferred) = err.downcast_ref::<MergeDeferred>() {
             (&deferred.0, true, false)
         } else if let Some(refused) = err.downcast_ref::<MergeRefused>() {
@@ -150,6 +159,7 @@ impl Merging<'_> {
             unconfirmed,
             refresh: refresh && tries < MERGE_TRIES,
             update_error: before.and_then(|r| r.update_error),
+            fix: false,
         };
         let data = json!({"pr": retry.pr, "head_sha": retry.head, "reason": retry.reason, "try": tries,
             "retry_at": retry.retry_at});
@@ -161,6 +171,14 @@ impl Merging<'_> {
         entry.workflow.merge_retry = Some(retry);
         self.record(entry, expected, &data, &reason, report)?;
         Ok(true)
+    }
+
+    pub(super) fn note_failure(&self, issue: u64, error: &str) -> Result<()> {
+        let data = json!({"pr": self.pr.number, "head_sha": self.pr.head_sha, "error": error});
+        self.ctx
+            .store
+            .with(|s| s.append_event(self.ctx.repo_name, Some(issue), "merge-failed", self.actor, &data))?;
+        Ok(())
     }
 
     pub(super) fn law_refused(
@@ -202,7 +220,7 @@ impl Merging<'_> {
         Ok(())
     }
 
-    fn wait(&self, entry: &mut QueueEntry, expected: &ExpectedPrState, note: &str) -> Result<()> {
+    pub(super) fn wait(&self, entry: &mut QueueEntry, expected: &ExpectedPrState, note: &str) -> Result<()> {
         if entry.waiting.as_deref() != Some(note) {
             entry.waiting = Some(note.to_string());
             entry.updated_at = Store::now_ts();
@@ -211,11 +229,33 @@ impl Merging<'_> {
         Ok(())
     }
 
-    fn say(&self, entry: &QueueEntry, report: &mut DriveReport, what: &str) {
+    pub(super) fn say(&self, entry: &QueueEntry, report: &mut DriveReport, what: &str) {
         report.actions.push(format!(
             "{}#{}: PR #{} {what}",
             self.ctx.repo_name, entry.issue, self.pr.number
         ));
+    }
+
+    fn retry_by_rule(
+        &self,
+        entry: &mut QueueEntry,
+        expected: &ExpectedPrState,
+        retry: &MergeRetry,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
+        let offered = [RETRY_STUCK_MERGE_OPTION.to_string()];
+        let Some(rule) = self.ctx.cfg.auto_answer(MERGE_ASK_KIND, &offered) else {
+            return Ok(false);
+        };
+        let evidence = json!({"head_sha": retry.head, "checks": "pass", "review": "pass", "conflicts": false,
+            "tries": retry.tries, "reason": retry.note()});
+        let mut answered = entry.clone();
+        answered.workflow.merge_retry = Some(MergeRetry {
+            tries: MERGE_TRIES - 1,
+            ..retry.clone()
+        });
+        self.ctx
+            .answer_by_rule(rule, (entry, answered), expected, &evidence, self.actor, report)
     }
 
     fn ask(

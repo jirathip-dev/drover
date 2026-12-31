@@ -1,7 +1,6 @@
 use super::{
-    call_until, collect, feed_stdin, is_timeout, pipe::read_while, run_capture, run_group, run_group_stdout,
-    run_last_lines, run_until, run_with_stdin, running::Unsettled, spawn_and_wait, Clock, Limit, Stderr, Stopped,
-    Until, WAITING_ENV,
+    call_until, collect, is_timeout, pipe::read_while, run_capture, run_group, run_group_stdout, run_last_lines,
+    run_until, run_with_stdin, running::Unsettled, spawn_and_wait, Clock, Limit, Stderr, Stopped, Until, WAITING_ENV,
 };
 use crate::lockfile::{self, Mode};
 use anyhow::{anyhow, Context, Result};
@@ -52,6 +51,7 @@ fn unended(tag: &str, then: &str) -> Result<()> {
         group: true,
         grace: false,
         stop: Some(&|| then != "exit" && dir.join("away").exists()),
+        leave: None,
     };
     let mut cmd = Command::new("sh");
     cmd.args(["-c", &format!("{UNENDED}; {then}")]).current_dir(&dir);
@@ -178,22 +178,6 @@ fn run_last_lines_keeps_only_whole_lines_at_the_end_of_stderr() -> Result<()> {
 }
 
 #[test]
-fn feed_stdin_writes_input_and_discards_output() -> Result<()> {
-    let dir = scratch("feed")?;
-    let sink = dir.join("got");
-    let script = format!(
-        "cat > {}; head -c 4000000 /dev/zero; head -c 4000000 /dev/zero >&2",
-        sink.display()
-    );
-    let (status, written) = feed_stdin(Command::new("sh").args(["-c", &script]), b"payload")?;
-    written?;
-    assert!(status.success());
-    assert_eq!(std::fs::read_to_string(&sink)?, "payload");
-    drop(std::fs::remove_dir_all(&dir));
-    Ok(())
-}
-
-#[test]
 fn a_stop_and_a_time_limit_let_every_process_of_the_group_clean_up_first() -> Result<()> {
     cleans_up_first("stop", Duration::MAX, Path::exists)?;
     let err = cleans_up_first("limit", Duration::from_secs(2), |_| false)?;
@@ -308,6 +292,7 @@ fn output_held_open_past_the_limit_is_an_error() {
         group: true,
         grace: false,
         stop: None,
+        leave: None,
     };
     let late = collect(&pipe, until.limit.run, &until);
     assert!(late.is_err_and(|e| e.to_string() == "output not closed within 0s"));

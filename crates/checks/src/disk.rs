@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::db::StoreAccess;
 use crate::disk::usage::DiskUsage;
 use crate::model::{IssueStage, LaneInfo};
+use crate::worktree::hold::is_live_cwd;
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
@@ -11,12 +12,15 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 mod activity;
+mod elsewhere;
 pub mod evict;
 mod locks;
 pub mod merged;
+pub mod old_copies;
 mod outputs;
 pub mod recheck;
 pub mod report;
+pub mod scratch;
 mod targets;
 pub mod usage;
 pub use locks::checkout_locks;
@@ -70,14 +74,39 @@ pub fn lane_paths<'a>(root: &Path, lanes: impl Iterator<Item = &'a LaneInfo>) ->
     paths
 }
 
+/// The folders that are in use, and the checkouts whose check runs on another machine.
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    pub here: Vec<PathBuf>,
+    pub elsewhere: Vec<PathBuf>,
+}
+
+impl Live {
+    pub fn all(mut self) -> Vec<PathBuf> {
+        self.here.append(&mut self.elsewhere);
+        self.here
+    }
+}
+
+impl From<Vec<PathBuf>> for Live {
+    fn from(here: Vec<PathBuf>) -> Self {
+        Self {
+            here,
+            ..Self::default()
+        }
+    }
+}
+
 pub struct Inventory {
     pub active: HashSet<(String, u64)>,
     pub protected: Vec<PathBuf>,
+    elsewhere: Vec<PathBuf>,
     merged: HashMap<PathBuf, Option<String>>,
 }
 
 impl Inventory {
-    pub fn load(cfg: &Config, store: StoreAccess<'_>, mut protected: Vec<PathBuf>) -> Result<Self> {
+    pub fn load(cfg: &Config, store: StoreAccess<'_>, live: impl Into<Live>) -> Result<Self> {
+        let mut live = live.into();
         let mut active = HashSet::new();
         let mut merged = HashMap::new();
         for row in store.with(|s| s.queue_list(None, true))? {
@@ -85,21 +114,27 @@ impl Inventory {
             if !row.stage.is_terminal() {
                 active.insert((row.repo, row.issue));
                 if row.lane.is_some() {
-                    protected.push(owner);
+                    live.here.push(owner);
                 }
             } else if row.stage == IssueStage::Merged {
                 merged.insert(owner, row.head_sha);
             }
         }
+        live.elsewhere.retain(|wt| {
+            let name = wt.file_name().unwrap_or_default().to_string_lossy();
+            let base = wt.with_file_name(format!("{name}-ratchet-base"));
+            !is_live_cwd(&live.here, wt) && !is_live_cwd(&live.here, &base)
+        });
         Ok(Self {
             active,
-            protected,
+            elsewhere: live.elsewhere.clone(),
+            protected: live.all(),
             merged,
         })
     }
 
     pub fn in_use(&self, wt: &Path, name: &str) -> bool {
-        if crate::worktree::hold::is_live_cwd(&self.protected, wt) {
+        if is_live_cwd(&self.protected, wt) {
             return true;
         }
         let Some(issue) = issue_number(name) else { return false };
@@ -108,7 +143,7 @@ impl Inventory {
         } else {
             format!("issue-{issue}-ratchet-base")
         };
-        crate::worktree::hold::is_live_cwd(&self.protected, &wt.with_file_name(sibling))
+        is_live_cwd(&self.protected, &wt.with_file_name(sibling))
     }
 
     pub fn hold(&self, bare: &Path, wt: &Path) -> Option<String> {
@@ -155,12 +190,13 @@ pub struct Pressure {
     pub wait: Option<String>,
 }
 
-pub fn maintain(
+pub fn maintain<L: Into<Live>>(
     cfg: &Config,
     store: StoreAccess<'_>,
     actor: &str,
-    lanes: impl FnOnce() -> Option<Vec<PathBuf>>,
+    lanes: impl FnOnce() -> Option<L>,
 ) -> Pressure {
+    let lanes = || lanes().map(|live| live.into().all());
     maintain_with(cfg, store, actor, lanes, || {
         crate::disk::usage::disk_usage(&cfg.work_dir)
     })
@@ -333,7 +369,7 @@ fn candidates(cfg: &Config, inventory: &Inventory, kind: &str, env: Env<'_>) -> 
             continue;
         }
         let Ok(entries) = fs::read_dir(dir) else { continue };
-        let repo_env = config.lane_env();
+        let repo_env = &config.env;
         for entry in entries.flatten() {
             let wt = entry.path();
             let Ok(name) = entry.file_name().into_string() else {

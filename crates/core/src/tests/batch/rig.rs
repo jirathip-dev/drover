@@ -5,7 +5,7 @@ use crate::drive::{GitWorktreeManager, WorktreeManager};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::model::{
-    CheckState, EventRecord, HostIssue, HostPr, IssueStage, PendingMerge, QueueEntry, StageVerdict, WorkflowState,
+    CheckState, EventRecord, HostPr, IssueStage, PendingMerge, QueueEntry, StageVerdict, WorkflowState,
 };
 use crate::needs::LANE_BODY as LANE_PR_BODY;
 use crate::records::batch::Batch;
@@ -78,6 +78,16 @@ impl GitHost {
         pr
     }
 
+    pub(super) fn land_open_batch(&self) -> Result<()> {
+        let open = self.list_prs(true)?;
+        let pr = open.into_iter().find(|p| p.head_branch.starts_with("drover/batch-"));
+        let mut pr = pr.ok_or_else(|| anyhow!("no open batch PR"))?;
+        self.merge_in_git(&pr.head_sha, &pr.base_branch)?;
+        pr.state = "merged".into();
+        self.fake.with_state(|s| s.prs.insert(pr.number, pr))?;
+        Ok(())
+    }
+
     fn merge_in_git(&self, head: &str, base: &str) -> Result<()> {
         let branch = format!("refs/heads/{base}");
         let tip = git(&self.origin, &["rev-parse", &branch])?;
@@ -95,26 +105,15 @@ impl RepoHost for GitHost {
     fn provider_name(&self) -> &'static str {
         "fake"
     }
-    fn list_issues(&self, open_only: bool) -> Result<Vec<HostIssue>> {
-        self.fake.list_issues(open_only)
-    }
-    fn get_issue(&self, number: u64) -> Result<HostIssue> {
-        self.fake.get_issue(number)
-    }
-    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<HostIssue> {
-        self.fake.create_issue(title, body, labels)
-    }
+    crate::host::fake::host_calls!(self.fake:
+        list_issues get_issue create_issue edit_issue_body add_labels mark_pr_ready pr_diff pr_changed_files
+        pr_checks pr_check_runs
+    );
     fn comment_issue(&self, number: u64, body: &str) -> Result<()> {
         self.crash.around(|| self.fake.comment_issue(number, body))
     }
-    fn edit_issue_body(&self, number: u64, body: &str) -> Result<()> {
-        self.fake.edit_issue_body(number, body)
-    }
     fn close_issue(&self, number: u64) -> Result<()> {
         self.crash.around(|| self.fake.close_issue(number))
-    }
-    fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
-        self.fake.add_labels(number, labels)
     }
     fn list_prs(&self, open_only: bool) -> Result<Vec<HostPr>> {
         Ok(self
@@ -134,23 +133,8 @@ impl RepoHost for GitHost {
     fn edit_pr(&self, pr_number: u64, title: Option<&str>, body: Option<&str>) -> Result<()> {
         self.crash.around(|| self.fake.edit_pr(pr_number, title, body))
     }
-    fn mark_pr_ready(&self, pr_number: u64) -> Result<()> {
-        self.fake.mark_pr_ready(pr_number)
-    }
     fn close_pr(&self, pr_number: u64) -> Result<bool> {
         self.crash.around(|| self.fake.close_pr(pr_number))
-    }
-    fn pr_diff(&self, number: u64) -> Result<String> {
-        self.fake.pr_diff(number)
-    }
-    fn pr_changed_files(&self, number: u64) -> Result<Vec<String>> {
-        self.fake.pr_changed_files(number)
-    }
-    fn pr_checks(&self, pr: &HostPr) -> Result<CheckState> {
-        self.fake.pr_checks(pr)
-    }
-    fn pr_check_runs(&self, pr: &HostPr) -> Result<Vec<crate::model::CheckRunInfo>> {
-        self.fake.pr_check_runs(pr)
     }
     fn post_commit_status(&self, sha: &str, state: &str, context: &str, description: &str) -> Result<()> {
         self.crash

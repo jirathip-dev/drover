@@ -1,4 +1,4 @@
-mod capacity;
+pub mod capacity;
 pub mod intake;
 pub mod nightly;
 
@@ -17,6 +17,7 @@ use std::process::Command;
 use std::time::Duration;
 
 const RUNS_PER_READ: &str = "30";
+const RUN_FIELDS: &str = "databaseId,attempt,workflowName,event,status,conclusion,headSha,url,updatedAt";
 const RED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
 const NO_VERDICT: [&str; 2] = ["cancelled", "skipped"];
 const STATE_KINDS: [&str; 7] = [
@@ -55,7 +56,8 @@ impl GhRunner for GhCli {
 
 fn gh_with_timeout(args: &[String], timeout: Duration) -> Result<String> {
     let what = format!("gh {}", args.first().map_or("", String::as_str));
-    crate::process::run_ok(Command::new("gh").args(args), timeout, &what)
+    let mut gh = Command::new("gh");
+    crate::process::run_ok(gh.args(args).env("GH_HOST", "github.com"), timeout, &what)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,12 +171,10 @@ fn watched_branches(rcfg: &RepoConfig, m: &MirrorConfig, kind: &str) -> Vec<Watc
 }
 
 fn read_runs(gh: &dyn GhRunner, slug: &str, branch: &str, filter: &[&str]) -> Result<Vec<GhRun>> {
-    let mut args = strs(&["run", "list", "-R", slug, "--branch", branch, "--limit", RUNS_PER_READ]);
+    let repo = format!("github.com/{slug}");
+    let mut args = strs(&["run", "list", "-R", &repo, "--branch", branch, "--limit", RUNS_PER_READ]);
     args.extend(strs(filter));
-    args.extend(strs(&[
-        "--json",
-        "databaseId,attempt,workflowName,event,status,conclusion,headSha,url,updatedAt",
-    ]));
+    args.extend(strs(&["--json", RUN_FIELDS]));
     let raw = gh.gh(&args)?;
     serde_json::from_str(&raw).with_context(|| format!("parsing `gh run list` for {slug}@{branch}"))
 }
@@ -204,7 +204,7 @@ fn has_workflow(gh: &dyn GhRunner, slug: &str, wf: &str) -> Result<bool> {
         "workflow",
         "list",
         "-R",
-        slug,
+        &format!("github.com/{slug}"),
         "--all",
         "--limit",
         "1000",
@@ -868,7 +868,7 @@ pub fn watch_mirrors(
         !rcfg.mirror.is_empty() && (!rcfg.paused || repo.is_some())
     })?;
     let mut reports = Vec::new();
-    for name in targets {
+    for name in targets.into_iter().take_while(|_| !svc.stopping()) {
         let rcfg = cfg_all.repo(&name)?;
         let events = svc.with_store_ro(|s| s.events_of_kinds(&name, &STATE_KINDS))??;
         let mut pass = Pass {

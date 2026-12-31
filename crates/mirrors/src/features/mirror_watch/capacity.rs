@@ -1,4 +1,4 @@
-use super::{GhRun, GhRunner};
+use super::{strs, GhRun, GhRunner};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -38,13 +38,13 @@ struct Annotation {
     message: String,
 }
 
-fn read<T: DeserializeOwned>(gh: &dyn GhRunner, path: String) -> Option<T> {
-    serde_json::from_str(&gh.gh(&["api".into(), path]).ok()?).ok()
+fn read<T: DeserializeOwned>(gh: &dyn GhRunner, path: &str) -> Option<T> {
+    serde_json::from_str(&gh.gh(&strs(&["api", "--hostname", "github.com", path])).ok()?).ok()
 }
 
 fn acquisition_error(gh: &dyn GhRunner, slug: &str, job: &Job) -> Option<bool> {
     let path = format!("repos/{slug}/check-runs/{}", job.id);
-    let check: serde_json::Value = read(gh, path.clone())?;
+    let check: serde_json::Value = read(gh, &path)?;
     if check.get("id")?.as_u64()? != job.id
         || check.get("head_sha")?.as_str()? != job.head_sha
         || check.get("status")? != "completed"
@@ -54,7 +54,7 @@ fn acquisition_error(gh: &dyn GhRunner, slug: &str, job: &Job) -> Option<bool> {
         return None;
     }
     let count = usize::try_from(check.pointer("/output/annotations_count")?.as_u64()?).ok()?;
-    let notes: Vec<Annotation> = read(gh, format!("{path}/annotations?per_page=100"))?;
+    let notes: Vec<Annotation> = read(gh, &format!("{path}/annotations?per_page=100"))?;
     let mut found = false;
     for note in &notes {
         match note.level.as_str() {
@@ -67,19 +67,16 @@ fn acquisition_error(gh: &dyn GhRunner, slug: &str, job: &Job) -> Option<bool> {
 }
 
 pub(super) fn confirmed(gh: &dyn GhRunner, slug: &str, run: &GhRun) -> bool {
-    if run.conclusion != "failure"
-        || run.database_id == 0
-        || run.attempt == 0
-        || run.head_sha.len() != 40
-        || !run.head_sha.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    run.conclusion == "failure" && only_lacked_machines(gh, slug, run.database_id, run.attempt, &run.head_sha)
+}
+
+/// Whether every job of this run attempt passed or was skipped, except hosted jobs that GitHub had no machine for.
+pub fn only_lacked_machines(gh: &dyn GhRunner, slug: &str, run_id: u64, attempt: u64, head_sha: &str) -> bool {
+    if run_id == 0 || attempt == 0 || head_sha.len() != 40 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    let path = format!(
-        "repos/{slug}/actions/runs/{}/attempts/{}/jobs?per_page=100",
-        run.database_id, run.attempt
-    );
-    let Some(page) = read::<Jobs>(gh, path) else {
+    let path = format!("repos/{slug}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100");
+    let Some(page) = read::<Jobs>(gh, &path) else {
         return false;
     };
     if page.total_count != page.jobs.len() || page.total_count > 100 {
@@ -90,9 +87,9 @@ pub(super) fn confirmed(gh: &dyn GhRunner, slug: &str, run: &GhRun) -> bool {
     for job in &page.jobs {
         if job.id == 0
             || !ids.insert(job.id)
-            || job.run_id != run.database_id
-            || job.run_attempt != run.attempt
-            || job.head_sha != run.head_sha
+            || job.run_id != run_id
+            || job.run_attempt != attempt
+            || job.head_sha != head_sha
             || job.status != "completed"
         {
             return false;
