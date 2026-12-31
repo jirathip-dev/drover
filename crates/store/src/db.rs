@@ -5,6 +5,7 @@ mod auto_answer;
 mod batch;
 mod bundle;
 mod cloud;
+pub mod cloud_runs;
 mod conflict;
 mod drive_wait;
 mod held;
@@ -199,7 +200,7 @@ pub struct JobHistory {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
     is_memory: bool,
 }
 
@@ -321,7 +322,7 @@ impl Store {
         }
         let first = [SCHEMA, apns::SCHEMA, ask_images::SCHEMA, batch::SCHEMA];
         let more = [bundle::SCHEMA, held::SCHEMA, needs_you::SCHEMA, pets::SCHEMA];
-        for schema in first.iter().chain(&more).chain(&[unused::SCHEMA]) {
+        for schema in first.iter().chain(&more).chain(&[cloud_runs::SCHEMA, unused::SCHEMA]) {
             conn.execute_batch(schema)?;
         }
         if !is_memory {
@@ -441,7 +442,7 @@ impl Store {
                  WHERE e.repo = ?1 AND e.issue = ?2 AND e.kind = 'ask-answered'
                  AND EXISTS (SELECT 1 FROM json_each(a.options) WHERE value = ?3)
                  AND e.seq > (SELECT COALESCE(MAX(seq), 0) FROM events WHERE repo = ?1 AND issue = ?2
-                              AND kind IN ('spawn-impl', 'spawn-fix', 'lane-ended', 'queued', 'dequeued')))",
+                              AND kind IN ('spawn-impl', 'spawn-fix', 'cloud-fix-started', 'lane-ended', 'queued', 'dequeued')))",
             params![repo, i64::try_from(issue)?, RETRY_MERGE_OPTION],
             |r| r.get(0),
         )?)
@@ -640,7 +641,7 @@ impl Store {
         };
         let sql = format!(
             "SELECT ts, data FROM events
-             WHERE (kind LIKE 'spawn-%' OR kind = 'spike-started')
+             WHERE (kind LIKE 'spawn-%' OR kind IN ('spike-started', 'cloud-fix-started'))
                AND json_extract(data, '$.lane') = ?1{repo_clause}
              ORDER BY seq DESC LIMIT 1"
         );
@@ -669,7 +670,7 @@ impl Store {
                     .prepare(
                         "SELECT json_extract(data, '$.branch') FROM events
                          WHERE repo = ?1 AND issue = ?2
-                           AND (kind LIKE 'spawn-%' OR kind = 'spike-started')
+                           AND (kind LIKE 'spawn-%' OR kind IN ('spike-started', 'cloud-fix-started'))
                            AND json_extract(data, '$.branch') IS NOT NULL
                          ORDER BY seq DESC LIMIT 1",
                     )?
@@ -1124,6 +1125,7 @@ impl Store {
     }
 
     fn ensure_pr_untracked_by_others(&self, repo: &str, issue: u64, pr: &HostPr) -> Result<()> {
+        self.ensure_no_cloud_fix_has(repo, issue, pr)?;
         if let Some(other_issue) =
             self.find_other_pr_owner(repo, issue, Some(pr.number), Some(pr.head_branch.as_str()))?
         {
@@ -1341,11 +1343,7 @@ impl Store {
              ORDER BY position ASC, issue ASC",
         )?;
         let rows = stmt.query_map(params![repo, follow_through_waiting], parse_queue_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn queue_done_issue_numbers(&self, repo: &str, follow_through_waiting: &str) -> Result<HashSet<u64>> {
@@ -1409,6 +1407,7 @@ impl Store {
 
     pub fn queue_stop_lane(&self, lane: &str, actor: &str) -> Result<Option<StoppedLane>> {
         self.in_immediate_tx(|s| {
+            s.stop_cloud_run(lane)?;
             let Some((repo, issue)) = s.queue_find_by_lane(lane)? else {
                 return Ok(None);
             };
@@ -1444,10 +1443,10 @@ impl Store {
 
     pub fn queue_restore_stopped_lane(&self, lane: &str, stopped: &StoppedLane) -> Result<()> {
         self.in_immediate_tx(|s| {
-            let Some(fresh) = s.queue_get(&stopped.repo, stopped.issue)? else {
+            let Some(fresh) = s.queue_get(&stopped.repo, stopped.issue)?.filter(|e| e.lane.is_none()) else {
                 return Ok(());
             };
-            if fresh.lane.is_some() || (stopped.parked && fresh.stage != IssueStage::Parked) {
+            if s.cloud_fix_is_over(lane)? || (stopped.parked && fresh.stage != IssueStage::Parked) {
                 return Ok(());
             }
             let issue_i64 = i64::try_from(stopped.issue).unwrap_or(0);
@@ -1737,7 +1736,7 @@ impl Store {
             {
                 return Ok(None);
             }
-            if s.has_open_ask(repo, issue)? {
+            if s.has_open_ask(repo, issue)? || s.cloud_fix_on(&fresh)?.is_some() {
                 return Ok(None);
             }
             if !crate::model::stage::unresolved_blockers(&fresh, done_issues).is_empty() {
@@ -2127,10 +2126,10 @@ impl Store {
 
     pub fn queue_remove_with_event(&self, repo: &str, issue: u64, actor: &str) -> Result<(bool, Option<EventRecord>)> {
         self.in_immediate_tx(|s| {
+            s.may_leave_queue(repo, issue)?;
             s.keep_stopping(repo, issue)?;
             let delete = "DELETE FROM queue_items WHERE repo = ?1 AND issue = ?2";
-            let issue_i64 = i64::try_from(issue).unwrap_or(0);
-            if s.conn.execute(delete, params![repo, issue_i64])? == 0 {
+            if s.conn.execute(delete, params![repo, i64::try_from(issue)?])? == 0 {
                 return Ok((false, None));
             }
             s.bundle_blockers(repo, issue, &[])?;
@@ -2506,6 +2505,8 @@ impl Store {
             && entry.lane.is_none()
             && !matches!(entry.stage, IssueStage::Parked | IssueStage::WaitingAsk);
         let settled = issue_closed && idle && !self.has_open_ask(&entry.repo, entry.issue)?;
+        let leaves = settled.then(|| self.may_leave_queue(&entry.repo, entry.issue));
+        leaves.transpose()?;
         entry.claimed_by = None;
         entry.claimed_until = None;
         entry.waiting = settled.then(|| "issue closed on the host".into());

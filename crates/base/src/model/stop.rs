@@ -99,7 +99,7 @@ mod tests {
             let saved: QueueEntry = serde_json::from_value(serde_json::to_value(&entry)?)?;
             assert_eq!(saved.stopping(), entry.workflow.stopping.as_ref());
         }
-        entry.workflow.lane_started(false);
+        entry.lane_started(false);
         assert_eq!(entry.stopping(), None);
         Ok(())
     }

@@ -20,9 +20,6 @@ fn lane(name: &str, issue: u64, state: &str) -> LaneInfo {
         role: Some("impl".into()),
         state: state.into(),
         cwd: String::new(),
-        exit: None,
-        acp: None,
-        account: None,
         ..LaneInfo::default()
     }
 }
@@ -59,6 +56,8 @@ fn lanes_are_pruned_only_when_dead_and_unneeded() {
         entry(1, IssueStage::Merged, Some("drv-demo-1-impl")),
         entry(2, IssueStage::Fix, Some("drv-demo-2-fix")),
     ];
+    let run = crate::model::cloud::run::lane_of("drv-demo-1-fix", "0123456789abcdef");
+    assert_eq!(lane_prunable(&lane(&run, 1, "exited"), &entries), None, "{run}");
     let merged = lane_prunable(&lane("drv-demo-1-impl", 1, "exited"), &entries);
     assert!(merged.is_some_and(|w| w.contains("merged")));
     assert_eq!(

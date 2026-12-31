@@ -48,7 +48,7 @@ fn fetched(work_dir: &Path, repo_name: &str, cfg: &RepoConfig) -> Result<(PathBu
     Ok((bare, fetch))
 }
 
-fn origin_url(cfg: &RepoConfig) -> Result<String> {
+pub(crate) fn origin_url(cfg: &RepoConfig) -> Result<String> {
     let url = cfg.resolved_clone_url();
     let path = Path::new(&url);
     if path.is_relative() && path.exists() {

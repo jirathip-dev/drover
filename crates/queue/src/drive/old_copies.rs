@@ -1,15 +1,14 @@
 use super::{FlowAction, LaneCtx, WorktreeManager};
 
-fn starts_lane(action: &FlowAction) -> bool {
+fn starts_lane_here(action: &FlowAction, to_cloud: bool) -> bool {
     matches!(
         action,
         FlowAction::SpawnPreImpl { .. }
             | FlowAction::SpawnImpl
             | FlowAction::SpawnReview { .. }
             | FlowAction::SpawnVerify { .. }
-            | FlowAction::SpawnFix { .. }
             | FlowAction::SpawnSpike
-    )
+    ) || matches!(action, FlowAction::SpawnFix { .. } if !to_cloud)
 }
 
 impl LaneCtx<'_> {
@@ -17,10 +16,10 @@ impl LaneCtx<'_> {
         &self,
         worktrees: &dyn WorktreeManager,
         issue: u64,
-        action: &FlowAction,
+        (action, to_cloud): (&FlowAction, bool),
         actor: &str,
     ) {
-        if starts_lane(action) {
+        if starts_lane_here(action, to_cloud) {
             self.clear_old_copies(worktrees, issue, actor);
         }
     }

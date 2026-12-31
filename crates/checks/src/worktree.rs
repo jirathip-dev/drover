@@ -20,10 +20,11 @@ use crate::model::is_forbidden_head_branch;
 use crate::process::running::{Running, Unsettled, RECORD};
 use crate::process::{login_shell, Stopped, LOGIN};
 use anyhow::{ensure, Context, Result};
+pub(crate) use bare::origin_url;
 pub use bare::{ensure_bare, BaseMissing, FETCH_BRANCHES};
 pub use bounds::Bounds;
-pub(crate) use checkout::checked_out_head;
-pub use checkout::{edited_files, is_dirty, merge_parent, Checkout};
+pub(crate) use checkout::{checked_out_head, dirty, pending};
+pub use checkout::{edited_files, is_dirty, merge_parent, pending_operation, Checkout};
 pub use gate_abort::judge;
 pub use kept::{output_tail, Keep};
 use landed::merge_tree;
@@ -319,7 +320,7 @@ pub(crate) fn ensure_job_worktree(
     Ok(WorktreePaths { bare, worktree: wt })
 }
 
-fn configure_lane_hygiene(bare: &Path, wt: &Path) {
+pub(crate) fn configure_lane_hygiene(bare: &Path, wt: &Path) {
     let claude_dir = wt.join(".claude");
     let settings_path = claude_dir.join("settings.local.json");
     if crate::git_push::is_plain_inside(wt, &settings_path) && std::fs::create_dir_all(&claude_dir).is_ok() {
@@ -380,34 +381,6 @@ fn untracked_files(cfg: &RepoConfig, cwd: &Path) -> Result<String> {
 }
 
 const INDEX_LOCK: &str = "index.lock";
-const PENDING_OPERATIONS: [&str; 7] = [
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "rebase-apply",
-    "rebase-merge",
-    "sequencer",
-    "BISECT_START",
-    INDEX_LOCK,
-];
-
-pub fn pending_operation(cfg: &RepoConfig, cwd: &Path) -> Result<Option<&'static str>> {
-    let mut args = vec!["rev-parse"];
-    for marker in PENDING_OPERATIONS {
-        args.extend(["--git-path", marker]);
-    }
-    let paths = git_with_auth(cfg, &args, Some(cwd))?;
-    let paths: Vec<&str> = paths.lines().collect();
-    ensure!(
-        paths.len() == PENDING_OPERATIONS.len(),
-        "cannot resolve Git operation markers"
-    );
-    for (marker, path) in PENDING_OPERATIONS.into_iter().zip(paths) {
-        if cwd.join(path).try_exists()? {
-            return Ok(Some(marker));
-        }
-    }
-    Ok(None)
-}
 
 pub fn unpushed_commits(cfg: &RepoConfig, cwd: &Path, branch: &str) -> Result<bool> {
     let name = format!("refs/heads/{branch}");

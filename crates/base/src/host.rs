@@ -16,8 +16,8 @@ pub use drover_hosts::model::{
     HostComment, HostConfig, HostIssue, HostPr, ImportSummary, MergeDeferred, MergeRefused, PendingMerge,
 };
 pub use drover_hosts::{
-    civil_date, collect_pages, days_from_civil, format_utc_timestamp, invalidate_shared_cache, is_temporary,
-    may_have_arrived, parse_rfc3339, parse_timestamp, prefetch_open_prs, RepoHost,
+    civil_date, collect_pages, days_from_civil, format_utc_timestamp, invalidate_shared_cache, is_refused,
+    is_temporary, may_have_arrived, parse_rfc3339, parse_timestamp, prefetch_open_prs, RepoHost,
 };
 pub use public::without_private_names;
 

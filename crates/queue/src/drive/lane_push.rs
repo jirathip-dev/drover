@@ -70,7 +70,7 @@ impl LanePush<'_> {
         self.ctx.cfg.drover_pushes() || entry.workflow.cloud_lane
     }
 
-    fn say(&self, entry: &QueueEntry, report: &mut DriveReport, what: &str) {
+    pub(super) fn say(&self, entry: &QueueEntry, report: &mut DriveReport, what: &str) {
         let line = format!("{}#{}: {what}", self.ctx.repo_name, entry.issue);
         report.actions.push(line);
     }
@@ -207,7 +207,26 @@ impl LanePush<'_> {
             }
             None => return Ok(false),
         };
-        let summary = scan.summary();
+        self.ask_about_leak(
+            entry,
+            Some(lane_name),
+            (&branch, has_pr),
+            (scan.summary(), published),
+            report,
+            opened_asks,
+        )?;
+        Ok(true)
+    }
+
+    pub(super) fn ask_about_leak(
+        &self,
+        entry: &mut QueueEntry,
+        ended: Option<&str>,
+        (branch, has_pr): (&str, bool),
+        (summary, published): (String, bool),
+        report: &mut DriveReport,
+        opened_asks: &mut Vec<AskRecord>,
+    ) -> Result<()> {
         entry.workflow.notes.insert(LEAK_NOTE.into(), summary.clone());
         let what = if published {
             format!("commits of `{branch}` that are already on the host did not pass the leak scan, so replace any real secret now. It found: {summary}")
@@ -223,20 +242,27 @@ impl LanePush<'_> {
             images: &[],
             waiting: Some("blocked by leak scan before push"),
         });
-        let ended = json!({ "lane": lane_name, "stage": entry.stage.as_str(), "has_open_pr": has_pr });
+        let stage = entry.stage.as_str();
+        let ended_as = |lane| {
+            (
+                "lane-ended",
+                json!({ "lane": lane, "stage": stage, "has_open_pr": has_pr }),
+            )
+        };
         let blocked = json!({ "branch": branch, "findings": summary, "published": published });
-        let events = [("lane-ended", ended), ("leak-scan-blocked", blocked)];
+        let blocked = ("leak-scan-blocked", blocked);
+        let events: Vec<_> = ended.map(ended_as).into_iter().chain([blocked]).collect();
         let saved = self
             .ctx
             .store
-            .with(|s| s.queue_save_drive_with_ask(entry, pending, Some(lane_name), &events, self.actor))?;
+            .with(|s| s.queue_save_drive_with_ask(entry, pending, ended, &events, self.actor))?;
         opened_asks.extend(saved.filter(|(_, created)| *created).map(|(ask, _)| ask));
         self.say(
             entry,
             report,
             &format!("blocked push of `{branch}` (leak scan: {summary})"),
         );
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn harvest_missing(

@@ -160,10 +160,11 @@ fn parse_hunk(header: &str) -> Option<(usize, usize, usize)> {
     Some((parents, first.parse().ok()?, count.parse().ok()?))
 }
 
-fn scan_patches(repo_dir: &Path, revs: &[&str], names: &Names) -> Result<ScanReport> {
+fn scan_patches(repo_dir: &Path, at: &[&str], revs: &[&str], names: &Names) -> Result<ScanReport> {
     let mut child = real_git()
         .env("LC_ALL", "C")
         .current_dir(repo_dir)
+        .args(at)
         .args(["-c", "core.quotePath=false", "-c", "log.showRoot=true"])
         .args([
             "-c",
@@ -207,10 +208,9 @@ fn scan_patches(repo_dir: &Path, revs: &[&str], names: &Names) -> Result<ScanRep
     Ok(scan.report)
 }
 
-fn scan_authors(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
-    let mut args = vec!["log", "--no-show-signature", "--format=%an <%ae>%x00%cn <%ce>"];
-    args.extend(revs);
-    args.push("--");
+fn scan_authors(repo_dir: &Path, at: &[&str], revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
+    let show = ["log", "--no-show-signature", "--format=%an <%ae>%x00%cn <%ce>"];
+    let args = [at, &show, revs, &["--"]].concat();
     let people = run_git(repo_dir, &args)?;
     let commits = || people.lines().filter_map(|line| line.split_once('\0'));
     let mut report = scan_identities("commit-author", commits().map(|(author, _)| author), private_names);
@@ -221,16 +221,23 @@ fn scan_authors(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Res
 
 /// Scan the message, author, committer, added lines and file names of every commit `revs` selects (e.g. `HEAD --not --remotes=origin`), so a secret that a later commit removes is still found.
 pub fn scan_commits(repo_dir: &Path, revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
-    let mut args = vec!["log", "--no-show-signature", "--format=%H%n%B"];
-    args.extend(revs);
-    args.push("--");
+    scan_at(repo_dir, &[], revs, private_names)
+}
+
+/// `scan_commits` in the bare repository `git_dir`. It is named to Git, which may be set to use no bare repository that it only finds (`safe.bareRepository`).
+pub fn scan_bare_commits(git_dir: &Path, revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
+    scan_at(git_dir, &["--git-dir=."], revs, private_names)
+}
+
+fn scan_at(repo_dir: &Path, at: &[&str], revs: &[&str], private_names: &[String]) -> Result<ScanReport> {
+    let args = [at, &["log", "--no-show-signature", "--format=%H%n%B"], revs, &["--"]].concat();
     let messages = run_git(repo_dir, &args)?;
     let names = Names::new(private_names);
     let mut report = ScanReport {
         findings: scan_text("commit-message", &messages, &names),
     };
-    report.extend(scan_authors(repo_dir, revs, private_names)?);
-    report.extend(scan_patches(repo_dir, revs, &names)?);
+    report.extend(scan_authors(repo_dir, at, revs, private_names)?);
+    report.extend(scan_patches(repo_dir, at, revs, &names)?);
     Ok(report)
 }
 

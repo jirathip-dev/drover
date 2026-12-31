@@ -95,7 +95,7 @@ pub(super) fn on_cloud(t: &TerminalInfo) -> bool {
     t.cloud.as_ref().is_some_and(|c| c.place == CloudPlace::Cloud)
 }
 
-fn told(term: &TerminalInfo) -> Option<&str> {
+pub(super) fn told(term: &TerminalInfo) -> Option<&str> {
     let note = term.reported.as_ref()?.note.as_deref()?;
     let starts = TOLD.iter().flat_map(|mark| note.match_indices(mark));
     let own = starts.filter(|(at, _)| note.get(..*at).is_some_and(|b| b.is_empty() || b.ends_with("; ")));

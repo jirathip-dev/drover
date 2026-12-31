@@ -24,6 +24,9 @@ impl Rebase<'_> {
     ) -> Result<Option<String>> {
         let (cfg, pr, actor) = (ctx.cfg, self.pr, self.actor);
         let (branch, head) = (&pr.head_branch, &pr.head_sha);
+        if ctx.waits_for_other_lane(entry, pr.number, branch)? {
+            return Ok(None);
+        }
         let spec = CheckoutSpec {
             pr_number: pr.number,
             head_sha: head,
@@ -34,13 +37,14 @@ impl Rebase<'_> {
         let ready = prepare_verified_checkout(ctx, self.worktrees, entry, expected, branch, &spec, actor, report)?;
         let Some(cwd) = ready else { return Ok(None) };
         let prompt = format!(
-            "Rebase PR #{} for {}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {}\n{}{}\n{}",
+            "Rebase PR #{} for {}#{} onto `origin/{}` and resolve merge conflicts.\nMerge error: {}\n{}{}{}\n{}",
             pr.number,
             ctx.repo_name,
             entry.issue,
             cfg.integration,
             self.error,
             lane_push::leak_section(entry, cfg),
+            ctx.cloud_left(pr.number)?,
             ctx.conventions("fix", &cwd),
             fix_check::handoff(cfg, entry, pr.number, branch, &cwd),
         );

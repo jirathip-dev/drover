@@ -203,6 +203,15 @@ mod tests {
         ## For humans\nx\n";
 
     #[test]
+    fn a_fix_on_a_cloud_machine_starts_an_idea_like_any_other_lane() -> anyhow::Result<()> {
+        let store = crate::db::Store::open_memory()?;
+        store.append_event("demo", Some(9), "cloud-fix-started", "t", &serde_json::json!({}))?;
+        let started = |issue| crate::ratchet::store::started(&store, "demo", issue);
+        assert!(started(9)? && !started(8)?);
+        Ok(())
+    }
+
+    #[test]
     fn the_readme_body_parses_and_reaches_the_goal_with_its_companion() {
         let s = parse(README_BODY);
         assert_eq!(s.idea, Some(3321));

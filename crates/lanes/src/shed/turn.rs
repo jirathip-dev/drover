@@ -33,7 +33,7 @@ pub(crate) fn transcript(events: &[EventKind]) -> Transcript {
     let mut tools = HashSet::new();
     let turns = events.chunk_by(|_, next| !matches!(next, EventKind::Turn { .. }));
     for turn in turns.filter(|turn| turn.iter().any(is_of_turn)) {
-        said.messages.extend(agent_messages(turn, &mut tools));
+        said.messages.extend(agent_messages(turn, &mut tools).0);
         said.unfinished = match why_unfinished(turn) {
             Some(why) => Some(Unfinished {
                 why,
@@ -105,8 +105,12 @@ fn ended_mid_turn(t: &TerminalInfo, reported: &str) -> bool {
     }
 }
 
-fn agent_messages<'a>(turn: &'a [EventKind], tools: &mut HashSet<&'a str>) -> Vec<String> {
-    let mut messages: Vec<String> = Vec::new();
+pub(super) fn final_message(turn: &[EventKind]) -> String {
+    agent_messages(turn, &mut HashSet::new()).1
+}
+
+fn agent_messages<'a>(turn: &'a [EventKind], tools: &mut HashSet<&'a str>) -> (Vec<String>, String) {
+    let (mut messages, mut last): (Vec<String>, String) = Default::default();
     let (mut open, mut said) = (false, false);
     for event in turn {
         match event {
@@ -130,13 +134,15 @@ fn agent_messages<'a>(turn: &'a [EventKind], tools: &mut HashSet<&'a str>) -> Ve
                 if !said {
                     messages.push(text.clone());
                 }
+                let is_last = open || !said;
+                last = messages.last().filter(|_| is_last).cloned().unwrap_or_default();
                 (open, said) = (false, false);
             }
             _ => {}
         }
     }
     messages.retain(|m| !m.trim().is_empty());
-    messages
+    (messages, last)
 }
 
 #[cfg(test)]

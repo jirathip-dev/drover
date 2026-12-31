@@ -2,11 +2,12 @@ use crate::config::Config;
 pub use crate::config::RepoConfig;
 use crate::shed::FakeLaneRunner;
 use crate::worktree::resolve::left_at;
-use crate::worktree::{ensure_issue_worktree, is_dirty, merge_parent, update_branch, UpdateOutcome};
+use crate::worktree::{ensure_bare, ensure_issue_worktree, is_dirty, merge_parent, update_branch, UpdateOutcome};
 use anyhow::{anyhow, Result};
 use drover_base::scratch::ScratchDir;
 use drover_store::test_support::{shared_fixture, test_git_config};
 pub use drover_store::test_support::{test_git as git, test_git_env as git_env};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub mod disk;
@@ -55,6 +56,24 @@ pub fn push_change(seed: &Path, branch: &str, from: &str, file: &str, content: &
     git(seed, &["rev-parse", "HEAD"])
 }
 
+/// Commit `text` as `file`, with everything else that changed in the checkout `at`.
+pub fn commit_in(at: &Path, file: &str, text: &str) -> Result<String> {
+    std::fs::write(at.join(file), text)?;
+    git(at, &["add", "-A"])?;
+    git(at, &["commit", "-q", "-m", file])?;
+    git(at, &["rev-parse", "HEAD"])
+}
+
+/// Make Git run `script` as the hook `name` of `repo`.
+pub fn git_hook(repo: &Path, name: &str, script: &str) -> Result<()> {
+    let hooks = repo.join("hooks");
+    std::fs::create_dir_all(&hooks)?;
+    let hook = hooks.join(name);
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n"))?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    git(repo, &["config", "core.hooksPath", &hooks.to_string_lossy()]).map(drop)
+}
+
 fn build_origin_and_seed(tpl: &Path) -> Result<()> {
     let (origin, seed) = (tpl.join("origin.git"), tpl.join("seed"));
     std::fs::create_dir_all(&seed)?;
@@ -67,29 +86,53 @@ fn build_origin_and_seed(tpl: &Path) -> Result<()> {
     Ok(())
 }
 
+fn config_of(origin: &Path) -> RepoConfig {
+    RepoConfig {
+        clone_url: Some(origin.to_string_lossy().into_owned()),
+        integration: "staging".into(),
+        ..RepoConfig::default()
+    }
+}
+
+fn copied(shared: &Path, tag: &str, configs: &[&str]) -> Result<(ScratchDir, PathBuf, PathBuf, RepoConfig)> {
+    let tmp = ScratchDir::new(&format!("update-{tag}"))?;
+    let (origin, seed, work) = (tmp.join("origin.git"), tmp.join("seed"), tmp.join("work"));
+    for made in ["origin.git", "seed", "work"] {
+        let from = shared.join(made);
+        if from.exists() {
+            copy_dir_all(&from, &tmp.join(made))?;
+        }
+    }
+    let was = shared.join("origin.git").to_string_lossy().into_owned();
+    for config in configs {
+        let at = tmp.join(config);
+        let text = std::fs::read_to_string(&at)?;
+        std::fs::write(&at, text.replace(&was, &origin.to_string_lossy()))?;
+    }
+    let cfg = config_of(&origin);
+    Ok((tmp, seed, work, cfg))
+}
+
 pub fn init_git_fixture(tag: &str) -> Result<(ScratchDir, PathBuf, PathBuf, RepoConfig)> {
     let shared = shared_fixture(
         "origin-and-seed",
         include_str!("test_support.rs"),
         build_origin_and_seed,
     )?;
-    let tpl_origin = shared.join("origin.git");
-    let tmp = ScratchDir::new(&format!("update-{tag}"))?;
-    let (origin, seed, work) = (tmp.join("origin.git"), tmp.join("seed"), tmp.join("work"));
-    copy_dir_all(&tpl_origin, &origin)?;
-    copy_dir_all(&shared.join("seed"), &seed)?;
-    let cfg_path = seed.join(".git/config");
-    let cfg_text = std::fs::read_to_string(&cfg_path)?;
-    std::fs::write(
-        &cfg_path,
-        cfg_text.replace(&tpl_origin.to_string_lossy().into_owned(), &origin.to_string_lossy()),
-    )?;
-    let cfg = RepoConfig {
-        clone_url: Some(origin.to_string_lossy().into_owned()),
-        integration: "staging".into(),
-        ..RepoConfig::default()
-    };
-    Ok((tmp, seed, work, cfg))
+    copied(&shared, tag, &["seed/.git/config"])
+}
+
+/// Like [`init_git_fixture`], with `file` as "base" on `staging`, as "ours" on `issue-1`, and Drover's clone of both.
+pub fn init_pr_fixture(tag: &str) -> Result<(ScratchDir, PathBuf, PathBuf, RepoConfig)> {
+    let recipe = concat!(include_str!("test_support.rs"), include_str!("worktree/bare.rs"));
+    let shared = shared_fixture("pr-and-clone", recipe, |tpl| {
+        build_origin_and_seed(tpl)?;
+        let seed = tpl.join("seed");
+        let base = push_change(&seed, "staging", "", "file", "base")?;
+        push_change(&seed, "issue-1", &base, "file", "ours")?;
+        ensure_bare(&tpl.join("work"), "demo", &config_of(&tpl.join("origin.git"))).map(drop)
+    })?;
+    copied(&shared, tag, &["seed/.git/config", "work/demo/repo.git/config"])
 }
 
 pub fn running_editor(lanes: &FakeLaneRunner, wt: &Path) -> Result<()> {

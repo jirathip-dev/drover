@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::cloud::MayUse;
 use crate::drive::DriveTurn;
 use crate::scratch::ScratchDir;
 use crate::test_support::drive_turn;
@@ -82,7 +83,10 @@ fn issue_360_a_lane_that_fails_here_after_no_vm_was_free_shows_its_own_error() -
     let (git, rig) = (GitRig::new("lane-error-cloud")?, Rig::failing(LaneStep::Lane));
     rig.lanes.with_state(|s| s.cloud_max = Some(0))?;
     let mut turn = DriveTurn {
-        cloud: true,
+        cloud: MayUse {
+            impls: true,
+            ..MayUse::default()
+        },
         ..DriveTurn::default()
     };
     let report = drive_turn(&git.cfg, &git.store, &git.host, &rig, &git.trees, &mut turn, None)?;

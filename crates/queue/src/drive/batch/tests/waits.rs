@@ -80,7 +80,7 @@ impl Rig {
             accounts: LaneAccounts::default(),
             slots: None,
             unclosed: crate::drive::unused::Survivors::default(),
-            cloud: false,
+            cloud: crate::config::cloud::MayUse::default(),
             trusted_authors: &[],
         };
         let ctx = BatchCtx {

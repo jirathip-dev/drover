@@ -360,7 +360,7 @@ impl Early<'_> {
             pr.head_sha,
             correction(gate, self.ctx.cfg)
         );
-        if let Err(err) = crate::cloud::tell(self.ctx.lanes, (self.ctx.cfg, self.ctx.cloud), entry, &lane.name, &text) {
+        if let Err(err) = crate::cloud::tell(self.ctx.lanes, self.ctx.says_to(), entry, &lane.name, &text) {
             self.say(
                 entry,
                 report,

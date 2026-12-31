@@ -185,6 +185,11 @@ fn answered_status(error: &str) -> Option<(u16, bool)> {
     Some((status, before.ends_with("rate-limited (")))
 }
 
+/// The host answered with a clear no. Any other error leaves open what it did or will do.
+pub fn is_refused(err: &anyhow::Error) -> bool {
+    answered_status(&err.to_string()).is_some_and(|(status, _)| (400..=499).contains(&status)) && !is_temporary(err)
+}
+
 /// Whether the host may accept the same request later: it did not answer, was too busy, or had an internal error.
 #[must_use]
 pub fn is_temporary(err: &anyhow::Error) -> bool {

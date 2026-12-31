@@ -2,6 +2,7 @@ use super::{Watch, RETRY_LANE_OPTION};
 use crate::cloud::close::Closing;
 use crate::db::{PendingDriveAsk, Store};
 use crate::drive::DriveReport;
+use crate::model::cloud::run::{run_of, Step};
 use crate::model::stop::{RATE_LIMITED, STALLED};
 use crate::model::{AskRecord, IssueStage, LaneInfo, LaneStop, QueueEntry, StallRetry, StopReason, PARK_OPTION};
 use anyhow::Result;
@@ -50,6 +51,43 @@ impl Watch<'_> {
         })
     }
 
+    fn cut_run(&self, entry: &QueueEntry, lane: &LaneInfo, why: &StopReason, report: &mut DriveReport) -> Result<()> {
+        let (kind, cut, data) = match why {
+            StopReason::RateLimited { provider, from, to } => (
+                "account-rotated",
+                format!("it met the limit of {}", from.as_deref().unwrap_or("its account")),
+                json!({"lane": lane.name, "provider": provider, "from": from, "to": to}),
+            ),
+            StopReason::Stalled { silent_secs, .. } => (
+                "lane-stalled",
+                format!("it was silent for {silent_secs}s"),
+                json!({"lane": lane.name, "silent_secs": silent_secs, "action": "close"}),
+            ),
+            StopReason::Unused { .. } => return Ok(()),
+        };
+        let saved = self.store.with(|s| {
+            s.in_immediate_tx(|s| {
+                let run = s.cloud_run(&lane.name)?;
+                let Some(mut run) = run.filter(|run| run.cut.is_none() && run.step < Step::Stopped) else {
+                    return Ok(false);
+                };
+                run.cut = Some(cut.clone());
+                if let StopReason::RateLimited { provider, to, .. } = why {
+                    s.set_active_account(provider, to)?;
+                }
+                s.lane_watch_forget(&lane.name)?;
+                s.append_event(self.repo_name, Some(entry.issue), kind, self.actor, &data)?;
+                s.save_cloud_run(&run).map(|()| true)
+            })
+        })?;
+        if saved {
+            let (repo, issue, name) = (self.repo_name, entry.issue, &lane.name);
+            let what = format!("{repo}#{issue}: Drover ends cloud lane {name}: {cut}");
+            report.actions.push(what);
+        }
+        Ok(())
+    }
+
     pub(super) fn stop(
         &self,
         entry: &mut QueueEntry,
@@ -58,6 +96,9 @@ impl Watch<'_> {
         report: &mut DriveReport,
         opened_asks: &mut Asks,
     ) -> Result<()> {
+        if run_of(&lane.name).is_some() {
+            return self.cut_run(entry, lane, &why, report);
+        }
         if !lane.cloud {
             entry.workflow.stopping = Some(LaneStop {
                 lane: lane.name.clone(),

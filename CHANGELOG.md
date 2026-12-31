@@ -56,6 +56,12 @@ All notable changes to this project are documented here. The format follows
 - `private_names_files` under `[repo.<name>]` reads private names from files on the host, so that they need not stand in
   `drover.toml`. Drover does nothing in a repo while one of its files cannot be used. See
   [private names from a file](docs/configuration.md#private-names-from-a-file) (#538).
+- `fix_repos` under `[cloud]` lets the fix lanes of a repo run on a cloud VM after a failed review or check, in a folder of
+  their own. Drover adds the commits to the PR only while the PR is still at the head the lane started from and Shed
+  0.7.0 or later reports which commit was the VM's last. Otherwise it keeps them on this host, and the next fix runs here.
+  After a cloud fix with an unknown, incomplete or empty result, all later fixes of the PR do. Do not go back to an older
+  Drover while a cloud fix is out. Off by default. See
+  [fix lanes on a cloud VM](docs/configuration.md#fix-lanes-on-a-cloud-vm) (#489).
 - Before a lane or a local check starts, Drover removes old copies of programs and libraries from its build folder. Only
   what Cargo cannot use again goes, and a folder in use is left alone. The freed space is recorded as a `disk-reclaimed`
   event.

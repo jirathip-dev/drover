@@ -2,7 +2,8 @@ use crate::config::cloud::MASK;
 use crate::config::RepoConfig;
 use crate::db::StoreAccess;
 use crate::model::{LaneInfo, QueueEntry};
-use crate::shed::{is_vm_limit, spawn_recorded, LaneRunner, SpawnSpec};
+use crate::shed::cloud_runs::is_vm_limit;
+use crate::shed::{spawn_recorded, LaneRunner, SpawnSpec};
 use anyhow::{anyhow, ensure, Context, Error, Result};
 use drover_leakscan::{scan_commits, scan_labeled_texts};
 use std::collections::BTreeMap;
@@ -10,6 +11,8 @@ use std::ops::Deref;
 use std::path::Path;
 
 pub mod close;
+pub mod loan;
+pub mod runs;
 
 const ROLES: [&str; 1] = ["impl"];
 const BODY_START: &str = "DROVER PR BODY START";
@@ -83,11 +86,26 @@ pub(crate) fn upstream(cfg: &RepoConfig) -> String {
     format!("refs/remotes/origin/{}", cfg.integration)
 }
 
+/// Fails if the prompt of a cloud fix, a commit of `from` that `upstream` lacks or the author that Shed takes from the folder may not leave this host.
+pub fn fix_may_leave(cfg: &RepoConfig, folder: &Path, prompt: &str, (from, upstream): (&str, &str)) -> Result<()> {
+    for key in ["user.name", "user.email"] {
+        let set = crate::git::out(folder, &["config", "--default", "", "--get", key])?;
+        may_say(cfg, "configured Git name or email", &set)?;
+    }
+    ensure!(
+        !prompt.contains(MASK),
+        "Drover replaced a private name in the prompt with `{MASK}`"
+    );
+    revs_may_leave(cfg, folder, prompt, [from, "--not", upstream])
+}
+
 pub(crate) fn may_leave(cfg: &RepoConfig, cwd: &Path, prompt: &str) -> Result<()> {
+    revs_may_leave(cfg, cwd, prompt, ["HEAD", "--not", &upstream(cfg)])
+}
+
+fn revs_may_leave(cfg: &RepoConfig, cwd: &Path, prompt: &str, revs: [&str; 3]) -> Result<()> {
     let names = cfg.all_private_names()?;
     may_say(cfg, "prompt", prompt)?;
-    let base = upstream(cfg);
-    let revs = ["HEAD", "--not", base.as_str()];
     let sent = scan_commits(cwd, &revs, &names).context("scanning the unmerged commits")?;
     ensure!(sent.is_clean(), "the leak scan found {}", sent.summary());
     let show = ["log", "-c", "-p", "--text", "--no-ext-diff", "--no-textconv"];
@@ -191,13 +209,73 @@ pub fn howto(body_rules: Option<&str>, branch: &str, integration: &str, issue: u
     )
 }
 
+/// What the prompt of a cloud fix says about its PR and its machine.
+pub struct FixHowto<'a> {
+    pub body_rules: Option<&'a str>,
+    pub pr: u64,
+    /// The PR's text on the host.
+    pub body: &'a str,
+    /// What to run before the end.
+    pub checks: &'a str,
+    /// The PR's branch, and the branch that is checked out on the machine.
+    pub branches: (&'a str, &'a str),
+    /// The integration branch and its commit that is sent along.
+    pub integration: (&'a str, &'a str),
+}
+
+impl FixHowto<'_> {
+    /// The first lines of the prompt.
+    pub fn first(&self) -> String {
+        let (name, commit) = self.integration;
+        format!(
+            "Run this first. It makes `origin/{name}` the integration branch as it was when you started, and it cannot be \
+             fetched again:\n`git update-ref refs/remotes/origin/{name} {commit}`\n\n"
+        )
+    }
+
+    pub fn machine(&self) -> String {
+        let (pr, body) = (self.pr, self.body);
+        let (branch, local) = self.branches;
+        let there = |text: &str| text.replace(crate::needs::path(crate::needs::Need::PrBody), BODY_FILE);
+        let text = self.body_rules.map_or_else(
+            || format!("PR #{pr} keeps its text. Give a new one only if your change makes it wrong."),
+            |rules| {
+                format!(
+                    "The text of PR #{pr} must fit the new commits, so write a new one.\n{}",
+                    there(rules)
+                )
+            },
+        );
+        format!(
+            "You are on a throwaway cloud machine that is deleted after your turn:\n\
+             - PR #{pr} exists already. Its branch is `{branch}`. On this machine its head is checked out on the branch \
+             `{local}`, which is only for you. Do not switch to another branch and do not open another PR.\n\
+             - Commit all finished work on top of that head. Only commits leave this machine. Never amend, rebase, squash \
+             or reset commits that are there already: Drover only adds commits to a PR, so it would push nothing.\n\
+             - There is no Git remote and no login for the repo's host. Do NOT run `git push`: when your turn ends, Drover \
+             leak-scans your commits and pushes them to the PR.\n\
+             - Files, logs and local addresses that the findings or notes above name are on another machine. What Drover \
+             knows of them is in this prompt.\n\
+             - Tools of the owner's machines, such as macOS builds, are not here. Say in your final message what you could \
+             not run.\n\
+             {}\n{text}\n\
+             To replace the PR's text, end your final message with the whole new text, not only the change, between a line \
+             that is only `{BODY_START}` and a line that is only `{BODY_END}`. Keep the issue link and the human summary. \
+             `{BODY_FILE}` itself does not leave this machine.\n\n\
+             ## The PR's text now\n{body}\n",
+            there(self.checks)
+        )
+    }
+}
+
 pub fn read_pr_body(lanes: &dyn LaneRunner, lane: &str, cfg: &RepoConfig, text: Option<&str>) -> Option<String> {
     let messages = lanes.lane_messages(lane).unwrap_or_default();
     let said = messages.iter().rev().find_map(|m| pr_body(&cfg.scrub(m)));
     said.or_else(|| pr_body(&cfg.scrub(text?)))
 }
 
-fn pr_body(out: &str) -> Option<String> {
+/// The new PR text in a lane's message, exactly as the lane wrote it.
+pub fn pr_body(out: &str) -> Option<String> {
     let lines: Vec<&str> = out.lines().collect();
     let start = lines.iter().rposition(|l| l.trim_end().ends_with(BODY_START))?;
     let after = lines.get(start.checked_add(1)?..)?;

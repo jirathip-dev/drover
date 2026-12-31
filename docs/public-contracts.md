@@ -613,7 +613,8 @@ Default: none, so the part applies its rules to no measured rows.
   or starts from a clean checkout follows from the checkout each time, and is never kept.
 - A fix lane Drover stops gets a `lane-ended` event in the transaction that saves the entry without its lane. The
   recovery of local edits and of an unfinished merge needs that event after the lane's `spawn-fix`, which every fix lane
-  has, also one that rebases after a failed merge. `Store::conflict_attempt` counts the lanes Drover stopped and
+  on this host has, also one that rebases after a failed merge. A fix on a cloud VM has other events, because it never
+  works in that checkout. `Store::conflict_attempt` counts the lanes Drover stopped and
   started again in one round as one lane, so the conflict that began the round is still found.
 - `WorkflowState::stopping` says why Drover closes the tracked lane. It is saved before Shed is asked, and stays until the
   lane is gone. What follows, such as a respawn, a new account or an ask, comes from it and not from how the lane

@@ -920,7 +920,7 @@ impl SpikeCtx<'_, '_> {
                 self.finish(entry, found, "the time box and its grace period ran out", report)?;
             } else if elapsed >= spike.timebox_secs && spike.wrapup_at.is_none() {
                 let text = wrapup_text(&spike.branch, cfg.drover_pushes());
-                let error = crate::cloud::tell(lanes, (cfg, self.lane.cloud), entry, &lane_name, &text).err();
+                let error = crate::cloud::tell(lanes, (cfg, self.lane.cloud.any()), entry, &lane_name, &text).err();
                 let how = wrapup::said(&lane_name, error.as_ref());
                 if let Some(sp) = entry.workflow.spike.as_mut() {
                     sp.wrapup_at = Some(now);

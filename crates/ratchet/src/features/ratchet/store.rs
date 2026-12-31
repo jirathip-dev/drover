@@ -446,8 +446,8 @@ pub(crate) fn idea_elsewhere(store: &Store, repo: &str, n: u64) -> Result<bool> 
 }
 
 pub(crate) fn started(store: &Store, repo: &str, n: u64) -> Result<bool> {
-    let events = store.events_of_kinds(repo, &[SLICE, "merged", "spawn-impl", "spawn-fix", "spawn-architect"])?;
-    Ok(events.iter().any(|e| {
+    let kinds = [&[SLICE, "merged"][..], &crate::model::events::LANE_STARTS].concat();
+    Ok(store.events_of_kinds(repo, &kinds)?.iter().any(|e| {
         (e.kind == SLICE && e.data.get("idea").and_then(Value::as_u64) == Some(n))
             || (e.kind != SLICE && e.issue == Some(n))
     }))

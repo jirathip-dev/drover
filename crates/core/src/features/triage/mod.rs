@@ -408,6 +408,7 @@ impl DroverService {
             }
         }
         let cite = ev.render(&rcfg.web_base());
+        self.with_store(|s| s.may_leave_queue(repo, issue))?;
         host.close_issue(issue)?;
         let note = host.comment_issue(
             issue,
@@ -616,6 +617,7 @@ impl DroverService {
         today: &str,
         actor: &str,
     ) -> Result<()> {
+        self.with_store(|s| s.may_leave_queue(repo, stray.number))?;
         let text = stray_text(&stray.title).unwrap_or(&stray.title);
         let from = format!("(from #{}), ", stray.number);
         if !digest.body.lines().any(|l| l.contains(&from)) {
@@ -623,10 +625,8 @@ impl DroverService {
             host.edit_issue_body(digest.number, &body)?;
             digest.body = body;
         }
-        host.comment_issue(
-            stray.number,
-            &format!("Gathered into the follow-ups digest #{}.", digest.number),
-        )?;
+        let gathered = format!("Gathered into the follow-ups digest #{}.", digest.number);
+        host.comment_issue(stray.number, &gathered)?;
         host.close_issue(stray.number)?;
         self.with_store(|s| s.queue_remove(repo, stray.number, actor))?;
         self.triage_event(

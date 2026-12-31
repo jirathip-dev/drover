@@ -42,3 +42,15 @@ macro_rules! folders {
         }
     };
 }
+
+#[macro_export]
+macro_rules! cases {
+    ($($run:ident { $($name:ident: $($arg:expr),+;)+ })+) => {$(
+        mod $run {$(
+            #[test]
+            fn $name() -> ::anyhow::Result<()> {
+                super::$run($($arg),+)
+            }
+        )+}
+    )+};
+}

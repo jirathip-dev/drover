@@ -96,6 +96,7 @@ impl LaneCtx<'_> {
         let (role, reviewer) = match &action {
             FlowAction::SpawnPreImpl { stage } => (stage.as_str(), false),
             FlowAction::SpawnImpl if first_try && !shed_picks => ("impl", false),
+            FlowAction::SpawnFix { .. } if to_cloud && !shed_picks => ("fix", false),
             FlowAction::SpawnReview { .. } => ("review", true),
             FlowAction::SpawnVerify { .. } => ("verify", true),
             FlowAction::SpawnSpike => (SPIKE_ROLE, false),

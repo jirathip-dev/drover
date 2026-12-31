@@ -15,6 +15,7 @@ use crate::heavy::{HeavySlots, HEAVY_WAIT};
 use crate::host::RepoHost;
 use crate::liveness::start::{Room, Spawned};
 use crate::liveness::{watch_lanes, LaneAccounts, Watch};
+use crate::model::cloud::run::run_of;
 use crate::model::notes::{LAST_FAILURE_HEAD_NOTE, LAST_FAILURE_NOTE};
 pub use crate::model::report::DriveReport;
 pub use crate::model::report::Merged;
@@ -206,7 +207,7 @@ pub(crate) struct LaneCtx<'a> {
     accounts: LaneAccounts<'a>,
     slots: Option<std::sync::Arc<crate::drive::slot::Slot>>,
     unclosed: unused::Survivors,
-    pub(crate) cloud: bool,
+    pub(crate) cloud: crate::config::cloud::MayUse,
     trusted_authors: &'a [String],
 }
 
@@ -256,10 +257,6 @@ impl LaneCtx<'_> {
     pub(crate) fn conventions(&self, role: &str, cwd: &Path) -> String {
         let tools = host_tools_prompt_section(self.host_tools, self.repo_name, role, &self.cfg.host_tools_skip, cwd);
         self.conventions_with(&tools, cwd)
-    }
-
-    fn goes_to_cloud(&self, entry: &QueueEntry, last_miss: Option<Miss>) -> bool {
-        self.cloud && !last_miss.is_some_and(Miss::ends_tries) && cloud::fits("impl", self.cfg, entry)
     }
 
     fn expect_late_lane(&self, entry: &mut QueueEntry) -> Result<()> {
@@ -371,7 +368,7 @@ impl LaneCtx<'_> {
         let lane_name = lane;
         entry.stage = req.target_stage;
         entry.lane = Some(lane_name.clone());
-        entry.workflow.lane_started(cloud);
+        entry.lane_started(cloud);
         entry.updated_at = Store::now_ts();
         prepare_commit(entry);
         let ev = make_event(&lane_name).map(|(kind, data)| (kind, room::mark_cloud(data, cloud)));
@@ -393,24 +390,6 @@ impl LaneCtx<'_> {
         let waiting = claim.prev_waiting.as_deref();
         self.store
             .with(|s| s.queue_release_spawn(self.repo_name, issue, claimed, back_to, waiting))
-    }
-
-    fn wait_for_vm(
-        &self,
-        entry: &mut QueueEntry,
-        stage: IssueStage,
-        expected_pr: &ExpectedPrState,
-        bypasses: u32,
-    ) -> Result<Option<String>> {
-        let known = entry.waiting.as_deref() == Some(cloud::FULL_WAIT);
-        if known && entry.workflow.heavy_bypasses == bypasses {
-            return Ok(None);
-        }
-        entry.waiting = Some(cloud::FULL_WAIT.into());
-        entry.updated_at = Store::now_ts();
-        self.store
-            .with(|s| s.queue_save_drive_wait(entry, stage, expected_pr, false, false))?;
-        Ok((!known).then(|| format!("waiting for a cloud VM or a build slot here: {}", cloud::FULL_WAIT)))
     }
 
     fn record_fallback(&self, issue: u64, lane: &str, stayed: Option<String>, actor: &str) -> Result<()> {
@@ -1950,7 +1929,7 @@ fn paused_entries(
     let (repo, cfg, store) = (closing.repo_name, closing.cfg, closing.store);
     let idle: HashMap<_, _> = listed
         .iter()
-        .filter(|l| paused_candidate(l, repo))
+        .filter(|l| paused_candidate(l, repo) && run_of(&l.name).is_none())
         .map(|l| (l.name.as_str(), l))
         .collect();
     let mut tracked: HashSet<_> = entries.iter().filter_map(|e| e.lane.as_deref()).collect();
@@ -1995,7 +1974,7 @@ pub struct DriveTurn {
     pub checking: Vec<checks::Reservation>,
     pub offers: Offers,
     pub slots: Option<std::sync::Arc<crate::drive::slot::Slot>>,
-    pub cloud: bool,
+    pub cloud: crate::config::cloud::MayUse,
     cloud_miss: Option<Miss>,
     pub retry_cursor: Option<u64>,
     pub request: Option<checks::Work>,
@@ -2155,6 +2134,10 @@ pub fn drive_repo_with_context(
             repo: repo_name.to_string(),
             ..DriveReport::default()
         };
+        let pushed = match ctx.cloud_fixes(host, worktrees, actor) {
+            Some(fixes) => fixes.settle(&mut report, opened_asks)?,
+            None => Vec::new(),
+        };
 
         if !cfg.paused {
             turn.batching = batch_ctx.advance(&turn.checking, &mut report)? || cfg.batch_limit().is_some();
@@ -2190,8 +2173,11 @@ pub fn drive_repo_with_context(
             prs: initial_prs,
             failed_lookups: HashMap::new(),
             refreshed_after_lanes: false,
-            pushed: Vec::new(),
+            pushed,
         };
+        if let Some(fixes) = ctx.cloud_fixes(host, worktrees, actor) {
+            fixes.close_late(&live_lanes, &mut report)?;
+        }
         let mut lane_by_name: HashMap<String, LaneInfo> = HashMap::new();
         for l in &live_lanes {
             lane_by_name.insert(l.name.clone(), l.clone());
@@ -2221,7 +2207,7 @@ pub fn drive_repo_with_context(
             accounts,
             actor,
             now: Store::now_ts(),
-            cloud: ctx.cloud,
+            cloud: ctx.cloud.any(),
         };
         let harvest_entries = entries.clone();
         let (mut asked_lanes, mut unclosed_lanes) = (Vec::new(), Vec::new());
@@ -2230,6 +2216,9 @@ pub fn drive_repo_with_context(
             let Some(lane_name) = entry.lane.clone() else {
                 continue;
             };
+            if run_of(&lane_name).is_some() {
+                continue;
+            }
             if entry.stopping().is_some() {
                 let listed = lane_by_name.get(&lane_name);
                 if lanes_known && watch.finish_stop(entry, listed, &mut report, opened_asks)? {
@@ -2541,6 +2530,10 @@ pub fn drive_repo_with_context(
         }
         ctx.go_on()?;
         let Some(issue) = remaining.pop_front() else { break };
+        if ctx.lets_fixes_go_first(issue, &remaining, &snapshot_entries) {
+            remaining.push_back(issue);
+            continue;
+        }
         if turn.checking.iter().any(|c| c.holds(repo_name, issue)) {
             continue;
         }
@@ -2565,16 +2558,18 @@ pub fn drive_repo_with_context(
         let entry = &mut fresh;
         turn.serial_busy |= turn.spawned && !cfg.serial.is_empty();
         if entry.stage.is_terminal()
-            || ctx.claim_holds(
-                entry,
-                open_ask,
-                &mut pr_snapshot,
-                &running,
-                &mut snapshot_entries,
-                &mut in_flight,
-                actor,
-                &mut report,
-            )?
+            || ctx.holds(entry, open_ask, |entry| {
+                ctx.claim_holds(
+                    entry,
+                    open_ask,
+                    &mut pr_snapshot,
+                    &running,
+                    &mut snapshot_entries,
+                    &mut in_flight,
+                    actor,
+                    &mut report,
+                )
+            })?
         {
             continue;
         }
@@ -2639,7 +2634,9 @@ pub fn drive_repo_with_context(
             let ready_for_impl = is_ready_for_first_impl(
                 hold_wait,
                 lane_live,
-                heavy.as_deref().filter(|_| !ctx.goes_to_cloud(entry, turn.cloud_miss)),
+                heavy
+                    .as_deref()
+                    .filter(|_| !ctx.goes_to_cloud(entry, &FlowAction::SpawnImpl, (None, turn.cloud_miss))),
                 can_start_new,
                 entry,
                 &done_issues,
@@ -2787,7 +2784,7 @@ pub fn drive_repo_with_context(
         }
         let decided = lane_error::pause(entry, decided);
         let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
-        let to_cloud = matches!(decided, FlowAction::SpawnImpl) && ctx.goes_to_cloud(entry, turn.cloud_miss);
+        let to_cloud = ctx.goes_to_cloud(entry, &decided, (matched_pr.as_ref(), turn.cloud_miss));
         let build_slots = heavy.as_deref().filter(|_| !to_cloud);
         let gated_by_heavy_build = is_gated_by_heavy_build(build_slots, &decided);
         let action = match build_slots {
@@ -2797,7 +2794,7 @@ pub fn drive_repo_with_context(
         turn.waiting.heavy |= gated_by_heavy_build;
         let action = turn.serial_gate(action);
         let action = ctx.gate_room(entry, action, to_cloud, actor, &mut no_room)?;
-        ctx.clear_before_lane(worktrees, entry.issue, &action, actor);
+        ctx.clear_before_lane(worktrees, entry.issue, (&action, to_cloud), actor);
         let action = if heavy.is_some() && action_needs_slot(&action) {
             disk_wait().map_or(action, |reason| FlowAction::Wait {
                 reason: crate::disk::hold_lane(&reason),
@@ -3054,21 +3051,8 @@ pub fn drive_repo_with_context(
                         .push(format!("{repo_name}#{}: spawned impl lane {lane_name}", entry.issue));
                 } else if let Some(miss) = turn.cloud_miss.filter(|_| to_cloud && room::may_wait_for_vm(entry)) {
                     turn.waiting.heavy = true;
-                    let told = if miss == Miss::NoFreeVm {
-                        update_wait_heavy_bypasses(
-                            entry,
-                            true,
-                            cloud::FULL_WAIT,
-                            &mut heavy_tracker,
-                            share_with_repairs,
-                        );
-                        ctx.wait_for_vm(entry, loaded_stage, &expected_pr, loaded_heavy_bypasses)?
-                    } else {
-                        Some(format!("could not go to a cloud VM, waiting to run here: {HEAVY_WAIT}"))
-                    };
-                    report
-                        .actions
-                        .extend(told.map(|t| format!("{repo_name}#{}: {t}", entry.issue)));
+                    let tracker = (&mut heavy_tracker, share_with_repairs);
+                    ctx.wait_after_miss(entry, &expected_pr, miss, tracker, actor, &mut report)?;
                 }
             }
             FlowAction::RunChecks { pr_number, head_sha } => {
@@ -3481,86 +3465,44 @@ pub fn drive_repo_with_context(
                 reason,
             } => {
                 let branch = pr_branch(matched_pr.as_ref(), entry);
-                let spec = CheckoutSpec {
-                    pr_number,
-                    head_sha: &head_sha,
-                    action_label: "fix",
-                    require_clean: false,
-                };
-                let Some(cwd) = repair::dirty::fix_checkout(
-                    &ctx,
+                let fix = fix::Fix {
                     worktrees,
-                    entry,
-                    &expected_pr,
-                    &branch,
-                    &spec,
-                    matched_pr.as_ref(),
-                    &reason,
-                    actor,
-                    &mut report,
-                )?
-                else {
-                    continue;
-                };
-                let failure_notes = format!(
-                    "{}{}",
-                    review::fix_findings(entry, &head_sha, &cwd, &mut report),
-                    lane_push::leak_section(entry, cfg)
-                );
-                let prompt = format!(
-                    "Fix PR #{pr_number} for {repo_name}#{} (round {next_round}) on branch `{branch}`.\nReason: {reason}\nHead: {head_sha}\n{failure_notes}{}{}{}\nFix the issue and run tests. {}",
-                    entry.issue,
-                    owner_notes_section(entry),
-                    crate::bundle::builder_note(&ctx, entry)?,
-                    ctx.conventions("fix", &cwd),
-                    fix_check::handoff(cfg, entry, pr_number, &branch, &cwd),
-                );
-                let req = SpawnRequest {
-                    expected_stage: loaded_stage,
-                    target_stage: IssueStage::Fix,
-                    expected_pr: expected_pr.clone(),
-                    role: "fix",
-                    cwd,
-                    prompt,
-                    cloud_prompt: None,
-                    reviewer: false,
+                    pr: matched_pr.as_ref(),
+                    pr_number,
+                    head: &head_sha,
+                    round: next_round,
+                    reason: &reason,
+                    branch: &branch,
+                    stage: loaded_stage,
+                    expected_pr: &expected_pr,
+                    done_issues: &done_issues,
                     actor,
                 };
-                if let Some(lane_name) = ctx.claim_and_spawn(
-                    entry,
-                    req,
-                    &done_issues,
-                    |e| {
-                        record_failed_head(e, &head_sha);
-                        e.start_round(next_round, &head_sha, &reason);
-                        e.head_sha = Some(head_sha.clone());
-                        e.last_verdict = None;
-                        e.workflow.verify = None;
-                        e.workflow.update_conflict = None;
-                        if let Some(mark) = e.workflow.batch_mark.as_mut() {
-                            mark.failed = None;
+                let cloud = to_cloud.then(|| cloud_fix::Try {
+                    free_here: heavy.as_deref().is_none_or(HeavySlots::free),
+                    miss: &mut turn.cloud_miss,
+                });
+                match fix.spawn(&ctx, host, entry, cloud, &mut report)? {
+                    fix::Spawned::Lane(lane_name) => {
+                        if !entry.workflow.cloud_lane {
+                            hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
+                            heavy_tracker.repairs_since_impl = heavy_tracker.repairs_since_impl.saturating_add(1);
+                            if fast_path_pr {
+                                heavy_tracker.record_fast_build(entry);
+                            }
                         }
-                        e.workflow.told_to_take_out();
-                        e.workflow.heavy_bypasses = 0;
-                        e.waiting = Some(reason.clone());
-                    },
-                    |lane_name| {
-                        Some((
-                            "spawn-fix".into(),
-                            json!({"pr": pr_number, "head_sha": head_sha, "round": next_round, "reason": reason, "lane": lane_name, "branch": branch}),
-                        ))
-                    },
-                )? {
-                    hold_slot(heavy.as_deref_mut(), repo_name, &lane_name, "fix", entry.issue);
-                    heavy_tracker.repairs_since_impl = heavy_tracker.repairs_since_impl.saturating_add(1);
-                    if fast_path_pr {
-                        heavy_tracker.record_fast_build(entry);
+                        turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
+                        report.actions.push(format!(
+                            "{repo_name}#{}: spawned fix round {next_round} ({reason})",
+                            entry.issue
+                        ));
                     }
-                    turn.record_spawn(&mut in_flight, loaded_stage, had_pr);
-                    report.actions.push(format!(
-                        "{repo_name}#{}: spawned fix round {next_round} ({reason})",
-                        entry.issue
-                    ));
+                    fix::Spawned::Waits(miss) => {
+                        turn.waiting.heavy = true;
+                        let tracker = (&mut heavy_tracker, share_with_repairs);
+                        ctx.wait_after_miss(entry, &expected_pr, miss, tracker, actor, &mut report)?;
+                    }
+                    fix::Spawned::Nothing => {}
                 }
             }
             FlowAction::Merge { pr_number, grant } => {
@@ -3787,7 +3729,9 @@ mod checkout;
 pub mod checks;
 pub mod claim;
 mod closing;
+mod cloud_fix;
 mod empty_pr;
+mod fix;
 mod fix_check;
 mod full_turn;
 pub(crate) mod holds;

@@ -20,7 +20,7 @@ use model::{
 use serde_json::Value;
 
 pub use cache::{invalidate_shared_cache, HostCache};
-pub use http::{is_temporary, may_have_arrived};
+pub use http::{is_refused, is_temporary, may_have_arrived};
 pub use model::{evaluate_check_runs, evaluate_drover_check_runs, evaluate_required_checks};
 pub use time::{civil_date, days_from_civil, format_utc_timestamp, parse_rfc3339, parse_timestamp};
 
@@ -187,7 +187,7 @@ mod test_http;
 mod tests {
     use super::model::{HostConfig, MergeDeferred, MergeRefused, ProviderKind};
     use super::test_http::{merge_of, serve, NO_ANSWER};
-    use super::{build_host, collect_pages, is_temporary, pr_edit_payload, RepoHost};
+    use super::{build_host, collect_pages, is_refused, is_temporary, pr_edit_payload, RepoHost};
     use anyhow::{Context, Result};
     use serde_json::json;
 
@@ -222,11 +222,18 @@ mod tests {
                 let edited = host_at(provider, base)?.edit_pr(7, None, Some("new"));
                 let error = edited.err().context("the edit was believed")?;
                 assert_eq!(is_temporary(&error), temporary, "{provider:?} HTTP {status}: {error:#}");
+                assert_eq!(is_refused(&error), !temporary, "{provider:?} HTTP {status}: {error:#}");
             }
         }
         let limited = anyhow::anyhow!("GitHub rate-limited (HTTP 403): wait");
         assert!(is_temporary(&limited));
-        assert!(!is_temporary(&anyhow::anyhow!("host refused editing PR #2")));
+        let unclear = anyhow::anyhow!("host refused editing PR #2");
+        assert!(!is_temporary(&unclear) && !is_refused(&unclear) && !is_refused(&limited));
+        for clear in [404, 410] {
+            assert!(is_refused(&anyhow::anyhow!(
+                "anvil HTTP {clear} on GET /prs/2: no such PR"
+            )));
+        }
         Ok(())
     }
 

@@ -19,7 +19,7 @@ use crate::model::{
 use crate::push::{self, CurlTransport, DeliveryReport, Escalation, PushMessage, PushSubscription, PushTransport};
 use crate::records::apns::Warning;
 use crate::schedule::{DriveBudget, Schedule};
-use crate::shed::{ensure_lane_name, paused_candidate, provider_of, LaneRunner, ShedRunner};
+use crate::shed::{ensure_lane_name, has_paused_work, provider_of, LaneRunner, ShedRunner};
 use crate::waiting::{self, RepoFacts, WaitRow};
 use crate::webhook::{self, Event};
 use anyhow::{anyhow, Context, Result};
@@ -1150,7 +1150,13 @@ impl DroverService {
             })?
             .ok_or_else(|| anyhow!("{repo}#{issue} left the queue while amending; the issue body has the note"))?;
         let message = amend::lane_message(repo, issue, text);
-        let (live_lane, sent) = tell_live(self.lane_runner(), (cfg, all.cloud.allows(repo)), &entry, &message).unzip();
+        let (live_lane, sent) = tell_live(
+            self.lane_runner(),
+            (cfg, all.cloud.allows(repo).any()),
+            &entry,
+            &message,
+        )
+        .unzip();
         let lane_error = sent.and_then(Result::err).map(|e| format!("{e:#}"));
         let lane_notified = live_lane.filter(|_| lane_error.is_none());
         self.with_store(|s| {
@@ -1411,7 +1417,7 @@ impl DroverService {
     pub fn kill_lane(&self, name: &str, actor: &str) -> Result<()> {
         ensure_lane_name(name, "kill")?;
         let mut target = self.resolve_lane_target(name);
-        let closed = match self.lanes.kill_lane(name) {
+        let closed = match crate::cloud::loan::kill(self.lanes.as_ref(), self.store_access(), name) {
             Err(err) if target.cloud => return Err(self.kill_unclosed(name, &target, err, actor)),
             closed => closed?,
         };
@@ -1937,7 +1943,7 @@ impl DroverService {
             return;
         };
         for (name, rcfg) in &cfg.repo {
-            if !rcfg.paused || only.is_some_and(|r| r != name) || !listed.iter().any(|l| paused_candidate(l, name)) {
+            if !rcfg.paused || only.is_some_and(|r| r != name) || !has_paused_work(self.store_access(), &listed, name) {
                 continue;
             }
             if let Err(e) = self.drive_one(&cfg, name, rcfg, &mut DriveTurn::default(), None, &mut || None, actor) {
@@ -1965,6 +1971,7 @@ impl DroverService {
         let host = self.host(name)?;
         let mut opened = Vec::new();
         let mut open_prs_snapshot = None;
+        turn.cloud = cfg_all.cloud.allows(name);
         let rep = drive_repo_with_context(
             name,
             cfg,
@@ -2046,7 +2053,7 @@ impl DroverService {
                 break;
             };
             let cfg = cfg_all.repo(name)?;
-            if cfg.paused && !live_lanes.iter().any(|l| paused_candidate(l, name)) {
+            if cfg.paused && !has_paused_work(self.store_access(), live_lanes, name) {
                 continue;
             }
             turn.background = daemon.is_some();
@@ -2054,7 +2061,6 @@ impl DroverService {
             turn.offers = Offers::new(&cfg_all, name, cfg, &running).held(self.ci.hold(self.checks_held(), name, cfg));
             turn.checking.clone_from(&active);
             turn.slots = Some(Arc::clone(&self.ci));
-            turn.cloud = cfg_all.cloud.allows(name);
             turn.retry_cursor = self.ci.retry_cursor(name);
             let mut rep = self.drive_turn(&cfg_all, name, actor, &mut turn, &mut budget, &schedule, &mut disk_wait);
             if let (Some(svc), Some(work)) = (daemon, turn.request.take()) {

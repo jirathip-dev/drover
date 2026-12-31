@@ -365,36 +365,41 @@ remote checks, and the next start begins them again. The reasons behind this des
 
 ## Cloud lanes
 
-An impl lane can run its agent on a throwaway cloud VM instead of this host. [Shed](https://github.com/jirathip-dev/shed)
-(0.5.0 or later) makes the VM, signs the agent in without putting a login on it, copies the commits back into the issue's
-worktree and deletes the VM. Drover only decides which lanes may go. It ships off, and turning it on is the owner's
-decision.
+An impl or fix lane can run its agent on a throwaway cloud VM instead of this host.
+[Shed](https://github.com/jirathip-dev/shed) (0.5.0 or later, and 0.7.0 for fix lanes) makes the VM, signs the agent in without putting a login
+on it, copies the commits back into the issue's worktree and deletes the VM. Drover only decides which lanes may go. It
+ships off, and turning it on is the owner's decision.
 
 ```toml
 [cloud]
 enabled = true                # default false
-repos = ["my-repo"]           # repos whose code may go to a cloud VM; every other repo's lanes stay here
+repos = ["my-repo"]           # repos whose impl lanes may go to a cloud VM
+fix_repos = ["my-repo"]       # repos whose fix lanes may go too; default empty
 vm_ttl_mins = 120             # default 120; keep it equal to ttl_mins in Shed's own [cloud]
 label = "Nimbus"              # the machine's name in apps and status, 1 to 40 characters; default "Cloud"
 ```
 
-Restart Drover after a change. The provider, machine size, lifetime and number of VMs are in the `[cloud]` section of
-Shed's own `config.toml`, which must be on too.
+The two lists do not depend on each other, and the lanes of a repo that is in neither stay here. Restart Drover after a
+change. The provider, machine size, lifetime and number of VMs are in the `[cloud]` section of Shed's own `config.toml`,
+which must be on too.
 
-**Before you take a repo out of `repos`, or turn `enabled` off,** pause the repo and wait `vm_ttl_mins`, at
+**Before you take a repo out of `repos` or `fix_repos`, or turn `enabled` off,** pause the repo and wait `vm_ttl_mins`, at
 least 30 minutes, because Shed can work on a start for up to 20. Then `shed ls --json` must show no lane of the repo
 with a `cloud` field. Now change the file, restart Drover and resume the repo. A machine that comes up after the
 change is no longer covered by the scan of [messages to running lanes](architecture/cloud-lanes.md).
 
-**Which lanes go.** The first try of an impl lane in a listed repo without `mcp` servers. A retry runs here, and so does
-every other role. An issue gets one lane on a VM: after that, "Retry impl", "Retry lane" and unparking run here too. Before the start, Drover scans the prompt and every commit that is not on the integration branch yet.
-A private name or a secret in either keeps the lane here, even if a later commit removed it.
+**Which lanes go.** The first try of an impl lane, and [fix lanes](#fix-lanes-on-a-cloud-vm), each in a repo of its list
+without `mcp` servers. Every other role runs here. An issue gets one impl lane on a VM: after that, "Retry impl", "Retry
+lane" and unparking run here too. Before the start, Drover scans the prompt and every commit that is not on the
+integration branch yet. A private name or a secret in either keeps the lane here, even if a later commit removed it.
 
 **Fallback.** If the scan refuses, or Shed cannot start the VM within 3 minutes, the same lane starts on this host as
 usual, once a heavy build slot is free if the repo needs one. A `cloud-fallback` event has the reason. The drive waits
 during a start. After a start that Shed refused or could not finish, the repo's other issues try no VM for the rest of
 that drive, so a failing cloud provider delays the drive by up to those 3 minutes per listed repo. Those issues start
 here if they can, without a `cloud-fallback` event. If they have to wait, they can still go to a VM in a later drive.
+This is how an impl lane starts. A [fix](#fix-lanes-on-a-cloud-vm) falls back only after a clear refusal: while nobody
+knows whether its VM started, nothing else starts for that PR, and Drover asks Shed again.
 
 Shed can finish a start after those 3 minutes. If the issue still waits for a slot then, the next drive closes that VM's
 unused lane, with a `cloud-late-closed` event, and the issue runs here as planned.
@@ -416,11 +421,89 @@ policy. The private names and the `[repo.<name>.env]` variables are not sent, an
 
 **After the turn.** The VM has no Git remote and no login for the repo's host, so Drover scans and pushes the commits and
 opens the PR itself on every host, also on Anvil. The agent gives the PR's text in its final message. If it
-gives none, Drover opens the PR with only the issue link and reports that. Checks, review, fix lanes and the merge run as
-they do for any other lane. Uncommitted work on the VM is lost.
+gives none, Drover opens the PR with only the issue link and reports that. Checks, review and the merge run as they do
+for any other lane. Uncommitted work on the VM is lost.
 
 If the scan stops a push, the branch gets no check, review or merge until its commits are clean, also when a later lane on
 this host pushes it itself. Drover sends it to a fix lane, or to you when no rounds are left.
+
+#### Fix lanes on a cloud VM
+
+With the repo in `fix_repos`, a fix after a failed review, second review or check runs on a VM. It starts from the PR's
+head, in a folder and on a local branch of its own, and gets all the findings and the PR's text in its prompt. The issue's
+normal checkout is never touched. Drover scans the new commits, adds them to the PR, and replaces the PR's text if the
+agent gives a new one. Everything above about the scan, slots and VMs applies to these lanes too.
+
+**Shed must report the end.** Drover publishes a result only if Shed says which commit was the VM's last and that it
+arrived here (`cloud.ended`, Shed 0.7.0). A Shed that does not report this leaves each result unknown: nothing is
+published, and the fix runs again on this host. Do not turn `fix_repos` on with such a Shed.
+
+**After a result that was not published** the next fix of the PR runs here. If the lane itself went wrong, all later fixes of
+that PR do.
+
+| What happens | What Drover does |
+|---|---|
+| The lane ended its turn and brought commits or a new text | Drover publishes them. The next fix of the PR may use a VM again. |
+| It was cut off, killed or is gone from Shed, its result is unknown or incomplete, it brought nothing back, or it replaced commits of the PR | Nothing is pushed. The round goes on here, and all later fixes of this PR run here. |
+| You stopped it or parked the issue | Nothing is pushed, also if you unpark the issue before Drover has settled the result. The next fix runs here. If the stop cut the lane off, all later ones do. `drover kill` counts too: the next drive ends the lane and its VM. |
+| The PR got other commits meanwhile, the scan found a leak, or the host refused the push or the text | Nothing is published. A push that did not arrive is tried three times in all, once per drive. Only the next fix runs here. |
+| Shed refused to start the VM, the scan refused, the prompt has `***`, which Drover writes in place of a private name, or the normal checkout or its branch has work that the PR lacks | This fix runs here, in the same round. The next one may use a VM again. |
+| Shed does not say whether the VM started | Drover asks for no other VM. The issue waits until Shed says, 20 minutes or more after the request, that there is no such lane. Then the fix runs here, in the same round. The next one may use a VM again. |
+| Another lane still works on the issue, the PR or its branch, or Shed does not say which lanes run | The fix waits, also one that would run here. |
+| Shed refused to start a VM or did not say whether it started | In the same drive no other lane of the repo asks for a VM, so that several fixes do not each wait for Shed. They take a build slot here or wait for the next drive. |
+| The repo has an `account` and no account has room | The fix waits, as on this host. Another account that has room is used before the VM starts. |
+| Drover is shutting down | It asks for no VM. The next Drover starts the fix. |
+| All VMs are in use | The fix takes a VM or a build slot, whichever is free first, before new issues of its repo get a VM. A `cloud-full` event says once that it waits. |
+| The PR was merged or closed, or its branch is gone | Nothing is pushed, and no further fix starts. If the PR is opened again, its next fix runs here. |
+| Somebody changed the PR's text meanwhile | Their text stays. New commits are pushed, a new text alone is not. |
+| The host does not answer | Nothing is decided. The issue waits and says so, and the next drive tries again. |
+| The repo is paused | The lane goes on to its end. The result is published after the pause. |
+
+Until Drover has settled the result, no other lane of the issue starts, and `drover queue rm` and `drover triage close`
+refuse the issue with that reason. If you want it back sooner, stop the lane first.
+
+**What is kept.** Each commit that came back has a ref in the repo's clone, `<work_dir>/<repo>/repo.git`:
+`refs/drover/cloud/<id>/pin/<commit>`. A text that was not published is at `refs/drover/cloud/<id>/text`. The
+`cloud-fix-ended` event, the issue and the next fix lane name them. You are asked only if the PR's own commits already
+have a leak. These refs never leave this host, and Drover never deletes them. To look at them and to remove those of one
+run:
+
+```sh
+git -C <work_dir>/<repo>/repo.git for-each-ref refs/drover/cloud
+git -C <work_dir>/<repo>/repo.git cat-file blob refs/drover/cloud/<id>/text
+git -C <work_dir>/<repo>/repo.git for-each-ref --format='delete %(refname)' refs/drover/cloud/<id> |
+  git -C <work_dir>/<repo>/repo.git update-ref --stdin
+```
+
+Drover removes the lane's folder, `cloud-fix-<id>` beside the clone, and its branch, `drover-cloud/<id>`, if Shed says
+that the VM is gone, so that nothing more will arrive there. If it does not, or if somebody changed or uses one of them, both stay for
+good and a `cloud-fix-kept` event says where and why. Commits that arrive there later are only there. When you no longer
+need them:
+
+```sh
+git -C <work_dir>/<repo>/repo.git worktree list
+git -C <work_dir>/<repo>/repo.git worktree remove <work_dir>/<repo>/cloud-fix-<id>
+git -C <work_dir>/<repo>/repo.git branch -D drover-cloud/<id>
+```
+
+`worktree remove` refuses if the folder has edits that are not committed. Look at them before you add `--force`.
+
+**Machines.** If Shed does not confirm that a VM is gone after its lane ended, a `cloud-machine-up` event says so once,
+with the lane and the VM. It may stay up for the `vm_ttl_mins` that counted at its start, 120 by default, and up to 15
+minutes more, because the provider ends it that much later. If Shed refuses a start and names a VM that it could not
+delete, the `cloud-fallback` event has its name and Shed's text. There is one `cloud-fallback` event for each start that
+failed, so one head can have several. `vm_ttl_mins` is Drover's own setting, so keep it equal to
+the one in Shed.
+
+The new text goes to the PR just before the push. So if the push fails, or somebody pushes in that moment, the PR has the
+new text without the new commits until a later lane replaces it. Drover's report says so.
+
+These fixes always run here: merge conflicts and rebases, leaked text, a correction of only the PR's text, one that goes
+on with work already in the checkout, and fixes of a bundle. Leave a repo out of `fix_repos` if its fixes need a Mac.
+
+Do not go back to an older Drover while a cloud fix is out. It does not know about the fix and would start another one.
+
+#### Accounts and closing
 
 **Accounts.** With `account` under `[repo.<name>]`, the VM starts on the account that any new lane of that repo would get,
 so on the one Drover [rotated to](#stalled-lanes-and-account-rotation), if it did. When that account reaches its limit,
@@ -428,7 +511,8 @@ Drover closes the lane and goes on here with the next account. If no other accou
 `account`, Shed picks the account and changes it at a limit.
 
 **Closing.** Shed copies the commits back before it deletes the VM. Drover reads what Shed says about that copy before it
-removes the lane:
+removes the lane. This is how an impl lane ends. For a fix lane the table above counts, and Drover asks you nothing about
+missing commits.
 
 - **Not copied yet**, for example during a network failure: Drover keeps the lane, opens no PR and tries again on the
   next drive. A `cloud-unclosed` event tells it once. A stalled, limited or killed lane that closes late goes on here

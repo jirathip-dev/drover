@@ -4,7 +4,7 @@ mod patterns;
 
 use serde::{Deserialize, Serialize};
 
-pub use git::scan_commits;
+pub use git::{scan_bare_commits, scan_commits};
 pub use identity::scan_identities;
 use patterns::{scan_text, Names};
 

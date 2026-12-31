@@ -1,5 +1,5 @@
 use super::{howto, may_leave, pr_body, shown, tell, tell_live, Cleared, CloudPrompt, BODY_END, BODY_FILE, BODY_START};
-use crate::config::cloud::{validate, CloudConfig};
+use crate::config::cloud::{validate, CloudConfig, MayUse};
 use crate::config::{Config, RepoConfig};
 use crate::db::StoreAccess;
 use crate::git::out;
@@ -19,15 +19,25 @@ fn cloud_is_off_by_default_and_allows_only_listed_repos() -> Result<()> {
         repo: BTreeMap::from([("demo".to_string(), RepoConfig::default())]),
         ..Config::default()
     };
-    assert!(!cfg.cloud.allows("demo"));
+    let off = MayUse {
+        ttl_mins: 120,
+        ..MayUse::default()
+    };
+    assert_eq!(cfg.cloud.allows("demo"), off);
     assert!(!toml::to_string(&cfg)?.contains("[cloud]"));
-    cfg.cloud = toml::from_str("repos = ['demo']")?;
-    assert!(!cfg.cloud.allows("demo"), "a list alone turns nothing on");
-    cfg.cloud = toml::from_str("enabled = true\nrepos = ['demo']")?;
-    validate(&cfg)?;
-    assert!(cfg.cloud.allows("demo") && !cfg.cloud.allows("other"));
-    cfg.cloud.repos.push("gone".into());
-    assert!(validate(&cfg).is_err());
+    for (list, impls) in [("repos", true), ("fix_repos", false)] {
+        cfg.cloud = toml::from_str(&format!("{list} = ['demo']"))?;
+        assert_eq!(cfg.cloud.allows("demo"), off, "a list alone turns nothing on");
+        cfg.cloud.enabled = true;
+        validate(&cfg)?;
+        let fixes = !impls;
+        let ttl_mins = cfg.cloud.vm_ttl_mins;
+        assert_eq!(cfg.cloud.allows("demo"), MayUse { impls, fixes, ttl_mins }, "{list}");
+        assert_eq!(cfg.cloud.allows("other"), off);
+        cfg.cloud = toml::from_str(&format!("{list} = ['gone']"))?;
+        let refused = validate(&cfg).err().map_or_default(|e| e.to_string());
+        assert!(refused.contains(&format!("cloud.{list} names `gone`")), "{refused}");
+    }
     assert!(toml::from_str::<CloudConfig>("enable = true").is_err());
     Ok(())
 }

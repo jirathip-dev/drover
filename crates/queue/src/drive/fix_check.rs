@@ -58,9 +58,8 @@ fn is_whole_suite(cfg: &RepoConfig, gate: &str) -> bool {
 
 pub(super) fn handoff(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, branch: &str, cwd: &Path) -> String {
     let body = crate::needs::LANE_BODY;
-    let light = light_steps(cfg, entry, pr, cwd);
+    let steps = steps(cfg, entry, pr, cwd);
     let gated = body_gate::lane_note(cfg, cwd);
-    let steps = light.unwrap_or_else(|| full_steps(cfg, entry.issue));
     let commit_step = if cfg.drover_pushes() {
         format!(
             "Commit on `{branch}` (do NOT run `git push`: Drover will leak-scan and push `{branch}` after you finish)."
@@ -75,6 +74,16 @@ pub(super) fn handoff(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, branch: &st
          {steps} {} Report the final SHA and results, or the exact blocker.",
         finish_turn(cfg)
     )
+}
+
+fn steps(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, cwd: &Path) -> String {
+    light_steps(cfg, entry, pr, cwd).unwrap_or_else(|| full_steps(cfg, entry.issue))
+}
+
+pub(super) fn steps_there(cfg: &RepoConfig, entry: &QueueEntry, pr: u64, cwd: &Path) -> String {
+    let mut there = cfg.clone();
+    there.rounds.turns = None;
+    steps(&there, entry, pr, cwd)
 }
 
 pub(super) fn gate_run(tool: &str, only: &str, integration: &str) -> String {

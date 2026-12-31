@@ -155,13 +155,26 @@ check slots of each machine:
 A lane on a throwaway cloud VM has `"cloud": true` in `GET /api/v1/lanes`, `active_lanes` in the status and the MCP tool
 `drover_lanes_list`. The field is left out for a lane on this host. The `spawn-impl` event of a cloud lane has it too, and
 `cloud-fallback` (`lane`, `reason`) says why a lane that could have gone to a VM runs here. It has `waiting` too if the
-lane first waits for a heavy build slot of this host. An issue that waits because all VMs are in use gets no event, only
-the `waiting` text `cloud VMs and heavy build slots busy`. `cloud-unclosed` (`lane`,
+lane first waits for a heavy build slot of this host. An issue that waits because all VMs are in use has the `waiting`
+text `cloud VMs and heavy build slots busy`. If it waits with a fix, a `cloud-full` event (`pr`, `waiting`) says so
+once. `cloud-unclosed` (`lane`,
 `note`) says that a cloud lane's commits are not confirmed to be back yet. For a lane that no
 queue entry has, in a paused repo, `note` holds none of Shed's words. `left_behind` in a `lane-ended` or `lane-killed`
 event is Shed's note on what a closed cloud lane left behind. `cloud-late-closed` (`lane`, `note`) says that a VM came up
 after Drover stopped waiting for it, and that its unused lane was closed. See
 [cloud lanes](configuration.md#cloud-lanes).
+
+A fix on a cloud VM has events of its own, and no `spawn-fix` or `lane-ended`:
+
+| Event | Fields | Meaning |
+|---|---|---|
+| `cloud-fix-started` | `pr`, `head_sha`, `round`, `reason`, `lane`, `branch` | The lane is about to get its prompt. |
+| `cloud-fix-ended` | `lane`, `pr`, `round`, `branch`, `head_sha`, `published`, `result`, `kept`, and also `reason`, `text`, `unsaved_lost` | The issue is free again. `published` says whether the result is on the PR, and `reason` why not. `result` is the VM's last commit, `kept` lists the refs of all commits, `text` is the ref of a text that was not published, and `unsaved_lost` says that changes the agent had not committed are gone. |
+| `cloud-fix-kept` | `lane`, `folder`, `branch`, `reason` | The lane's folder and branch stay for good. |
+| `cloud-machine-up` | `lane`, `machine`, `vm_ttl_mins`, `told` | The VM may still be up after its lane ended. |
+| `cloud-fallback` | `pr`, `head_sha`, `reason`, and `lane` and `machine` if they are known | The fix runs on this host instead. There is one event for each failed start. `machine` is a VM that Shed could not delete. |
+
+While a cloud fix is out, removing its issue from the queue fails with that reason.
 
 `lane-closed` (`lane`, `temp_folder_until`, `still_running`) says what a lane left on this host when Drover closed it,
 also when a new lane of the same name took its place or its first prompt failed.

@@ -1,7 +1,10 @@
+use crate::db::{ExpectedPrState, Store};
+use crate::model::cloud::run::CloudRun;
 use crate::model::{IssueStage, QueueEntry, WorkflowState};
 use anyhow::{Context, Result};
 use drover_base::lockfile::{self, Mode};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -78,6 +81,46 @@ fn answer(listener: &TcpListener, reply: impl FnOnce() -> Option<String>) -> Res
     Ok(request)
 }
 
+/// A cloud fix of PR 2 for `issue`, as Drover reserves it.
+#[must_use]
+pub fn cloud_run(repo: &str, issue: u64) -> CloudRun {
+    let id = format!("{issue:016x}");
+    CloudRun {
+        repo: repo.into(),
+        issue,
+        pr: 2,
+        branch: "issue-1".into(),
+        base: "staging".into(),
+        from: "aaa".into(),
+        upstream: "bbb".into(),
+        text: "Fixes #1".into(),
+        round: 1,
+        reason: "checks failed".into(),
+        back_to: Some((IssueStage::Checking, None)),
+        lane: format!("drv-{repo}-{issue}-fix-{id}"),
+        folder: PathBuf::from(format!("/nowhere/cloud-fix-{id}")),
+        local_branch: format!("drover-cloud/{id}"),
+        id,
+        ..CloudRun::default()
+    }
+}
+
+/// Queue `issue` with PR 2 and give it to a cloud fix.
+pub fn lend(store: &Store, repo: &str, issue: u64) -> Result<CloudRun> {
+    let entry = QueueEntry {
+        pr_number: Some(2),
+        ..queue_entry(repo, issue, 0, IssueStage::Checking)
+    };
+    store.queue_upsert(&entry)?;
+    let mut run = cloud_run(repo, issue);
+    let expected = (entry.stage, &ExpectedPrState::from_entry(&entry));
+    anyhow::ensure!(
+        store.reserve_cloud_run(&mut run, expected, &HashSet::new())?,
+        "not reserved"
+    );
+    Ok(run)
+}
+
 pub fn test_git(dir: &Path, args: &[&str]) -> Result<String> {
     test_git_env(dir, args, &[])
 }
@@ -152,6 +195,34 @@ fn shared_in(root: &Path, name: &str, recipe: &str, build: impl FnOnce(&Path) ->
         std::fs::write(&ready, "")?;
     }
     Ok(dir)
+}
+
+/// Make every save fail that turns a row of `table` into one that `when` describes, as if Drover stopped right before it.
+pub fn stop_before(store: &Store, stop: Option<(&str, &str)>) -> Result<()> {
+    store
+        .conn
+        .execute_batch("DROP TRIGGER IF EXISTS stops_new; DROP TRIGGER IF EXISTS stops_old;")?;
+    if let Some((table, when)) = stop {
+        for (name, change) in [("stops_new", "INSERT"), ("stops_old", "UPDATE")] {
+            store.conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER {name} BEFORE {change} ON main.{table} WHEN {when} \
+                 BEGIN SELECT RAISE(ABORT, 'Drover stops here'); END;"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// The owner stops every cloud fix as soon as a save turns it into one that `when` describes.
+pub fn owner_stops_at(store: &Store, when: Option<&str>) -> Result<()> {
+    store.conn.execute_batch("DROP TRIGGER IF EXISTS owner_stops;")?;
+    if let Some(when) = when {
+        store.conn.execute_batch(&format!(
+            "CREATE TEMP TRIGGER owner_stops AFTER UPDATE OF data ON main.cloud_runs WHEN {when} \
+             BEGIN UPDATE cloud_runs SET stopped = 1 WHERE id = NEW.id; END;"
+        ))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

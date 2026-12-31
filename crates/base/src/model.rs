@@ -1,6 +1,7 @@
 mod agent_key;
 mod checked;
 mod claim;
+pub mod cloud;
 pub mod events;
 mod failed;
 mod in_flight;
@@ -492,6 +493,8 @@ pub struct WorkflowState {
     /// A failed cloud start may still finish, so a cloud lane under the impl lane's name is unused and not a result.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloud_late: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixes_here: Option<String>,
     /// Set while Shed has not confirmed that a cloud lane's commits came back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_unclosed: Option<CloudUnclosed>,

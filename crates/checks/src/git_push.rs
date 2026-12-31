@@ -8,7 +8,10 @@ use drover_leakscan::{scan_commits, scan_labeled_texts, ScanReport};
 use std::path::Path;
 use std::process::Command;
 
+pub mod fix;
+pub mod fix_git;
 mod outgoing;
+pub mod run_folder;
 
 pub use outgoing::Frozen;
 

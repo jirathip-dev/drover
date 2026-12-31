@@ -160,6 +160,10 @@ pub trait WorktreeManager: Send + Sync {
         None
     }
 
+    fn root(&self) -> Option<&Path> {
+        None
+    }
+
     fn clear_old_copies(&self, _repo_name: &str, _issue: u64, _lanes: &dyn LaneRunner) -> Option<OldCopies> {
         None
     }
@@ -238,6 +242,10 @@ impl WorktreeManager for GitWorktreeManager {
 
     fn issue_worktree(&self, repo_name: &str, _cfg: &RepoConfig, issue: u64) -> Option<PathBuf> {
         Some(self.work_dir.join(repo_name).join(format!("issue-{issue}")))
+    }
+
+    fn root(&self) -> Option<&Path> {
+        Some(&self.work_dir)
     }
 
     fn clear_old_copies(&self, repo_name: &str, issue: u64, lanes: &dyn LaneRunner) -> Option<OldCopies> {

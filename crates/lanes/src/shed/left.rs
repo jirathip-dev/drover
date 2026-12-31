@@ -1,7 +1,7 @@
 use super::background::Processes;
 use super::cloud_close::{self, on_cloud, Closed};
 use super::lane_tmp::Claim;
-use super::{LaneRunner, ShedRunner, SpawnSpec, CLOUD_WAIT};
+use super::{paused_candidate, LaneRunner, ShedRunner, SpawnSpec, CLOUD_WAIT};
 use crate::config::RepoConfig;
 use crate::db::StoreAccess;
 use crate::model::LaneInfo;
@@ -142,10 +142,26 @@ impl Below {
     }
 }
 
+pub fn close_paused_lane(lanes: &dyn LaneRunner, repo: &str, lane: &LaneInfo) -> Result<Option<Closed>> {
+    let current = lanes.list_lanes(Some(repo))?;
+    if !current.iter().any(|now| {
+        now.name == lane.name
+            && now.issue == lane.issue
+            && now.role == lane.role
+            && now.cwd == lane.cwd
+            && now.since == lane.since
+            && paused_candidate(now, repo)
+    }) {
+        return Ok(None);
+    }
+    lanes.close_lane(&lane.name).map(Some)
+}
+
 impl ShedRunner {
     pub(super) fn close_and_clean(&self, name: &str) -> Result<Closed> {
         let mut client = self.client();
         let term = client.get(name).ok();
+        term.as_ref().map_or(Ok(()), super::cloud_runs::ensure_same_run)?;
         let cloud = term.as_ref().filter(|term| on_cloud(term));
         if cloud.is_some() {
             client = client.timeout(Some(CLOUD_WAIT));

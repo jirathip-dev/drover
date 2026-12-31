@@ -7,6 +7,7 @@ use crate::model::IssueStage;
 use crate::triage::CloseWhy;
 use crate::waiting::WaitKind;
 use anyhow::Result;
+use drover_store::test_support::lend;
 
 fn err_text<T>(r: Result<T>) -> String {
     r.err().map_or_else(String::new, |e| format!("{e:#}"))
@@ -174,6 +175,16 @@ fn triage_refuses_live_issues_and_closes_idle_ones() -> Result<()> {
     assert!(comments
         .iter()
         .any(|(n, c)| *n == idle.number && c.starts_with("triage: duplicate: #4")));
+    Ok(())
+}
+
+#[test]
+fn triage_does_not_gather_an_issue_that_a_cloud_fix_has() -> Result<()> {
+    let (svc, host, _lanes) = demo_service(RepoConfig::default())?;
+    let stray = host.create_issue("follow-up: [bug] cache misses on restart", "", &[])?;
+    svc.with_store(|s| lend(s, "demo", stray.number))?;
+    assert!(err_text(svc.triage_gather("demo", "test")).contains("stays in the queue"));
+    assert_eq!(host.get_issue(stray.number)?.state, "open");
     Ok(())
 }
 
@@ -373,6 +384,11 @@ fn triage_close_refuses_a_closed_issue_and_leaves_no_note_when_the_close_fails()
     let idle = host.create_issue("Idle", "", &[])?;
     let dup_of = host.create_issue("Original", "", &[])?;
     let ev = format!("#{}", dup_of.number);
+    svc.with_store(|s| lend(s, "demo", dup_of.number))?;
+    let by = format!("#{}", idle.number);
+    let lent = svc.triage_close("demo", dup_of.number, CloseWhy::Done, &by, "test");
+    assert!(err_text(lent).contains("stays in the queue"));
+    assert_eq!(host.get_issue(dup_of.number)?.state, "open");
     host.with_state(|s| {
         s.fail_close_issue.insert(idle.number);
     })?;

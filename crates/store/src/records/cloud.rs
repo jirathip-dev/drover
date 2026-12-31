@@ -1,6 +1,7 @@
 use crate::model::{CloudUnclosed, QueueEntry};
 
 pub const LEFT_NOTE: &str = "cloud_left";
+pub(crate) const FIX_LEFT_NOTE: &str = "cloud_fix_left";
 
 pub fn remember_left(entry: &mut QueueEntry, left: &str) {
     entry.workflow.notes.insert(LEFT_NOTE.into(), left.into());

@@ -13,14 +13,22 @@ const GONE: &str = "the lane is gone from Shed";
 const UNTRACKED: &str = "Shed did not confirm its end, and `shed ls` shows why";
 
 pub fn left_section(entry: &QueueEntry) -> String {
-    entry.workflow.notes.get(LEFT_NOTE).map_or_default(|left| {
-        format!(
-            "\n## Work a cloud lane left behind\n\
-             An earlier lane ran on a cloud VM, and this branch may lack some of its commits. Shed said: {left}\n\
-             A `refs/shed-cloud/<commit>` named there is a ref in this repository. Look at it with `git log` before you \
-             start, and bring over what is still right. Check that work the branch already has is finished.\n"
-        )
-    })
+    entry
+        .workflow
+        .notes
+        .get(LEFT_NOTE)
+        .map_or_default(|left| tell_left(left))
+}
+
+/// Tells a lane on this host what a cloud lane left behind.
+pub fn tell_left(left: &str) -> String {
+    format!(
+        "\n## Work a cloud lane left behind\n\
+         An earlier lane ran on a cloud VM, and this branch may lack some of its commits. What is known: {left}\n\
+         A `refs/shed-cloud/<commit>` or `refs/drover/<name>` named there is a ref in this repository. Look at it \
+         with `git log` before you start, and bring over what is still right. Check that work the branch already \
+         has is finished.\n"
+    )
 }
 
 pub fn has_cloud_lane(lanes: &dyn LaneRunner, repo: &str, name: &str) -> Result<bool> {

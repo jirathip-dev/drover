@@ -823,7 +823,7 @@ fn lane_ctx<'a>(
         accounts: crate::liveness::LaneAccounts::default(),
         slots: None,
         unclosed: super::unused::Survivors::default(),
-        cloud: false,
+        cloud: crate::config::cloud::MayUse::default(),
         trusted_authors: &[],
     }
 }

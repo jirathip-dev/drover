@@ -370,7 +370,7 @@ impl DroverService {
         actor: &str,
     ) -> Result<TriageReport> {
         let all = self.read_cfg()?;
-        let cfg = (all.repo(repo)?, all.cloud.allows(repo));
+        let cfg = (all.repo(repo)?, all.cloud.allows(repo).any());
         cfg.0.refuse_typed_names([("`--why` text", why.unwrap_or_default())])?;
         let (members, entry) =
             self.with_store(|s| Ok((s.bundle_members(repo, bundle)?, s.queue_get(repo, bundle)?)))?;

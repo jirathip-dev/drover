@@ -109,10 +109,12 @@ impl QueueEntry {
         self.workflow.review_rounds.fix = None;
     }
 
-    /// Why the interrupted fix round at `head` was started. `None` once the head moved or another stage began.
+    /// Why the fix round at `head` was started, if it goes on: in stage `Fix`, or if a cloud lane left it unfinished.
     pub fn interrupted_fix(&self, head: &str) -> Option<&str> {
         let fix = self.workflow.review_rounds.fix.as_ref()?;
-        let goes_on = self.stage == IssueStage::Fix && fix.interrupted && fix.head.eq_ignore_ascii_case(head);
+        let cloud_failed = self.workflow.fixes_here.is_some();
+        let in_round = self.stage == IssueStage::Fix || (self.stage == IssueStage::Queued && cloud_failed);
+        let goes_on = in_round && fix.interrupted && fix.head.eq_ignore_ascii_case(head);
         goes_on.then_some(fix.reason.as_str())
     }
 

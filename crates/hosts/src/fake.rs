@@ -58,6 +58,7 @@ pub struct FakeState {
     pub fail_edit_issue: BTreeSet<u64>,
     pub fail_update_pr: BTreeSet<u64>,
     pub busy_update_pr: u32,
+    pub refuse_update_pr: bool,
     pub pr_edits: Vec<(u64, Option<String>, Option<String>)>,
     pub fail_mark_ready: BTreeSet<u64>,
     pub ignore_mark_ready: BTreeSet<u64>,
@@ -380,6 +381,11 @@ impl RepoHost for FakeHost {
         self.with_state(|s| {
             if s.fail_update_pr.contains(&pr_number) {
                 return Err(anyhow!("host refused editing PR #{pr_number}"));
+            }
+            if s.refuse_update_pr {
+                return Err(anyhow!(
+                    "anvil HTTP 422 on PATCH /repos/demo/prs/{pr_number}: not this text"
+                ));
             }
             if s.busy_update_pr > 0 {
                 s.busy_update_pr -= 1;

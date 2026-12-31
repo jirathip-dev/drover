@@ -1,10 +1,20 @@
-use super::Bounds;
+use super::{Bounds, INDEX_LOCK};
 use crate::config::RepoConfig;
 use crate::git::{git_until, git_with_auth};
 use crate::process::Clock;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use std::path::Path;
 use std::time::Duration;
+
+const PENDING_OPERATIONS: [&str; 7] = [
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-apply",
+    "rebase-merge",
+    "sequencer",
+    "BISECT_START",
+    INDEX_LOCK,
+];
 
 type Git<'a> = &'a dyn Fn(&[&str]) -> Result<String>;
 
@@ -44,6 +54,10 @@ pub fn is_dirty(cfg: &RepoConfig, cwd: &Path) -> Result<bool> {
     dirty(cwd, &|args| git_with_auth(cfg, args, Some(cwd)))
 }
 
+pub fn pending_operation(cfg: &RepoConfig, cwd: &Path) -> Result<Option<&'static str>> {
+    pending(cwd, &|args| git_with_auth(cfg, args, Some(cwd)))
+}
+
 pub fn edited_files(cfg: &RepoConfig, cwd: &Path) -> Result<Vec<String>> {
     edited(&|args| git_with_auth(cfg, args, Some(cwd)))
 }
@@ -56,8 +70,27 @@ fn branch(git: Git<'_>) -> Result<String> {
     Ok(git(&["branch", "--show-current"])?.trim().to_owned())
 }
 
-fn dirty(cwd: &Path, git: Git<'_>) -> Result<bool> {
+pub(crate) fn dirty(cwd: &Path, git: Git<'_>) -> Result<bool> {
     Ok(!edited(git)?.is_empty() || merging(cwd, git)?.is_some())
+}
+
+pub(crate) fn pending(cwd: &Path, git: Git<'_>) -> Result<Option<&'static str>> {
+    let mut args = vec!["rev-parse"];
+    for marker in PENDING_OPERATIONS {
+        args.extend(["--git-path", marker]);
+    }
+    let paths = git(&args)?;
+    let paths: Vec<&str> = paths.lines().collect();
+    ensure!(
+        paths.len() == PENDING_OPERATIONS.len(),
+        "cannot resolve Git operation markers"
+    );
+    for (marker, path) in PENDING_OPERATIONS.into_iter().zip(paths) {
+        if cwd.join(path).try_exists()? {
+            return Ok(Some(marker));
+        }
+    }
+    Ok(None)
 }
 
 fn merging(cwd: &Path, git: Git<'_>) -> Result<Option<String>> {

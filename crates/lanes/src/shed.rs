@@ -1,5 +1,7 @@
 mod background;
 pub(crate) mod cloud_close;
+pub(crate) mod cloud_runs;
+pub mod fake_runs;
 pub(crate) mod lane_tmp;
 mod left;
 mod open_call;
@@ -7,16 +9,18 @@ mod refused;
 pub mod start;
 pub(crate) mod turn;
 
+use crate::cloud::runs::CloudRuns;
 use crate::model::{binding_window, normalize_windows, AccountInfo, LaneInfo, QuotaWindow};
 use anyhow::{anyhow, Context, Result};
 use background::{background_child, background_held, Processes};
 use cloud_close::on_cloud;
 pub use cloud_close::{Closed, MayRun, Seen, StillOpen};
+pub use cloud_runs::has_paused_work;
 pub use drover_base::jobs::default_lane_name;
 use drover_base::jobs::LANE_NAME_PREFIX;
 use lane_tmp::Claim;
 pub use lane_tmp::{EarlyLaneTmp, PrunedLaneTmp};
-pub use left::{close_recorded, spawn_recorded, Left};
+pub use left::{close_paused_lane, close_recorded, spawn_recorded, Left};
 pub use refused::{ensure_lane_name, NotOurLane};
 use serde_json::{json, Map, Value};
 use shed_client::proto::{
@@ -66,6 +70,10 @@ pub trait LaneRunner: Send + Sync {
 
     fn spawn_cloud_lane(&self, _spec: &SpawnSpec, _upstream: &str) -> Result<LaneInfo> {
         Err(anyhow!("this lane runner has no cloud"))
+    }
+
+    fn cloud_runs(&self) -> Option<&dyn CloudRuns> {
+        None
     }
 
     fn start_lane(&self, spec: &SpawnSpec, upstream: Option<&str>, _closed: &mut Vec<Left>) -> Result<LaneInfo> {
@@ -243,6 +251,7 @@ impl ShedRunner {
             }
             Err(e) => return Err(e).with_context(|| format!("inspecting shed lane `{name}` before {action}")),
         };
+        cloud_runs::ensure_same_run(&term)?;
         if let Some(owner) = term
             .labels
             .get(OWNER_LABEL_KEY)
@@ -336,10 +345,6 @@ fn may_have_started(err: &anyhow::Error) -> bool {
     !matches!(err.downcast_ref(), Some(shed_client::Error::Rpc(_)))
 }
 
-pub(crate) fn is_vm_limit(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| cause.to_string().contains(VM_LIMIT))
-}
-
 #[must_use]
 pub fn is_reapable_lane_state(state: &str) -> bool {
     matches!(state, "asleep" | "hibernated" | "done" | "exited" | "gone")
@@ -404,21 +409,6 @@ fn terminal_since(
 
 pub fn paused_candidate(lane: &LaneInfo, repo: &str) -> bool {
     lane.repo.as_deref() == Some(repo) && is_drover_lane_name(&lane.name) && is_reapable_lane_state(&lane.state)
-}
-
-pub fn close_paused_lane(lanes: &dyn LaneRunner, repo: &str, lane: &LaneInfo) -> Result<Option<Closed>> {
-    let current = lanes.list_lanes(Some(repo))?;
-    if !current.iter().any(|now| {
-        now.name == lane.name
-            && now.issue == lane.issue
-            && now.role == lane.role
-            && now.cwd == lane.cwd
-            && now.since == lane.since
-            && paused_candidate(now, repo)
-    }) {
-        return Ok(None);
-    }
-    lanes.close_lane(&lane.name).map(Some)
 }
 
 fn acp_session_telemetry(
@@ -629,6 +619,10 @@ impl LaneRunner for ShedRunner {
         }
     }
 
+    fn cloud_runs(&self) -> Option<&dyn CloudRuns> {
+        Some(self)
+    }
+
     fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
         let client = self.client();
         Self::verify_drover_lane(&client, name, "read")?;
@@ -679,6 +673,7 @@ impl LaneRunner for ShedRunner {
     }
 
     fn send_lane(&self, name: &str, text: &crate::cloud::Cleared<'_>) -> Result<()> {
+        self.ensure_same_lane(name)?;
         self.client()
             .prompt(name, text)
             .with_context(|| format!("sending to shed lane `{name}`"))
@@ -740,6 +735,7 @@ pub struct FakeLaneState {
     pub cloud_asked: Vec<String>,
     /// When set, `spawn_cloud_lane` fails as Shed does while this many cloud lanes are here.
     pub cloud_max: Option<usize>,
+    pub runs: fake_runs::FakeRuns,
     /// `accounts`' rows, per provider.
     pub accounts: BTreeMap<String, Vec<AccountInfo>>,
 }
@@ -842,6 +838,10 @@ impl LaneRunner for FakeLaneRunner {
             s.spawned.push(spec.clone());
             info
         })
+    }
+
+    fn cloud_runs(&self) -> Option<&dyn CloudRuns> {
+        Some(self)
     }
 
     fn read_lane(&self, name: &str, lines: usize) -> Result<String> {
@@ -1285,7 +1285,7 @@ pub(crate) mod tests {
         for (server, limit) in [(&refused, false), (&full, true)] {
             let runner = ShedRunner::beside(server);
             let err = runner.spawn_cloud_lane(&spec, "refs/remotes/origin/staging").err();
-            assert_eq!(err.as_ref().map(super::is_vm_limit), Some(limit), "{err:?}");
+            assert_eq!(err.as_ref().map(super::cloud_runs::is_vm_limit), Some(limit), "{err:?}");
         }
 
         let ignored = cloud_server("host")?;

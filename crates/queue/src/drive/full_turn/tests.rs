@@ -7,7 +7,7 @@ use crate::drive::batch::rounds::tests::batch;
 use crate::drive::batch::Verdict;
 use crate::drive::checks::repeat::tests::Rig;
 use crate::drive::checks::{Check, Held, Ran, Watch};
-use crate::drive::fix_check::handoff;
+use crate::drive::fix_check::{handoff, steps_there};
 use crate::heavy::commands::{Permit, Turns, TURN_WAIT};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
@@ -83,6 +83,8 @@ fn issue_527_two_fix_lanes_after_two_failed_rounds_do_not_run_the_full_check_at_
             assert!(said.contains(&full), "missing {full} in {said}");
             let whole = format!("{} --base", needs::gatekeeper_check_cmd());
             assert_eq!(said.matches(&whole).count(), 1, "a full check without a turn: {said}");
+            let there = steps_there(&rig.cfg, &entry, 7, &rig.cwd);
+            assert!(there.contains(&whole) && !there.contains("full-check"), "{there}");
             held.push(lane(&turns, issue)?);
         }
         assert_eq!(held.iter().flatten().count(), 1, "one full check at a time");

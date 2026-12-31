@@ -43,7 +43,7 @@ pub struct CleanReport {
 }
 
 pub(crate) fn lane_prunable(lane: &LaneInfo, entries: &[QueueEntry]) -> Option<String> {
-    if lane.is_live() {
+    if lane.is_live() || crate::model::cloud::run::run_of(&lane.name).is_some() {
         return None;
     }
     let repo = lane.repo.as_deref()?;
