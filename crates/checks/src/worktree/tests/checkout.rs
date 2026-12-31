@@ -209,6 +209,37 @@ fn pending_operation_reports_each_marker_in_a_linked_worktree() -> Result<()> {
 }
 
 #[test]
+fn issue_589_a_new_file_in_a_new_folder_is_named_whatever_git_status_is_set_to_show() -> Result<()> {
+    use crate::worktree::{edited_files, is_dirty, manager::GitWorktreeManager, Bounds};
+    let tmp = crate::scratch::ScratchDir::new("untracked")?;
+    git(&tmp, &["init", "-q", "-b", "staging"])?;
+    git(&tmp, &["commit", "-q", "--allow-empty", "-m", "base"])?;
+    std::fs::create_dir(tmp.join("proptest-regressions"))?;
+    std::fs::write(tmp.join("proptest-regressions/laws.txt"), "case")?;
+    let cfg = RepoConfig::default();
+    let trees = GitWorktreeManager {
+        work_dir: tmp.to_path_buf(),
+    };
+    for shown in [None, Some("no"), Some("normal")] {
+        if let Some(shown) = shown {
+            git(&tmp, &["config", "status.showUntrackedFiles", shown])?;
+        }
+        let bounds = Bounds {
+            limit: None,
+            stop: None,
+            hold: None,
+            keep: None,
+        };
+        let seen = trees.checkout_within(&cfg, &tmp, &bounds)?;
+        assert_eq!(seen.edited, ["proptest-regressions/laws.txt"], "{shown:?}");
+        assert_eq!(seen.dirty, Some(true), "{shown:?}");
+        assert_eq!(edited_files(&cfg, &tmp)?, seen.edited, "{shown:?}");
+        assert!(is_dirty(&cfg, &tmp)?, "{shown:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn preparation_never_moves_a_clean_checkout_under_a_live_editor() -> Result<()> {
     use crate::shed::FakeLaneRunner;
     use crate::worktree::manager::GitWorktreeManager;

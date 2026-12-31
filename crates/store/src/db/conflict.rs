@@ -58,6 +58,32 @@ impl Store {
         }
         Ok(FixAttempt { events, reason })
     }
+
+    /// Whether a check used the checkout of an issue after its last impl or fix lane there, and nobody queued the issue anew since.
+    pub fn checked_after_lanes(&self, repo: &str, issue: u64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE((SELECT kind IN ('checks-started', 'checks-taken-back') FROM events
+             WHERE repo = ?1 AND issue = ?2
+             AND kind IN ('checks-started', 'checks-taken-back', 'lane-ended', 'spawn-impl', 'spawn-fix',
+                          'cloud-fix-started', 'queued', 'dequeued')
+             ORDER BY seq DESC LIMIT 1), 0)",
+            params![repo, i64::try_from(issue)?],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether an ask of an issue was answered after its last impl or fix lane, and nobody queued the issue anew since.
+    pub fn answered_after_lanes(&self, repo: &str, issue: u64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE((SELECT kind = 'ask-answered' FROM events
+             WHERE repo = ?1 AND issue = ?2
+             AND kind IN ('ask-answered', 'lane-ended', 'spawn-impl', 'spawn-fix', 'cloud-fix-started', 'queued',
+                          'dequeued')
+             ORDER BY seq DESC LIMIT 1), 0)",
+            params![repo, i64::try_from(issue)?],
+            |r| r.get(0),
+        )?)
+    }
 }
 
 #[cfg(test)]
@@ -111,6 +137,44 @@ mod tests {
         start(&store, 3, "more")?;
         end(&store, Some(STALLED))?;
         assert_eq!(found(&store)?, (ended, Some("more".into())), "another round");
+        Ok(())
+    }
+
+    #[test]
+    fn issue_589_a_check_counts_as_the_last_user_of_a_checkout_until_a_lane_or_a_new_start() -> Result<()> {
+        let store = Store::open_memory()?;
+        let last = |kind: &str| {
+            store.append_event("demo", Some(1), kind, "t", &json!({}))?;
+            store.checked_after_lanes("demo", 1)
+        };
+        for start in ["checks-started", "checks-taken-back"] {
+            assert!(last(start)?, "{start}");
+            for since in ["checks-stale", "checks-fail", "ask-opened", "ask-answered"] {
+                assert!(last(since)?, "{since}");
+            }
+            for user in ["spawn-fix", "lane-ended", "cloud-fix-started", "queued"] {
+                assert!(last("checks-started")? && !last(user)?, "{user}");
+            }
+        }
+        assert!(!store.checked_after_lanes("demo", 2)?);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_589_an_answer_counts_until_a_lane_or_a_new_start() -> Result<()> {
+        let store = Store::open_memory()?;
+        let last = |kind: &str| {
+            store.append_event("demo", Some(1), kind, "t", &json!({}))?;
+            store.answered_after_lanes("demo", 1)
+        };
+        assert!(!last("ask-opened")?);
+        for since in ["spawn-fix", "lane-ended", "cloud-fix-started", "queued"] {
+            assert!(
+                last("ask-answered")? && last("checks-fail")? && !last(since)?,
+                "{since}"
+            );
+        }
+        assert!(last("ask-answered")? && !store.answered_after_lanes("demo", 2)?);
         Ok(())
     }
 }

@@ -4,6 +4,7 @@ use crate::drive::lookup::tests::{acted, at_its_limit, silent_after_a_nudge, tel
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
 use crate::liveness::RETRY_LANE_OPTION;
+use crate::model::{ONE_MORE_ROUND_OPTION, RETRY_MERGE_OPTION};
 use crate::scratch::ScratchDir;
 use crate::shed::FakeLaneRunner;
 use crate::test_support::drive_demo;
@@ -14,6 +15,7 @@ use std::path::PathBuf;
 
 const FIX: &str = "drv-demo-1-fix";
 const RESUMED: &str = "(Resume the interrupted fix in place.";
+const SETTLES: &str = "(Settle the uncommitted edits in the checkout. Not committed: file.";
 
 #[derive(Clone, Copy, Debug)]
 enum Stop {
@@ -78,6 +80,33 @@ impl Rig {
         rig.tick("spawned fix round 1")?;
         assert!(git(&rig.wt, &["merge", "--no-edit", "origin/staging"]).is_err());
         std::fs::write(rig.wt.join("file"), "half resolved")?;
+        Ok(rig)
+    }
+
+    fn checked(tag: &str, max_rounds: u32, ended: &str) -> Result<Self> {
+        let mut rig = Self::new(&format!("checked-{tag}"), max_rounds, "other")?;
+        rig.cfg.update_before_review = false;
+        let (code, told) = match ended {
+            "checks failed" => (1, ended),
+            _ => (0, "checks do not count: checkout changed (file)"),
+        };
+        rig.cfg.check_cmd = Some(format!("echo case >>file; echo law 7 broke; exit {code}"));
+        rig.tick(told)?;
+        rig.cfg.update_before_review = true;
+        Ok(rig)
+    }
+
+    fn question(&self) -> Result<(String, String)> {
+        let asks = self.store.list_asks(Some("demo"), true)?;
+        let [ask] = asks.as_slice() else {
+            return Err(anyhow!("expected one ask: {asks:?}"));
+        };
+        Ok((ask.id.clone(), ask.question.clone()))
+    }
+
+    fn settling(tag: &str, max_rounds: u32) -> Result<Self> {
+        let rig = Self::checked(tag, max_rounds, "checks failed")?;
+        rig.tick(&format!("spawned fix round 1 {SETTLES}"))?;
         Ok(rig)
     }
 
@@ -257,4 +286,99 @@ fn issue_148_a_stopped_rebase_lane_goes_on_with_its_local_edits() -> Result<()> 
         assert_eq!(rig.checkout()?, before, "{how:?}");
     }
     Ok(())
+}
+
+#[test]
+fn issue_589_edits_after_a_check_go_to_a_lane_once_nobody_else_is_there_also_when_staging_moved() -> Result<()> {
+    for (ended, mergeable, then) in [
+        ("checks passed", true, "Then integrate origin/staging safely."),
+        ("checks passed", false, "is for: merge conflict with staging."),
+        ("checks failed", true, "is for: checks failed."),
+    ] {
+        let rig = Rig::checked(&format!("{mergeable}-{ended}").replace(' ', "-"), 1, ended)?;
+        rig.host
+            .with_state(|s| s.prs.values_mut().for_each(|p| p.mergeable = mergeable))?;
+        let before = rig.checkout()?;
+        running_editor(&rig.lanes, &rig.wt)?;
+        let held = rig.drive()?;
+        assert!(!acted(&held, "spawned fix"), "{then}: {held:?}");
+        rig.lanes.with_state(|s| s.lanes.remove("editor"))?;
+        let actions = rig.drive()?;
+        tells(&actions, &[&format!("spawned fix round 1 {SETTLES}"), then]);
+        assert_eq!(rig.checkout()?, before, "{then}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_589_edits_after_a_check_that_do_not_fit_the_pr_ask_the_owner_once() -> Result<()> {
+    let rig = Rig::checked("other", 3, "checks passed")?;
+    git(&rig.wt, &["switch", "-qc", "mine"])?;
+    let before = rig.checkout()?;
+    rig.drive()?;
+    rig.drive()?;
+    let (_, asked) = rig.question()?;
+    let why = "checkout or published head changed. Uncommitted files: file.";
+    assert!(asked.contains(why), "{asked}");
+    assert_eq!(rig.checkout()?, before);
+    Ok(())
+}
+
+#[test]
+fn issue_589_a_round_the_owner_grants_after_a_failed_check_goes_on_with_its_edits() -> Result<()> {
+    let mut rig = Rig::checked("granted", 0, "checks failed")?;
+    rig.drive()?;
+    let (ask, asked) = rig.question()?;
+    let named = "Uncommitted files: file. Drover left them as they are";
+    assert!(
+        asked.contains("failed checks after 0 rounds") && asked.contains(named),
+        "{asked}"
+    );
+    rig.store.answer_ask(&ask, ONE_MORE_ROUND_OPTION, "owner")?;
+    rig.cfg.max_rounds = 1;
+    rig.tick(&format!("spawned fix round 1 {SETTLES}"))
+}
+
+#[test]
+fn issue_589_an_edit_that_a_settling_lane_leaves_asks_the_owner_instead_of_another_round() -> Result<()> {
+    let rig = Rig::settling("left", 3)?;
+    let before = rig.checkout()?;
+    rig.lanes.finish_lane(FIX, 0, "file is unclear")?;
+    for answer in [None, Some(RETRY_MERGE_OPTION)] {
+        if let Some(answer) = answer {
+            rig.store.answer_ask(&rig.question()?.0, answer, "owner")?;
+        }
+        let actions = [rig.drive()?, rig.drive()?].concat();
+        assert!(!acted(&actions, "spawned fix"), "{actions:?}");
+        let (_, asked) = rig.question()?;
+        assert!(asked.contains("Uncommitted files: file."), "{asked}");
+        assert_eq!(asked.contains("after your last answer"), answer.is_some(), "{asked}");
+    }
+    assert_eq!(rig.checkout()?, before);
+    Ok(())
+}
+
+#[test]
+fn issue_589_a_settling_lane_that_drover_stopped_goes_on_until_it_ends_by_itself() -> Result<()> {
+    for how in [Stop::Stall, Stop::Rotation] {
+        let rig = Rig::settling(&format!("cut-{how:?}"), 3)?;
+        rig.stop_tells(how, &format!("spawned fix round 1 {RESUMED}"))?;
+        assert_eq!(rig.store.list_asks(Some("demo"), true)?.len(), 0, "{how:?}");
+        rig.lanes.finish_lane(FIX, 0, "file is unclear")?;
+        rig.drive()?;
+        let (_, asked) = rig.question()?;
+        assert!(asked.contains("Uncommitted files: file."), "{how:?}: {asked}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_589_a_round_the_owner_grants_after_a_settling_lane_goes_on_with_its_edits() -> Result<()> {
+    let rig = Rig::settling("regranted", 1)?;
+    rig.lanes.finish_lane(FIX, 0, "file is unclear")?;
+    rig.drive()?;
+    let (ask, asked) = rig.question()?;
+    assert!(asked.contains("Uncommitted files: file."), "{asked}");
+    rig.store.answer_ask(&ask, ONE_MORE_ROUND_OPTION, "owner")?;
+    rig.tick(&format!("spawned fix round 1 {RESUMED}"))
 }

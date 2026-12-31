@@ -1,8 +1,11 @@
-use super::{Check, Ran, Reservation, Watch};
+use super::outdated::{CHECKOUT_CHANGED, CHECKOUT_LIMIT};
+use super::{Check, Outdated, Ran, Reservation, ResultAtHead, Watch, STALE};
 use crate::config::RepoConfig;
-use crate::db::{Store, StoreAccess};
+use crate::db::{ExpectedPrState, Store, StoreAccess};
 use crate::drive::slot::Slot;
-use crate::drive::WorktreeManager;
+use crate::drive::{DriveReport, WorktreeManager};
+use crate::host::RepoHost;
+use crate::model::AskRecord;
 use anyhow::Result;
 use serde_json::json;
 use std::sync::Arc;
@@ -44,5 +47,34 @@ impl Check {
             |held| held.watch(&stop, None),
         );
         self.run(cfg, store, worktrees, actor, Duration::ZERO, &watch)
+    }
+
+    pub(in crate::drive) fn publish_inline(
+        self,
+        result: ResultAtHead,
+        cfg: &RepoConfig,
+        store: StoreAccess<'_>,
+        (host, worktrees): (&dyn RepoHost, &dyn WorktreeManager),
+        expected: &ExpectedPrState,
+        actor: &str,
+        opened: &mut Vec<AskRecord>,
+        report: &mut DriveReport,
+    ) -> Result<()> {
+        let seen = self.checked_out(cfg, worktrees, &|| false, CHECKOUT_LIMIT)?;
+        let Some(files) = seen.blocks(!result.ok) else {
+            return self.publish(result, cfg, store, host, expected, actor, opened, report);
+        };
+        let outdated = Outdated {
+            now: host.get_pr_fresh(self.pr).ok(),
+            reason: CHECKOUT_CHANGED,
+            files,
+        };
+        let (repo, issue) = (&self.entry.repo, self.entry.issue);
+        store.with(|s| s.append_event(repo, Some(issue), STALE, actor, &self.stale(&outdated)))?;
+        self.say_stale(&outdated, cfg.paused, store)?;
+        let (pr, why) = (self.pr, outdated.said());
+        let line = format!("{repo}#{issue}: PR #{pr} checks do not count: {why}");
+        report.actions.push(line);
+        Ok(())
     }
 }

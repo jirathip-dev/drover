@@ -147,11 +147,7 @@ impl Check {
             limit,
             ready: &|limit| worktrees.confirm_base(cfg, &self.cwd, &bounds(limit)),
             run: &run,
-            note: &|again| {
-                self.may_repeat(watch, stop.as_deref(), cfg, store, worktrees)?;
-                self.kept.forget();
-                self.note_repeat(again, cfg, store, actor)
-            },
+            note: &|again| self.repeats(again, watch, stop.as_deref(), cfg, store, worktrees, actor),
         };
         let only = remote.map(|p| p.left.as_slice());
         let first = First {

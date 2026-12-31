@@ -196,6 +196,8 @@ impl Rig {
         let bin = self.dir.join("bin");
         std::fs::create_dir(&bin)?;
         std::fs::rename(self.cwd.join(needs::path(Need::GatekeeperRun)), bin.join("gatekeeper"))?;
+        git(&self.cwd, &["commit", "-qam", "use the installed one"])?;
+        self.head = git(&self.cwd, &["rev-parse", "HEAD"])?.trim().to_string();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
         self.cfg.env.insert("PATH".into(), path);
         Ok(format!("GATEKEEPER_HEAD='{}' gatekeeper check", self.head))
@@ -503,7 +505,7 @@ fn planning_a_repeat_ends_with_the_time_limit_of_that_repeat() -> Result<()> {
         },
         note: &|_| {
             notes.set(notes.get() + 1);
-            Ok(())
+            Ok(true)
         },
     };
     let ended = rounds.go(None, Some(Clock::start(Duration::from_secs(600))), 1);
@@ -528,7 +530,7 @@ fn issue_440_a_local_repeat_does_not_share_the_first_time_limit() -> Result<()> 
             seen.borrow_mut().extend(left.map(|left| left.run));
             Ok((seen.borrow().len() > 1, String::new()))
         },
-        note: &|_| Ok(()),
+        note: &|_| Ok(true),
     };
     let ended = rounds.go(None, Some(Clock::start(almost_over)), 1)?;
     let seen = seen.borrow();
@@ -552,7 +554,7 @@ fn slow_first_run(secs: u64) -> Result<bool> {
         while let Ok(left) = first.left() {
             assert!(never.recv_timeout(left.run).is_err());
         }
-        Ok(())
+        Ok(true)
     };
     let remote = Remote {
         request: Request {

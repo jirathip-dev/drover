@@ -43,7 +43,7 @@ fn refused(limit: Duration, stop_in_filter: bool) -> Result<anyhow::Error> {
         stop: &stop,
         clock: Clock::start(limit),
         limit,
-        note: &|_| Ok(()),
+        note: &|_| Ok(true),
     };
     let err = remote.run().err().context("nothing ended the preparation")?;
     anyhow::ensure!(filtering.exists(), "the filter never ran: {err:#}");
@@ -109,7 +109,7 @@ fn refusal(
         stop: &|| false,
         clock: Clock::start(Duration::MAX),
         limit: Duration::MAX,
-        note: &|_| Ok(()),
+        note: &|_| Ok(true),
     };
     Ok(step(&remote).err().map_or_default(|e| format!("{e:#}")))
 }

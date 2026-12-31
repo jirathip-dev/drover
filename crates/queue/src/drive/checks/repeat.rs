@@ -25,7 +25,7 @@ pub(in crate::drive) struct Rounds<'a> {
     pub limit: Option<Duration>,
     pub ready: &'a Ready<'a>,
     pub run: &'a RunOnce<'a>,
-    pub note: &'a dyn Fn(&Repeat<'_>) -> Result<()>,
+    pub note: &'a dyn Fn(&Repeat<'_>) -> Result<bool>,
 }
 
 pub(super) struct First<'a> {
@@ -140,7 +140,10 @@ impl Rounds<'_> {
                     cut = Some(err);
                     break;
                 }
-                next => round = next?,
+                next => match next? {
+                    Some(next) => round = next,
+                    None => break,
+                },
             }
         }
         Ok(Ended {
@@ -161,14 +164,15 @@ impl Rounds<'_> {
         only: Option<&[String]>,
         clock: Option<&Clock>,
         plan: &OnceCell<Plan>,
-    ) -> Result<Round> {
+    ) -> Result<Option<Round>> {
         let gates = self.next(&red.next, only, clock, plan)?;
-        (self.note)(&Repeat {
+        let repeats = (self.note)(&Repeat {
             failed: &red.failed.gates,
             gates: gates.as_deref().unwrap_or_default(),
             tail: &red.tail,
         })?;
-        self.once(None, gates.as_deref(), clock, plan)
+        let next = || self.once(None, gates.as_deref(), clock, plan);
+        repeats.then(next).transpose()
     }
 
     fn ready(&self, clock: Option<&Clock>) -> Result<Option<Limit>> {

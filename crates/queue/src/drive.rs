@@ -2777,11 +2777,12 @@ pub fn drive_repo_with_context(
         let decided = repair::dirty::route(&ctx, worktrees, &facts, decided)?;
         let decided = repair::keep_escalation(&planned, decided);
         let decided = repair::dirty::ask_again(&ctx, worktrees, &facts, decided)?;
-        if decided == planned
-            && batch_ctx.stops_empty(entry, &expected_pr, &facts, &decided, &mut report, opened_asks)?
+        if (decided == planned || repair::dirty::settles(&decided))
+            && batch_ctx.stops_empty(entry, &expected_pr, &facts, &planned, &mut report, opened_asks)?
         {
             continue;
         }
+        let decided = repair::dirty::name_edits(&ctx, worktrees, &facts, decided);
         let decided = lane_error::pause(entry, decided);
         let share_with_repairs = cfg.prefer_open_prs() && matches!(decided, FlowAction::SpawnImpl);
         let to_cloud = ctx.goes_to_cloud(entry, &decided, (matched_pr.as_ref(), turn.cloud_miss));
@@ -3283,7 +3284,16 @@ pub fn drive_repo_with_context(
                     let ran = check.run_inline(turn.slots.as_ref(), cfg, store, worktrees, actor);
                     match ran.inspect_err(failed)? {
                         checks::Ran::Done(result) => check
-                            .publish(*result, cfg, store, host, &expected_pr, actor, opened_asks, &mut report)
+                            .publish_inline(
+                                *result,
+                                cfg,
+                                store,
+                                (host, worktrees),
+                                &expected_pr,
+                                actor,
+                                opened_asks,
+                                &mut report,
+                            )
                             .inspect_err(failed)?,
                         checks::Ran::NoCapacity(why) => {
                             entry.waiting = Some(check.capacity_wait(why));

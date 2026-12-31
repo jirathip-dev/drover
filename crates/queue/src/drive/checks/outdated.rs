@@ -1,9 +1,10 @@
-use super::{local_branch, Check, Watch, RUNNING};
+use super::{local_branch, Check, ResultAtHead, Watch, RUNNING};
 use crate::config::RepoConfig;
 use crate::db::{ExpectedPrState, StoreAccess};
+use crate::drive::remote::Repeat;
 use crate::host::RepoHost;
 use crate::lockfile::{self, LockGuard};
-use crate::model::{HostPr, IssueStage};
+use crate::model::{name_files, HostPr, IssueStage};
 use crate::process::{go_on, Stop};
 use crate::worktree::{manager::WorktreeManager, Bounds};
 use anyhow::Result;
@@ -15,15 +16,43 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub(crate) const LOOK_EVERY: Duration = Duration::from_mins(1);
-const CHECKOUT_LIMIT: Duration = Duration::from_mins(5);
+pub(super) const CHECKOUT_LIMIT: Duration = Duration::from_mins(5);
 pub const STALE: &str = "checks-stale";
-const CHECKOUT_CHANGED: &str = "checkout changed";
+pub(super) const CHECKOUT_CHANGED: &str = "checkout changed";
 
 /// Why the result of a check no longer counts, with the PR as it was at that moment, or `None` when the host was down.
 #[derive(Debug, Clone)]
 pub struct Outdated {
     pub now: Option<HostPr>,
     pub reason: &'static str,
+    /// The uncommitted files that are the reason, as far as they are known.
+    pub files: Vec<String>,
+}
+
+impl Outdated {
+    pub(super) fn said(&self) -> String {
+        match self.files.as_slice() {
+            [] => self.reason.into(),
+            files => format!("{} ({})", self.reason, name_files(files)),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Seen {
+    Intact,
+    Edited(Vec<String>),
+    Moved,
+}
+
+impl Seen {
+    pub(super) fn blocks(self, failed: bool) -> Option<Vec<String>> {
+        match self {
+            Self::Edited(files) if !failed => Some(files),
+            Self::Moved => Some(Vec::new()),
+            Self::Intact | Self::Edited(_) => None,
+        }
+    }
 }
 
 /// Looks at a PR while its check runs, until it is dropped or the PR has another head or text or is no longer open.
@@ -47,7 +76,8 @@ impl HeadWatch {
                     let reason = (now.number == number).then(|| moved(&now, &head, &body)).flatten();
                     if let Some(reason) = reason {
                         let now = Some(now);
-                        drop(found.set(Outdated { now, reason }));
+                        let files = Vec::new();
+                        drop(found.set(Outdated { now, reason, files }));
                         break;
                     }
                 }
@@ -63,17 +93,26 @@ impl HeadWatch {
         self.seen.get()
     }
 
-    fn look_now(&self, check: &Check, cfg: &RepoConfig, store: StoreAccess<'_>, worktrees: &dyn WorktreeManager) {
+    fn is_edited(
+        &self,
+        check: &Check,
+        cfg: &RepoConfig,
+        store: StoreAccess<'_>,
+        worktrees: &dyn WorktreeManager,
+    ) -> bool {
         let now = self.host.get_pr_fresh(check.pr).ok();
-        let checkout = || check.checked_out(cfg, worktrees, self, CHECKOUT_LIMIT);
-        let reason = now
+        let differs = now
             .as_ref()
             .and_then(|now| check.pr_differs(cfg, now))
-            .or_else(|| check.queue_differs(store).ok().flatten())
-            .or_else(|| checkout().is_ok_and(|intact| !intact).then_some(CHECKOUT_CHANGED));
-        if let Some(reason) = reason {
-            drop(self.seen.set(Outdated { now, reason }));
+            .or_else(|| check.queue_differs(store).ok().flatten());
+        let stop = || self.changed().is_some();
+        let checkout = || check.checked_out(cfg, worktrees, &stop, CHECKOUT_LIMIT).ok();
+        let checkout = differs.is_none().then(checkout).flatten();
+        if let Some(reason) = differs.or_else(|| (checkout == Some(Seen::Moved)).then_some(CHECKOUT_CHANGED)) {
+            let files = Vec::new();
+            drop(self.seen.set(Outdated { now, reason, files }));
         }
+        matches!(checkout, Some(Seen::Edited(_)))
     }
 
     pub(super) fn stop(&self) -> Stop {
@@ -107,22 +146,22 @@ fn moved(now: &HostPr, head: &str, body: &str) -> Option<&'static str> {
 fn drive_turn(
     lock: Option<&Path>,
     stop: &dyn Fn() -> bool,
-    inspect: impl Fn() -> Result<bool>,
-) -> Result<(bool, Option<LockGuard>)> {
+    inspect: impl Fn() -> Result<Option<Vec<String>>>,
+) -> Result<(Option<Vec<String>>, Option<LockGuard>)> {
     loop {
-        let intact = inspect()?;
-        let Some(path) = lock.filter(|_| intact) else {
-            return Ok((intact, None));
+        let blocked = inspect()?;
+        let Some(path) = lock.filter(|_| blocked.is_none()) else {
+            return Ok((blocked, None));
         };
         if let Some(turn) = lockfile::try_acquire(path)? {
-            return Ok((true, Some(turn)));
+            return Ok((None, Some(turn)));
         }
         drop(lockfile::acquire_until(path, stop)?);
     }
 }
 
 impl Check {
-    pub fn stale(&self, Outdated { now, reason }: &Outdated) -> Value {
+    pub fn stale(&self, Outdated { now, reason, .. }: &Outdated) -> Value {
         let (head, state) = now.as_ref().map(|now| (&now.head_sha, &now.state)).unzip();
         json!({"pr": self.pr, "head_sha": self.head, "new_head_sha": head, "pr_state": state, "reason": reason})
     }
@@ -134,29 +173,40 @@ impl Check {
         } else {
             ""
         };
-        let wait = format!("the check no longer counts: {}{next}", outdated.reason);
+        let wait = format!("the check no longer counts: {}{next}", outdated.said());
         let (entry, expected) = (&self.entry, ExpectedPrState::from_entry(&self.entry));
         store.with(|s| s.queue_replace_check_wait(&entry.repo, entry.issue, &expected, RUNNING, &wait))?;
         Ok(())
     }
 
-    pub(super) fn may_repeat(
+    pub(super) fn repeats(
         &self,
+        again: &Repeat<'_>,
         watch: &Watch<'_>,
         stop: Option<&dyn Fn() -> bool>,
         cfg: &RepoConfig,
         store: StoreAccess<'_>,
         worktrees: &dyn WorktreeManager,
-    ) -> Result<()> {
+        actor: &str,
+    ) -> Result<bool> {
         go_on(stop)?;
-        if let Some(outdated) = watch.outdated {
-            outdated.look_now(self, cfg, store, worktrees);
+        let edited = match watch.outdated {
+            Some(newer) => newer.is_edited(self, cfg, store, worktrees),
+            None => self
+                .checked_out(cfg, worktrees, watch.stop, CHECKOUT_LIMIT)
+                .is_ok_and(|seen| seen != Seen::Intact),
+        };
+        go_on(stop)?;
+        if !edited {
+            self.kept.forget();
+            self.note_repeat(again, cfg, store, actor)?;
         }
-        go_on(stop)
+        Ok(!edited)
     }
 
     pub fn settle(
         &self,
+        result: &ResultAtHead,
         cfg: &RepoConfig,
         store: StoreAccess<'_>,
         worktrees: &dyn WorktreeManager,
@@ -166,8 +216,11 @@ impl Check {
     ) -> Result<Settled> {
         let compare = || {
             let stop = || newer.changed().is_some();
-            let inspect = || self.checked_out(cfg, worktrees, newer, CHECKOUT_LIMIT);
-            let (intact, turn) = drive_turn(lock, &stop, inspect)?;
+            let inspect = || {
+                let seen = self.checked_out(cfg, worktrees, &stop, CHECKOUT_LIMIT)?;
+                Ok(seen.blocks(!result.ok))
+            };
+            let (blocked, turn) = drive_turn(lock, &stop, inspect)?;
             go_on(Some(&stop))?;
             let (same, host) = live()?;
             let now = host.get_pr_fresh(self.pr)?;
@@ -177,12 +230,16 @@ impl Check {
             };
             let reason = match differs {
                 None if !same => Some("settings changed"),
-                None if !intact => Some(CHECKOUT_CHANGED),
+                None if blocked.is_some() => Some(CHECKOUT_CHANGED),
                 reason => reason,
             };
             Ok(match reason {
                 None => Settled::Fits(host, turn),
-                Some(reason) => Settled::Stale(Box::new(Outdated { now: Some(now), reason })),
+                Some(reason) => {
+                    let files = blocked.filter(|_| reason == CHECKOUT_CHANGED).unwrap_or_default();
+                    let now = Some(now);
+                    Settled::Stale(Box::new(Outdated { now, reason, files }))
+                }
             })
         };
         let settled = compare();
@@ -192,24 +249,27 @@ impl Check {
         }
     }
 
-    fn checked_out(
+    pub(super) fn checked_out(
         &self,
         cfg: &RepoConfig,
         worktrees: &dyn WorktreeManager,
-        newer: &HeadWatch,
+        stop: &dyn Fn() -> bool,
         limit: Duration,
-    ) -> Result<bool> {
-        let stop = || newer.changed().is_some();
+    ) -> Result<Seen> {
         let bounds = Bounds {
             limit: Some(limit.into()),
-            stop: Some(&stop),
+            stop: Some(stop),
             hold: None,
             keep: None,
         };
         let seen = worktrees.checkout_within(cfg, &self.cwd, &bounds)?;
-        Ok(seen.head.is_none_or(|head| head == self.head)
-            && seen.branch.is_none_or(|branch| branch == local_branch(&self.branch))
-            && seen.dirty != Some(true))
+        let same = seen.head.is_none_or(|head| head == self.head)
+            && seen.branch.is_none_or(|branch| branch == local_branch(&self.branch));
+        Ok(match seen.dirty {
+            _ if !same => Seen::Moved,
+            Some(true) => Seen::Edited(seen.edited),
+            _ => Seen::Intact,
+        })
     }
 
     fn pr_differs(&self, cfg: &RepoConfig, now: &HostPr) -> Option<&'static str> {

@@ -202,6 +202,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A failed check that also changed a file in its checkout, such as a failing case that a property test saves, is no longer
+  thrown away. It goes to a fix lane that gets the failure and the names of the files. A passed check that left an edit
+  still does not count, also in a manual `drover drive`, but a lane or the owner now hears of it. Before, the PR waited and
+  nobody was asked. See [checks that change files](docs/operations.md#checks-that-change-files) (#589).
 - `drover serve` stops driving as soon as it is told to end. No new drive, timer job, check or lane starts, and a running
   drive stops before its next repo, issue or lane, without a `drive-error`. `GET /api/v1/stream` ends at once and other
   open connections get three seconds, so an open dashboard no longer keeps the old server alive. See

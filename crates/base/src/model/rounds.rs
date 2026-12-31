@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 
 /// Starts the reason of a fix lane that goes on with uncommitted edits in the checkout.
 pub const RECOVER: &str = "Resume the interrupted fix in place.";
+/// Starts the reason of a fix lane that commits or removes the edits a check left in the checkout.
+pub const SETTLE: &str = "Settle the uncommitted edits in the checkout.";
 /// Starts the reason of a fix lane that pushes commits the last lane left in the checkout.
 pub const PUBLISH: &str = "Publish the unpushed commits in place.";
 const FINISH: &str = "Finish the interrupted fix. Resolve the prior findings and conflicts that are still open.";
@@ -13,7 +15,7 @@ const FINISH: &str = "Finish the interrupted fix. Resolve the prior findings and
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixRound {
     pub head: String,
-    /// Why the round began, never `RECOVER` or `PUBLISH`: those follow from the checkout each time a lane starts.
+    /// Why the round began, never `RECOVER`, `SETTLE` or `PUBLISH`: those follow from the checkout each time a lane starts.
     pub reason: String,
     /// Drover stopped the lane for a stall or an account at its limit, so the round is not over.
     #[serde(default)]
@@ -80,7 +82,7 @@ impl QueueEntry {
         }
         let before = rounds.fix.take();
         let same = |fix: &FixRound| self.round == round && fix.head.eq_ignore_ascii_case(head);
-        let reason = if reason.starts_with(RECOVER) || reason.starts_with(PUBLISH) {
+        let reason = if [RECOVER, SETTLE, PUBLISH].iter().any(|from| reason.starts_with(from)) {
             before.filter(same).map_or_else(|| FINISH.into(), |fix| fix.reason)
         } else {
             reason.into()
@@ -178,7 +180,7 @@ impl WorkflowState {
 
 #[cfg(test)]
 mod tests {
-    use super::{FINISH, PUBLISH, RECOVER};
+    use super::{FINISH, PUBLISH, RECOVER, SETTLE};
     use crate::model::notes::record_findings;
     use crate::model::tests::queued_entry;
     use crate::model::{IssueStage, QueueEntry};
@@ -275,9 +277,10 @@ mod tests {
             entry.interrupt_fix();
             assert_eq!(entry.interrupted_fix("aaa"), Some("checks failed"), "{reason}");
         }
-        for (round, head) in [(2, "aaa"), (2, "bbb")] {
+        let settle = format!("{SETTLE} Not committed: laws.txt.");
+        for (round, head, reason) in [(2, "aaa", &recover), (2, "bbb", &recover), (2, "aaa", &settle)] {
             entry.start_round(1, "aaa", "checks failed");
-            entry.start_round(round, head, &recover);
+            entry.start_round(round, head, reason);
             entry.interrupt_fix();
             assert_eq!(entry.interrupted_fix(head), Some(FINISH), "{round} {head}");
         }

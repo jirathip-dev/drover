@@ -3,7 +3,7 @@ use crate::db::{ExpectedPrState, FixAttempt};
 use crate::drive::{lane_push, prepare_verified_checkout, CheckoutSpec, DriveReport, LaneCtx, Store, WorktreeManager};
 use crate::flow::{fix_or_escalate, IssueFacts};
 use crate::git::git_with_auth;
-use crate::model::rounds::{PUBLISH, RECOVER};
+use crate::model::rounds::{PUBLISH, RECOVER, SETTLE};
 use crate::model::{name_files, EventRecord, PARK_OPTION, RETRY_MERGE_OPTION};
 use crate::worktree::manager::{Deferred, RepoWide};
 use crate::worktree::{
@@ -13,9 +13,15 @@ use crate::worktree::{
 use anyhow::{anyhow, ensure, Result};
 use std::path::PathBuf;
 
+mod settle;
+
 pub(in crate::drive) const WAIT: &str = "update blocked by local edits";
 const PUBLISH_ATTEMPTS: usize = 3;
 const UNPUBLISHED: &str = "local commits are not on the published head";
+const AFTER_ANSWER: &str = "is still blocked after your last answer";
+const AFTER_SETTLING: &str = "is blocked after a fix lane was told to settle the edits in its checkout and left some";
+
+type Verify = fn(&LaneCtx<'_>, &QueueEntry, &HostPr, &Path) -> Result<()>;
 
 fn began_with(attempt: &FixAttempt) -> Option<&EventRecord> {
     let before = attempt.events.get(2);
@@ -62,19 +68,28 @@ fn history(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr) -> Result<()> {
 }
 
 pub(in crate::drive) fn verify(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr, cwd: &Path) -> Result<()> {
-    let cfg = ctx.cfg;
+    same_pr(ctx, entry, pr)?;
+    idle(entry, ctx.lanes, cwd, &[IssueStage::Fix, IssueStage::Queued])?;
+    history(ctx, entry, pr)?;
+    edits_on_head(ctx, pr, cwd)
+}
+
+fn same_pr(ctx: &LaneCtx<'_>, entry: &QueueEntry, pr: &HostPr) -> Result<()> {
     ensure!(
         entry.pr_number == Some(pr.number)
             && entry.head_sha.as_ref() == Some(&pr.head_sha)
             && entry.workflow.pr_head_branch.as_ref() == Some(&pr.head_branch)
             && pr.same_repo
-            && pr.base_branch == cfg.integration
+            && pr.base_branch == ctx.cfg.integration
             && !pr.draft
             && pr.state.eq_ignore_ascii_case("open"),
         "PR or head changed"
     );
-    idle(entry, ctx.lanes, cwd, &[IssueStage::Fix, IssueStage::Queued])?;
-    history(ctx, entry, pr)?;
+    Ok(())
+}
+
+fn edits_on_head(ctx: &LaneCtx<'_>, pr: &HostPr, cwd: &Path) -> Result<()> {
+    let cfg = ctx.cfg;
     let bare = cwd.parent().ok_or_else(|| anyhow!("missing repo"))?.join("repo.git");
     ensure!(!broken_checkout(cwd, &bare)?, "unregistered checkout");
     let git = |args: &[&str]| git_with_auth(cfg, args, Some(cwd));
@@ -274,6 +289,10 @@ fn stranded(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> R
     }
 }
 
+pub(in crate::drive) fn settles(action: &FlowAction) -> bool {
+    matches!(action, FlowAction::SpawnFix { reason, .. } if reason.starts_with(SETTLE))
+}
+
 pub(in crate::drive) fn route(
     ctx: &LaneCtx<'_>,
     worktrees: &dyn WorktreeManager,
@@ -304,6 +323,9 @@ pub(in crate::drive) fn route(
         };
         Ok(FlowAction::Wait { reason })
     };
+    if let Some(settled) = settle::route(ctx, facts, pr, &cwd, &action).transpose() {
+        return settled.or_else(wait);
+    }
     if !resets {
         return if stranded(ctx, facts, pr, &cwd)? {
             publish(ctx, facts, pr, &cwd).or_else(wait)
@@ -324,8 +346,12 @@ pub(in crate::drive) fn route(
         }
         Err(err) => return wait(err),
     }
+    Ok(recover(ctx, facts, pr, &cwd))
+}
+
+fn recover(ctx: &LaneCtx<'_>, facts: &IssueFacts, pr: &HostPr, cwd: &Path) -> FlowAction {
     let base = format!("origin/{}", ctx.cfg.integration);
-    let mut files = shared_changed_files(ctx.cfg, &cwd, &base, &pr.head_sha);
+    let mut files = shared_changed_files(ctx.cfg, cwd, &base, &pr.head_sha);
     files.truncate(12);
     let overlap = if files.is_empty() {
         String::new()
@@ -333,23 +359,24 @@ pub(in crate::drive) fn route(
         format!(" Check overlapping files for conflicts: {}.", files.join(", "))
     };
     let reason = format!("{RECOVER} Inspect git status and both staged and unstaged diffs, including untracked files. Preserve all existing edits. Resolve the prior findings and integrate {base} safely.{overlap} Never reset, stash, overwrite or discard work. Stop if ownership or HEAD changes or any edit is unclear.");
-    Ok(fix_or_escalate(
-        facts,
-        pr,
-        reason,
-        "has unfinished edits and needs an integration update",
-    ))
+    let problem = "has unfinished edits and needs an integration update";
+    fix_or_escalate(facts, pr, reason, problem)
 }
 
-fn resumed_merge_ended(ctx: &LaneCtx<'_>, entry: &QueueEntry) -> Result<bool> {
-    let events = ctx.store.with(|s| s.conflict_attempt(entry))?.events;
-    let [end, start, conflict] = events.as_slice() else {
-        return Ok(false);
+fn left_by_lane(attempt: &FixAttempt) -> Option<&'static str> {
+    let [end, start, before @ ..] = attempt.events.as_slice() else {
+        return None;
     };
-    Ok(end.kind == "lane-ended"
-        && start.kind == "spawn-fix"
-        && conflict.kind == "conflict-resumed"
-        && end.data.get("lane") == start.data.get("lane"))
+    if end.kind != "lane-ended" || start.kind != "spawn-fix" || end.data.get("lane") != start.data.get("lane") {
+        return None;
+    }
+    if before.iter().any(|e| e.kind == "conflict-resumed") {
+        Some("is blocked after a fix lane resumed its interrupted merge and left edits")
+    } else if attempt.reason.as_ref().is_some_and(|reason| reason.starts_with(SETTLE)) {
+        Some(AFTER_SETTLING)
+    } else {
+        None
+    }
 }
 
 fn leftovers(ctx: &LaneCtx<'_>, cwd: &Path) -> Vec<String> {
@@ -367,7 +394,8 @@ pub(in crate::drive) fn ask_again(
 ) -> Result<FlowAction> {
     let entry = &facts.entry;
     let waits = matches!(&action, FlowAction::Wait { reason } if reason.starts_with(WAIT));
-    if !waits && !needs_checkout(&action) {
+    let recovers = matches!(&action, FlowAction::SpawnFix { reason, .. } if reason.starts_with(RECOVER));
+    if !waits && !recovers && !needs_checkout(&action) {
         return Ok(action);
     }
     let (Some(pr), Some(cwd)) = (
@@ -377,20 +405,20 @@ pub(in crate::drive) fn ask_again(
         return Ok(action);
     };
     let answered = ctx.store.with(|s| s.merge_retry_answered(&entry.repo, entry.issue))?;
-    if !(answered || resumed_merge_ended(ctx, entry)?) || unowned(entry, ctx.lanes, &cwd).is_err() {
+    let since = if recovers {
+        settle::gave_up(ctx, entry)?
+    } else if answered {
+        Some(AFTER_ANSWER)
+    } else {
+        left_by_lane(&ctx.store.with(|s| s.conflict_attempt(entry))?)
+    };
+    let Some(since) = since.filter(|_| unowned(entry, ctx.lanes, &cwd).is_ok()) else {
+        return Ok(action);
+    };
+    let left = leftovers(ctx, &cwd);
+    if !answered && left.is_empty() {
         return Ok(action);
     }
-    let left = leftovers(ctx, &cwd);
-    let since = match (answered, left.is_empty()) {
-        (true, _) => "is still blocked after your last answer",
-        (false, false) => "is blocked after a fix lane resumed its interrupted merge and left edits",
-        (false, true) => return Ok(action),
-    };
-    let left = if left.is_empty() {
-        String::new()
-    } else {
-        format!(" Uncommitted files: {}.", name_files(&left))
-    };
     let why = match &action {
         FlowAction::Wait { reason } => reason.clone(),
         _ => match settled(ctx, entry, &pr.head_branch, &cwd, true) {
@@ -398,7 +426,50 @@ pub(in crate::drive) fn ask_again(
             Err(err) => format!("{err:#}."),
         },
     };
-    Ok(FlowAction::EscalateAsk {
+    Ok(ask(entry, pr, &cwd, since, &why, &left))
+}
+
+fn uncommitted(left: &[String]) -> String {
+    if left.is_empty() {
+        String::new()
+    } else {
+        format!(" Uncommitted files: {}.", name_files(left))
+    }
+}
+
+pub(in crate::drive) fn name_edits(
+    ctx: &LaneCtx<'_>,
+    worktrees: &dyn WorktreeManager,
+    facts: &IssueFacts,
+    action: FlowAction,
+) -> FlowAction {
+    let FlowAction::EscalateAsk { question, options } = action else {
+        return action;
+    };
+    let place = facts
+        .pr
+        .as_ref()
+        .zip(worktrees.issue_worktree(ctx.repo_name, ctx.cfg, facts.entry.issue));
+    let place = place.filter(|(_, cwd)| !absent(cwd));
+    let left = place
+        .as_ref()
+        .map_or_default(|(_, cwd)| uncommitted(&leftovers(ctx, cwd)));
+    let question = match place {
+        Some((pr, cwd)) if !left.is_empty() && !question.contains(&left) => format!(
+            "{question}\nThe checkout {} has edits that are not in the PR.{left} Drover left them as they are, and \
+             another fix round goes on with them. Before you park the issue or work there by hand, commit and push \
+             what belongs to {}, or move the rest out of the checkout.",
+            cwd.display(),
+            pr.head_branch
+        ),
+        _ => question,
+    };
+    FlowAction::EscalateAsk { question, options }
+}
+
+fn ask(entry: &QueueEntry, pr: &HostPr, cwd: &Path, since: &str, why: &str, left: &[String]) -> FlowAction {
+    let left = uncommitted(left);
+    FlowAction::EscalateAsk {
         question: format!(
             "{}#{} (PR #{}) {since} in {}: {why}{left} Drover left the checkout as it is. \
              Commit and push what belongs to {}, or move local work out of the checkout, then retry.",
@@ -409,7 +480,7 @@ pub(in crate::drive) fn ask_again(
             pr.head_branch
         ),
         options: vec![RETRY_MERGE_OPTION.into(), PARK_OPTION.into()],
-    })
+    }
 }
 
 pub(in crate::drive) fn settled(
@@ -475,13 +546,14 @@ pub(in crate::drive) fn fix_checkout(
     report: &mut DriveReport,
 ) -> Result<Option<PathBuf>> {
     let existing = worktrees.issue_worktree(ctx.repo_name, ctx.cfg, entry.issue);
-    let checked = if reason.starts_with(RECOVER) || reason.starts_with(PUBLISH) {
+    let in_place: [(&str, Verify); 3] = [
+        (RECOVER, verify),
+        (SETTLE, settle::verify_checked),
+        (PUBLISH, unpublished),
+    ];
+    let in_place = in_place.into_iter().find(|(from, _)| reason.starts_with(from));
+    let checked = if let Some((_, check)) = in_place {
         let Some(cwd) = existing else { return Ok(None) };
-        let check = if reason.starts_with(PUBLISH) {
-            unpublished
-        } else {
-            verify
-        };
         pr.ok_or_else(|| anyhow!("missing PR"))
             .and_then(|pr| check(ctx, entry, pr, &cwd))
             .map(|()| cwd)

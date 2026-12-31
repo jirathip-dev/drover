@@ -265,7 +265,7 @@ impl DroverService {
             Ok((same, self.host(&repo)?))
         };
         let lock = self.drive_lock.as_deref();
-        let (host, _guard) = match check.settle(cfg, store, self.worktrees.as_ref(), &newer, lock, live)? {
+        let (host, _guard) = match check.settle(&result, cfg, store, self.worktrees.as_ref(), &newer, lock, live)? {
             Settled::Fits(host, guard) => (host, guard),
             Settled::Stale(now) => return self.record_stale(&check, &now, actor),
         };

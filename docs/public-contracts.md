@@ -410,7 +410,7 @@ Default: none, so the part applies its rules to no measured rows.
 
 - `WorktreeManager::is_dirty` — Whether worktree `cwd` has uncommitted changes, if verifiable. Default: `None` for non-git test managers.
 
-- `WorktreeManager::checkout_within` — The commit, the branch and the uncommitted changes of `cwd` as one `Checkout`, read within `Bounds`. The time limit covers all its Git commands together, and a stop or the limit also ends the filters and hooks they run. The default reads `checked_out_head`, `checked_out_branch` and `is_dirty` and ignores the bounds.
+- `WorktreeManager::checkout_within` — The commit, the branch and the uncommitted changes of `cwd` as one `Checkout`, read within `Bounds`. The time limit covers all its Git commands together, and a stop or the limit also ends the filters and hooks they run. The default reads `checked_out_head`, `checked_out_branch` and `is_dirty`, names no files in `Checkout::edited` and ignores the bounds.
 
 ## [`crates/queue/src/drive/checks/outdated.rs`](../crates/queue/src/drive/checks/outdated.rs)
 
@@ -421,10 +421,16 @@ Default: none, so the part applies its rules to no measured rows.
   or a state other than open is.
 - Before a failed check is repeated, the PR, the queue and the checkout are each looked at on their own. One that cannot
   be read is no change and does not hide a change in the others. With no change seen, the check is repeated.
+- Uncommitted edits at the same commit and branch do not make a failed check stale. They only end its repeats, because a
+  repeat would run on other files, and the failure stands. `Remote::note` and `Rounds::note` return `false` for this.
 - `Outdated::now` is `None` when the host could not be read at that look. The `checks-stale` event then has `null` as
   `new_head_sha` and `pr_state`.
 - A check that already has its result still has to pass `Check::settle`. `Settled::Fits` holds the drive lock until the
   result is stored. `Settled::Stale` has the PR as it is now.
+- `Check::settle` takes the result, since uncommitted edits make only a passed check stale. `Outdated::files` names them.
+  Another commit or branch in the checkout makes both stale.
+- A manual drive has no `HeadWatch` and holds the drive lock already. `Check::repeats` and `Check::publish_inline` look at
+  the checkout there with the same rules. The PR and the queue are not compared again, except by `Store::queue_check_refusal`.
 - `Check::settle` first looks at the commit, branch and uncommitted changes of the checkout, without the drive lock. A
   look may take at most `CHECKOUT_LIMIT` (5 minutes).
 - A look counts only when the drive lock is free right after it. Otherwise the worker waits for the lock, lets it go and
@@ -721,7 +727,8 @@ Default: none, so the part applies its rules to no measured rows.
   fetch before it fails: refs from an earlier fetch are never used.
 - A merge of the current head already sent to the host (`pending_merge`) is never called empty: the work can be on the
   integration branch because that merge landed.
-- An action that the checkout repair changed (unpublished commits, local edits, an interrupted merge) is not stopped.
+- An action that the checkout repair changed (unpublished commits, local edits, an interrupted merge) is not stopped,
+  except a fix lane for the edits a check left: an empty PR with such edits is held like any other with unpublished work.
   The ask and the close also check the checkout themselves: unpublished work prevents both, for an open and for an
   already closed PR. Before the ask it also holds the planned action, except another owner ask. Commits of the PR head
   count as published, also after the host deleted the branch.
@@ -791,6 +798,15 @@ Default: none, so the part applies its rules to no measured rows.
 
 - A published fix may have local edits but no merge in progress. Only a registered, ended attempt at this
   exact head can return to a fix lane, and the checkout is never edited here.
+- Edits in a checkout whose last user was a check need no ended fix. The issue is in stage `Checking`, or in `Queued` after
+  an owner answer with no lane since the check (`Store::checked_after_lanes`). They go to a fix lane whose reason starts
+  with `SETTLE` and names the files. If the PR, head, branch or index does not fit, or a Git operation is pending, the owner
+  is asked instead. A live lane in the checkout only waits.
+- If a `SETTLE` lane ended and its edits still block checks, review or an update, the owner is asked. The same holds when
+  the next step is another fix lane, also if the lane pushed nothing. A lane that Drover stopped (`reason` in its
+  `lane-ended` event) is resumed instead, and so are the edits after the owner granted a round
+  (`Store::answered_after_lanes`).
+- An owner ask for another reason, such as no round left, also names the uncommitted files and keeps its options.
 - Older spawn events have no head. They are accepted only while the queue still records this head as failed
   and the last findings or the original conflict identify the same head.
 - The checkout is validated before any Git command that can run repository configuration (`git status` runs

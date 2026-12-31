@@ -91,10 +91,10 @@ fn an_unclear_start_is_never_asked_again_and_ends(case: &str) -> Result<()> {
     assert!(!run.folder.exists(), "{case}");
     let told = rig.event("cloud-fallback")?.data["reason"].to_string();
     assert!(told.contains("nothing told in time"), "{told}");
-    if matches!(case, "claimed" | "edits") {
+    let file = std::fs::read_to_string(rig.wt.join("file"))?;
+    assert_eq!(file, if case == "edits" { "half" } else { "ours" }, "{case}");
+    if case == "claimed" {
         assert_eq!((rig.ran()?, rig.entry()?.round), (vec![], 0), "{case}");
-        let edits = std::fs::read_to_string(rig.wt.join("file"))?;
-        assert_eq!(edits, if case == "edits" { "half" } else { "ours" });
     } else if case != "conflict" {
         assert_eq!((rig.ran()?, rig.entry()?.round), (vec![false], 1), "{case}");
     }

@@ -1,10 +1,14 @@
 use super::{test_repo_cfg, GatedHarness};
 use crate::config::{Config, RepoConfig};
-use crate::model::QueueEntry;
-use crate::tests::finish;
+use crate::drive::GitWorktreeManager;
+use crate::host::RepoHost;
+use crate::model::{CheckState, QueueEntry};
+use crate::tests::update::{git, init_git_fixture, push_change};
+use crate::tests::{demo_service_with, entry, finish, set_pr_head};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 impl GatedHarness {
     fn entry(&self, issue: u64) -> Result<QueueEntry> {
@@ -283,5 +287,68 @@ fn daemon_check_does_not_publish_if_the_body_changes_at_the_same_head() -> Resul
     })?;
     h.finish_worker(&done)?;
     assert!(h.host.with_state(|s| s.checks.is_empty())?);
+    Ok(())
+}
+
+#[test]
+fn issue_589_a_check_that_edits_its_checkout_ends_with_a_lane_that_is_told_the_file() -> Result<()> {
+    for (tag, exit, told, manual) in [
+        ("edit-failed", 1, "law 7 broke", false),
+        ("edit-passed", 0, "leaves the checkout clean", false),
+        ("manual-failed", 1, "law 7 broke", true),
+        ("manual-passed", 0, "leaves the checkout clean", true),
+    ] {
+        let (_tmp, seed, work_dir, cfg) = init_git_fixture(tag)?;
+        let check = format!("grep -q new laws.txt && exit 0; echo new >>laws.txt; echo law 7 broke; exit {exit}");
+        let base = push_change(&seed, "staging", "", "laws.txt", "old\n")?;
+        let head = push_change(&seed, "issue-1", &base, "file", "ours")?;
+        let wt = work_dir.join("demo/issue-1");
+        let (svc, host, lanes) = demo_service_with(cfg, Arc::new(GitWorktreeManager { work_dir }))?;
+        let mut cfg = (*svc.read_cfg()?).clone();
+        cfg.repo.values_mut().for_each(|r| r.check_cmd = Some(check.clone()));
+        svc.replace_config(cfg)?;
+        crate::tests::queued(&svc, &host, "Laws", "AC")?;
+        let pr = host.create_pr("Laws", "Closes #1", "issue-1", "staging")?;
+        set_pr_head(&host, pr.number, &head)?;
+        let svc = Arc::new(svc);
+        let tick = || {
+            if manual {
+                return svc.drive_now(Some("demo"), "cli").map(drop);
+            }
+            svc.drive_daemon(None, "tick").map(|_| svc.wait_check_worker())
+        };
+        tick()?;
+        let stale = "the check no longer counts: checkout changed (laws.txt)";
+        let waiting = if exit == 1 { "checks failed" } else { stale };
+        assert_eq!(entry(&svc, 1)?.waiting.as_deref(), Some(waiting));
+        let failed = (exit == 1).then_some(CheckState::Fail);
+        let posted = host.with_state(|s| s.checks.values().copied().collect::<Vec<_>>())?;
+        assert_eq!(posted, Vec::from_iter(failed), "{tag}: a status only for a failure");
+        let stale = svc
+            .store_access()
+            .with(|s| s.events_of_kinds("demo", &["checks-stale"]))?;
+        assert_eq!(stale.len(), 1 - posted.len(), "{tag}: {stale:?}");
+
+        tick()?;
+        let prompt = lanes.with_state(|s| s.spawned.last().map(|l| l.prompt.clone()))?;
+        let prompt = prompt.context("no lane")?;
+        assert!(
+            prompt.contains("Not committed: laws.txt.") && prompt.contains(told),
+            "{prompt}"
+        );
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(std::fs::read_to_string(wt.join("laws.txt"))?, "old\nnew\n");
+
+        git(&wt, &["commit", "-q", "--allow-empty", "-m", "more"])?;
+        git(&wt, &["push", "-q", "origin", "HEAD:issue-1"])?;
+        set_pr_head(&host, pr.number, &git(&wt, &["rev-parse", "HEAD"])?)?;
+        finish(&lanes, "drv-demo-1-fix", "laws.txt is unclear")?;
+        tick()?;
+        let asks = svc.list_asks(Some("demo"), true)?;
+        assert!(
+            asks.iter().any(|a| a.question.contains("Uncommitted files: laws.txt.")),
+            "{asks:?}"
+        );
+    }
     Ok(())
 }

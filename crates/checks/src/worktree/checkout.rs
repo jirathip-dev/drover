@@ -23,6 +23,8 @@ pub struct Checkout {
     pub head: Option<String>,
     pub branch: Option<String>,
     pub dirty: Option<bool>,
+    /// The files with uncommitted changes, as far as they are known.
+    pub edited: Vec<String>,
 }
 
 impl Checkout {
@@ -30,10 +32,12 @@ impl Checkout {
         let clock = Clock::start(bounds.limit.unwrap_or(Duration::MAX.into()));
         let stop = bounds.stop.unwrap_or(&|| false);
         let git = |args: &[&str]| git_until(cfg, args, cwd, clock.left()?, stop);
+        let (head, branch, edited) = (head(&git)?, branch(&git)?, edited(&git)?);
         Ok(Self {
-            head: Some(head(&git)?),
-            branch: Some(branch(&git)?),
-            dirty: Some(dirty(cwd, &git)?),
+            head: Some(head),
+            branch: Some(branch),
+            dirty: Some(!edited.is_empty() || merging(cwd, &git)?.is_some()),
+            edited,
         })
     }
 }
@@ -110,6 +114,7 @@ fn edited(git: Git<'_>) -> Result<Vec<String>> {
         "status",
         "--porcelain",
         "--no-renames",
+        "--untracked-files=all",
         "-z",
         "--",
         ":/",

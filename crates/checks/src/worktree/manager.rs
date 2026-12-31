@@ -189,6 +189,7 @@ pub trait WorktreeManager: Send + Sync {
             head: self.checked_out_head(cfg, cwd)?,
             branch: self.checked_out_branch(cfg, cwd)?,
             dirty: self.is_dirty(cfg, cwd)?,
+            edited: Vec::new(),
         })
     }
 }
@@ -429,7 +430,15 @@ mod tests {
 
         let seen = Edited.checkout_within(&RepoConfig::default(), Path::new("/tmp"), &Bounds::default())?;
         let (head, branch, dirty) = (Some("abc".into()), Some("drover/issue-7".into()), Some(true));
-        assert_eq!(seen, Checkout { head, branch, dirty });
+        assert_eq!(
+            seen,
+            Checkout {
+                head,
+                branch,
+                dirty,
+                edited: Vec::new()
+            }
+        );
         Ok(())
     }
 

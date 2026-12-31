@@ -361,10 +361,7 @@ impl Check {
         let stop = || (watch.stop)() || watch.changed().is_some();
         let clock = Clock::start(limit);
         self.confirm_base(cfg, worktrees, Some(&clock), Some(&stop))?;
-        let note = |again: &Repeat<'_>| {
-            self.may_repeat(watch, Some(&stop), cfg, store, worktrees)?;
-            self.note_repeat(again, cfg, store, actor)
-        };
+        let note = |again: &Repeat<'_>| self.repeats(again, watch, Some(&stop), cfg, store, worktrees, actor);
         let remote = Remote {
             request: Request {
                 repo: &self.entry.repo,

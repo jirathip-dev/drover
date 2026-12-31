@@ -1,11 +1,11 @@
-use super::{drive_turn, HeadWatch, Settled};
+use super::{drive_turn, HeadWatch, Seen, Settled};
 use crate::config::RepoConfig;
 use crate::db::{Store, StoreAccess};
 use crate::drive::checks::repeat::tests::Rig as Gates;
 use crate::drive::checks::{Check, Held, Ran, Watch};
 use crate::host::fake::FakeHost;
 use crate::host::RepoHost;
-use crate::model::{HostPr, IssueStage};
+use crate::model::{Failed, HostPr, IssueStage};
 use crate::test_support::sample_entry;
 use crate::worktree::manager::{GitWorktreeManager, WorktreeManager};
 use crate::worktree::{Bounds, Checkout};
@@ -242,19 +242,22 @@ fn issue_512_a_text_that_the_cache_does_not_have_yet_ends_the_check() -> Result<
 
 #[test]
 fn issue_512_a_failed_check_with_a_changed_checkout_or_queue_is_not_repeated_also_with_the_host_down() -> Result<()> {
-    for (tag, down, left, asked, reason) in [
-        ("up-same", false, "ready", false, None),
-        ("up-checkout", false, "formatted", false, Some("checkout changed")),
-        ("down-same", true, "ready", false, None),
-        ("down-checkout", true, "formatted", false, Some("checkout changed")),
-        ("down-queue", true, "ready", true, Some("queue entry changed")),
+    let moved = "git switch -qc other";
+    for (tag, down, then, asked, runs, reason) in [
+        ("up-same", false, "true", false, 2, None),
+        ("up-edited", false, "echo >formatted", false, 1, None),
+        ("up-moved", false, moved, false, 1, Some("checkout changed")),
+        ("down-same", true, "true", false, 2, None),
+        ("down-edited", true, "echo >formatted", false, 1, None),
+        ("down-moved", true, moved, false, 1, Some("checkout changed")),
+        ("down-queue", true, "true", true, 1, Some("queue entry changed")),
     ] {
         let rig = Rig::new(tag)?;
         if down {
             rig.host.with_state(|s| s.fail_get_pr.insert(rig.pr.number))?;
         }
         let (cfg, store) = (RepoConfig::default(), Store::open_memory()?);
-        let check = rig.check(&format!("echo x >>runs; echo >ready; echo >{left}; exit 1"));
+        let check = rig.check(&format!("echo x >>runs; echo >ready; {then}; exit 1"));
         if asked {
             store.create_ask(
                 &check.entry.repo,
@@ -273,8 +276,10 @@ fn issue_512_a_failed_check_with_a_changed_checkout_or_queue_is_not_repeated_als
         let (head, open) = (!down).then_some((&check.head, "open")).unzip();
         let expected = reason.map(|reason| json!({"pr": check.pr, "head_sha": check.head, "new_head_sha": head, "pr_state": open, "reason": reason}));
         assert_eq!(stale, expected, "{tag}");
-        let runs = std::fs::read_to_string(rig.dir.join("runs"))?.lines().count();
-        assert_eq!(runs, if reason.is_some() { 1 } else { 2 }, "{tag}");
+        let failed = matches!(&ran, Ran::Done(result) if !result.ok);
+        assert_eq!(failed, reason.is_none(), "{tag}");
+        let ran = std::fs::read_to_string(rig.dir.join("runs"))?.lines().count();
+        assert_eq!(ran, runs, "{tag}");
     }
     Ok(())
 }
@@ -315,14 +320,15 @@ fn a_verdict_needs_the_checked_commit_and_branch_without_edits_within_the_limit(
     };
     let look = |check: &Check, limit: u64| {
         let newer = HeadWatch::start(Arc::new(rig.host.clone()), check, Duration::from_hours(1))?;
-        check.checked_out(&RepoConfig::default(), &trees, &newer, Duration::from_secs(limit))
+        let stop = || newer.changed().is_some();
+        check.checked_out(&RepoConfig::default(), &trees, &stop, Duration::from_secs(limit))
     };
-    assert!(look(&check, 60)?);
+    assert_eq!(look(&check, 60)?, Seen::Intact);
     git(&rig, &["checkout", "-q", "-b", "other"])?;
-    assert!(!look(&check, 60)?, "another branch");
+    assert_eq!(look(&check, 60)?, Seen::Moved, "another branch");
     git(&rig, &["checkout", "-q", "drover/issue-7"])?;
     std::fs::write(rig.dir.join("a"), "two\n")?;
-    assert!(!look(&check, 60)?, "an edit");
+    assert_eq!(look(&check, 60)?, Seen::Edited(vec!["a".into()]), "an edit");
     git(
         &rig,
         &["config", "filter.slow.clean", "sleep 15; echo >.git/filtered; cat"],
@@ -333,7 +339,7 @@ fn a_verdict_needs_the_checked_commit_and_branch_without_edits_within_the_limit(
     assert!(!rig.has(".git/filtered"), "the filter went on");
     git(&rig, &["config", "--unset", "filter.slow.clean"])?;
     git(&rig, &["commit", "-qam", "more"])?;
-    assert!(!look(&check, 60)?, "another commit");
+    assert_eq!(look(&check, 60)?, Seen::Moved, "another commit");
     Ok(())
 }
 
@@ -398,6 +404,19 @@ impl Finished {
         after_look: impl Fn(usize) -> Result<()> + Send + Sync,
         live: impl FnOnce(&HeadWatch) -> Result<()>,
     ) -> Result<(Option<&'static str>, usize)> {
+        self.settle_as(true, every, after_look, live)
+    }
+
+    fn settle_as(
+        &self,
+        ok: bool,
+        every: Duration,
+        after_look: impl Fn(usize) -> Result<()> + Send + Sync,
+        live: impl FnOnce(&HeadWatch) -> Result<()>,
+    ) -> Result<(Option<&'static str>, usize)> {
+        let Ran::Done(result) = Check::done(&RepoConfig::default(), ok, "", Failed::default(), None, None) else {
+            anyhow::bail!("no result");
+        };
         let host: Arc<dyn RepoHost> = Arc::new(self.rig.host.clone());
         let newer = HeadWatch::start(Arc::clone(&host), &self.check, every)?;
         let trees = Trees {
@@ -409,7 +428,10 @@ impl Finished {
         };
         let (cfg, store) = (RepoConfig::default(), StoreAccess::Direct(&self.store));
         let live = || live(&newer).map(|()| (true, host));
-        let stale = match self.check.settle(&cfg, store, &trees, &newer, Some(&self.lock), live)? {
+        let stale = match self
+            .check
+            .settle(&result, &cfg, store, &trees, &newer, Some(&self.lock), live)?
+        {
             Settled::Fits(..) => None,
             Settled::Stale(why) => Some(why.reason),
         };
@@ -437,7 +459,9 @@ fn an_edit_while_the_result_waits_for_the_drive_lock_gets_no_verdict() -> Result
         let (held, looks) = (Cell::new(Some(held)), Cell::new(0));
         let look = || {
             looks.set(looks.get() + 1);
-            done.check.checked_out(&RepoConfig::default(), &trees, &newer, NEVER)
+            let stop = || newer.changed().is_some();
+            let seen = done.check.checked_out(&RepoConfig::default(), &trees, &stop, NEVER)?;
+            Ok(seen.blocks(false))
         };
         let edit_and_free_the_lock = || {
             if edited {
@@ -446,13 +470,43 @@ fn an_edit_while_the_result_waits_for_the_drive_lock_gets_no_verdict() -> Result
             drop(held.take());
             false
         };
-        let (intact, turn) = drive_turn(Some(&done.lock), &edit_and_free_the_lock, look)?;
-        assert_eq!((intact, turn.is_some(), looks.get()), (!edited, !edited, 2), "{tag}");
+        let (blocked, turn) = drive_turn(Some(&done.lock), &edit_and_free_the_lock, look)?;
+        let edits = edited.then(|| vec!["edit".to_string()]);
+        assert_eq!((blocked, turn.is_some(), looks.get()), (edits, !edited, 2), "{tag}");
     }
     let done = Finished::new("edit")?;
     std::fs::write(done.rig.dir.join("edit"), "x")?;
     let ended = done.settle(NEVER, |_| Ok(()), |_| Ok(()))?;
     assert_eq!(ended, (Some("checkout changed"), 1));
+    Ok(())
+}
+
+#[test]
+fn issue_589_only_a_failure_counts_with_edits_and_neither_does_on_another_branch_or_commit() -> Result<()> {
+    let settled = |done: &Finished, ok| Ok::<_, anyhow::Error>(done.settle_as(ok, NEVER, |_| Ok(()), |_| Ok(()))?.0);
+    let changed = Some("checkout changed");
+    for (tag, args, failed) in [
+        ("edit", None, None),
+        ("branch", Some(["switch", "-qc", "other"].as_slice()), changed),
+        (
+            "commit",
+            Some(["commit", "-qm", "by hand", "--allow-empty"].as_slice()),
+            changed,
+        ),
+    ] {
+        let done = Finished::new(&format!("failed-{tag}"))?;
+        std::fs::write(done.rig.dir.join("edit"), "x")?;
+        args.map(|args| git(&done.rig, args)).transpose()?;
+        assert_eq!(
+            (settled(&done, true)?, settled(&done, false)?),
+            (changed, failed),
+            "{tag}"
+        );
+    }
+    let pushed = Finished::new("failed-push")?;
+    std::fs::write(pushed.rig.dir.join("edit"), "x")?;
+    pushed.rig.push()?;
+    assert_eq!(settled(&pushed, false)?, Some("new head"));
     Ok(())
 }
 

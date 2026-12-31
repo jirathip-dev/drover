@@ -96,7 +96,8 @@ pub struct Remote<'a> {
     pub stop: &'a dyn Fn() -> bool,
     pub clock: Clock,
     pub limit: Duration,
-    pub note: &'a dyn Fn(&Repeat<'_>) -> Result<()>,
+    /// Records a repeat. `false` means that the red round stands and nothing runs again.
+    pub note: &'a dyn Fn(&Repeat<'_>) -> Result<bool>,
 }
 
 type Shards = BTreeSet<(String, String)>;
@@ -317,6 +318,11 @@ impl Remote<'_> {
         Ok(())
     }
 
+    fn repeats(&self, judged: &Judged, gates: &[String], tail: &str) -> Result<bool> {
+        let failed = &judged.failed;
+        (self.note)(&Repeat { failed, gates, tail })
+    }
+
     pub fn run(mut self) -> Result<Finished> {
         self.sendable()?;
         let plan = Plan::read(&self)?;
@@ -344,11 +350,9 @@ impl Remote<'_> {
                 break;
             }
             let gates = judged.repeat(&plan).unwrap_or_default();
-            (self.note)(&Repeat {
-                failed: &judged.failed,
-                gates: &gates,
-                tail: &tail,
-            })?;
+            if !self.repeats(&judged, &gates, &tail)? {
+                break;
+            }
             self.clock = Clock::start(self.limit);
             let (next, on, said) = self.once(&plan, &gates, &at)?;
             tail = said;

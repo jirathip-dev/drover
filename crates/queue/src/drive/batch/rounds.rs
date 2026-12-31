@@ -37,7 +37,7 @@ impl Guards<'_> {
                 let data = event(check.event(), again, cfg);
                 self.store
                     .with(|s| s.append_event(&check.repo, None, "batch-checks-repeat", self.actor, &data))?;
-                Ok(())
+                Ok(true)
             },
         };
         let ended = rounds.go(None, clock, cfg.ci_flaky_retries.max(1));

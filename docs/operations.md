@@ -79,6 +79,9 @@ repo is paused that it waits for the end of the pause. Drover looks once more at
 checkout before it repeats a failed check, and does not repeat one whose result can no longer count. When the host
 cannot be reached, a change in the queue or the checkout is enough; `new_head_sha` and `pr_state` are then `null`.
 
+Files that changed in the checkout while the check ran make only a passed check stale. A failure still counts and goes to
+a fix lane, which is told the names of the files. See [checks that change files](#checks-that-change-files).
+
 Two things leave the result of a running check alone:
 
 - **A claim.** The result is saved, the claim stays, and Drover goes on from the result when the claim ends. This also holds
@@ -112,6 +115,30 @@ it runs, before it sends the commit to another machine and before its ratchet pa
 that does not bring it back in time, it gives `checks-error` instead of a failed check or a skipped runner. The
 reservation is released and the next periodic pass can retry. Graceful shutdown stops a running
 [`resolve_cmd`](configuration.md#conflicts-in-generated-files).
+
+### Checks that change files
+
+Files that changed in the checkout while the check ran, such as a failing case that a property test saves, are handled by
+what the check found:
+
+- **The check failed.** The failure counts, as long as the PR, the commit and the branch are the same. The check is not
+  repeated, since a repeat would run on other files. The fix lane gets the failure and the names of the files, and is
+  told to commit or remove them.
+- **The check passed.** The result does not count: `checkout changed`, and the issue shows the names of the files. The next
+  drive starts a fix lane that is told to commit or remove them and to make the next check leave the checkout clean.
+- **The checkout has another commit or branch.** The check ends with `checkout changed`, also when it failed.
+
+A manual `drover drive` looks at the checkout in the same way before it repeats a check and before it posts the result. New
+files count one by one, whatever `status.showUntrackedFiles` says in Git's settings. Ignored files do not count.
+
+The same holds for edits that are found later in a checkout whose issue waits for a check, for example when the
+integration branch moves on. Such a lane counts as a fix round. The owner is asked once instead, with the names of the
+files, when no round is left, when the checkout is not on the PR's branch and commit or has another Git operation
+pending, or when the lane ended and left an edit, whether it pushed or not. A lane that Drover stopped itself, for a
+stall or an account at its limit, goes on without a question. If you grant another round, it goes on with the edits. A
+live lane in the checkout only delays this, and
+[a PR whose work is already on staging](#a-pr-whose-work-is-already-on-staging) is held instead. Drover itself never
+commits, stashes or resets the files.
 
 ### A restart during a check
 
@@ -349,6 +376,9 @@ When a fix lane stops with edits and no merge in progress, drive checks the regi
 published head, last fix round and current lane owners before offering the same checkout to a new fix lane.
 The lane receives the prior findings and possible overlaps with the integration branch. Round limits,
 checks and independent review still apply. Drive never stashes, commits or resets the edits for recovery.
+
+Edits that a check left behind have no fix lane before them. They go to a lane as described under
+[checks that change files](#checks-that-change-files).
 
 When ownership or history is unclear, inspect the `update-blocked` event and `git status`. Drive checks
 again on the next tick without repeating the same event or attempting an update while the edits remain.
