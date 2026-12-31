@@ -111,7 +111,9 @@ impl CloudRuns for FakeLaneRunner {
             return Err(NoLane::Silent("timed out".into()));
         }
         if self.with_state(|s| s.runs.moves_folder).map_err(broken)? {
-            crate::git::out(&spec.cwd, &["commit", "-q", "--allow-empty", "-m", "late"]).map_err(broken)?;
+            let commit =
+                "-c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m late";
+            crate::git::out(&spec.cwd, &commit.split(' ').collect::<Vec<_>>()).map_err(broken)?;
         }
         let shown = self.with_state(|s| s.own_run(&spec.name).map(|lane| s.seen(lane)));
         shown.map_err(broken)?.ok_or_else(|| NoLane::Silent("no lane".into()))
