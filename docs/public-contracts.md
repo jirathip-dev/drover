@@ -861,7 +861,7 @@ Default: none, so the part applies its rules to no measured rows.
 
 ## [`crates/har/src/lib.rs`](../crates/har/src/lib.rs)
 
-- `drover-har` is a leaf crate that finds secrets in text and cuts them out. It depends only on `drover-laws`, so
+- `drover-har` is a leaf crate that finds secrets in text and cuts them out. It depends on no other Drover crate, so
   Cargo caches it apart from `drover-core`. Its name is from the browser captures (HAR files) it once read (#472).
 
 ## [`crates/base/src/backup.rs`](../crates/base/src/backup.rs)
@@ -1623,15 +1623,6 @@ values in the harness (6 in fast mode, 13 in deep mode) is complete and sound wh
 - A PR waits only for a peer queued strictly earlier that can still land: not terminal, parked, waiting on an
   ask, or blocked on the waiting PR. Drive counts a claimed peer as one waiting on an ask, until its claim is
   cleared.
-
-## [`crates/laws/src/public_guard.rs`](../crates/laws/src/public_guard.rs)
-
-- Public-tracker isolation (`PUBLIC_FINDING`) decides which findings are never filed to a public tracker. The law is
-  kept for its proofs only: since #472 no code asks it, so it is compiled for tests and Kani. Only `REDACTED` is in use.
-  A finding is held exactly when it is a security finding, its path carries the scrubber's `REDACTED` marker
-  anywhere, or it would disclose a co-occurring finding through shared endpoint metadata.
-- Only a same-endpoint peer discloses: an `UnknownHost` peer always (the endpoint itself is sensitive), a
-  `MixedContent` peer when its path or path template is the finding's path, and no other kind.
 
 ## [`crates/laws/src/queue.rs`](../crates/laws/src/queue.rs)
 

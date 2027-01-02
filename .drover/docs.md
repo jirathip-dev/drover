@@ -1,7 +1,7 @@
 # Drover Architecture Docs
 
 - `crates/laws`: `no_std`, Kani-verified merge and issue invariants.
-- `crates/har` (`drover-har`, #179): finds secrets in text, URLs and bodies and cuts them out (`scrub`, `redact` for prose, `url`), plus the small `b64` helper. Named after the browser captures it once read (#472). Depends only on `laws`.
+- `crates/har` (`drover-har`, #179): finds secrets in text, URLs and bodies and cuts them out (`scrub`, `redact` for prose, `url`), plus the small `b64` helper. Named after the browser captures it once read (#472). Depends on no other crate.
 - `crates/base` (`drover-base`, #336): settings (`config`), shared data types (`model`), the needs registry, Git, process and lock helpers, the heavy-command queue (`heavy`), the kept JSON of the last status (`status_json`) and the backup stream (`backup`: `stream` runs the one Litestream, `copies` finds leftovers, `status` reads its log, `health` judges it for `doctor` and `needs-you`, #433). Uses only `laws` and `hosts`; core re-exports it under the old names.
 - `crates/store` (`drover-store`, #336): the SQLite WAL database (`db`), the record types it saves (`records`) and the narrow set of service calls the ratchet jobs, setup scan and mirrors may use (`service_api`, implemented in `crates/core/src/service/api.rs`). Uses only `base`; core re-exports `db`.
 - `crates/ratchet` (`drover-ratchet`, #336): one folder a feature under `src/features/`: `ratchet` (the ratchet jobs and check), `hotspots`, `setup_scan` (with `runner`), `tracker_text` and `lessons`, plus `repo_ctx` (the repo prompt section). Uses `laws`, `leakscan`, `har`, `base` and `store`, and reaches the service only through `service_api`; core re-exports its modules under their old names.

@@ -1,7 +1,7 @@
 use super::url::{format_query_pairs, parse_query_pairs, percent_decode_path, percent_decode_query, ParsedUrl};
 use serde_json::Value;
 
-pub const REDACTED: &str = drover_laws::public_guard::REDACTED;
+pub(crate) const REDACTED: &str = "<redacted>";
 
 fn scrub_query_pairs_str(raw_query: &str) -> String {
     let mut pairs = parse_query_pairs(raw_query);
@@ -1688,14 +1688,12 @@ mod tests {
 
     #[test]
     fn contains_secret_leak_catches_unredacted_url_carrying_headers() {
-        assert_eq!(
-            contains_secret_leak(r#"{"name": "Referer", "value": "https://app.example/cb?token=plainsecret42"}"#),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"{"name": "Location", "value": "/cb?token=plainsecret42"}"#),
-            Some("secret-url-param")
-        );
+        for text in [
+            r#"{"name": "Referer", "value": "https://app.example/cb?token=plainsecret42"}"#,
+            r#"{"name": "Location", "value": "/cb?token=plainsecret42"}"#,
+        ] {
+            assert_eq!(contains_secret_leak(text), Some("secret-url-param"), "{text}");
+        }
         assert_eq!(
             contains_secret_leak(r#"{"name": "Origin", "value": "https://user:pass@app.example"}"#),
             Some("url-userinfo")
@@ -1712,13 +1710,10 @@ mod tests {
             format!("https://api.example.dev/v1/{TEST_TOKEN}/export"),
             format!("network: unbounded-response in api.example.dev/v1/{TEST_TOKEN}/export"),
             format!("/v1/{TEST_TOKEN}/export"),
+            "https://api.example.dev/v1/ghp%5F1234567890abcdef1234/export".to_string(),
         ] {
-            assert_eq!(contains_secret_leak(&url), Some("github-token"));
+            assert_eq!(contains_secret_leak(&url), Some("github-token"), "{url}");
         }
-        assert_eq!(
-            contains_secret_leak("https://api.example.dev/v1/ghp%5F1234567890abcdef1234/export"),
-            Some("github-token")
-        );
         assert_eq!(
             contains_secret_leak("https://api.example.dev/v1/items;token=matrixsec99"),
             Some("secret-url-param")
@@ -1781,88 +1776,63 @@ mod tests {
 
     #[test]
     fn detects_session_headers_and_secrets_in_markup() {
-        for (text, kind) in [
-            (
-                r#"{"headers":[{"name":"X-Session-Id","value":"sessionCanary"}]}"#,
-                "secret-header",
-            ),
-            ("X-Session-Id: sessionCanary", "secret-header"),
-            ("<login><password>xmlCanary</password></login>", "xml-secret-field"),
-            (
-                r#"<input type="hidden" name="csrf_token" value="htmlCanary">"#,
-                "html-secret-field",
-            ),
-            (
-                r#"{"text":"<login><password>xmlCanary</password></login>"}"#,
-                "xml-secret-field",
-            ),
-            (
-                r#"{"mimeType":"text/html","text":"<input type=\"hidden\" name=\"csrf_token\" value=\"htmlCanary\">"}"#,
-                "html-secret-field",
-            ),
+        for text in [
+            r#"{"headers":[{"name":"X-Session-Id","value":"sessionCanary"}]}"#,
+            "X-Session-Id: sessionCanary",
         ] {
-            assert_eq!(contains_secret_leak(text), Some(kind), "{text}");
+            assert_eq!(contains_secret_leak(text), Some("secret-header"), "{text}");
+        }
+        for text in [
+            "<login><password>xmlCanary</password></login>",
+            r#"{"text":"<login><password>xmlCanary</password></login>"}"#,
+        ] {
+            assert_eq!(contains_secret_leak(text), Some("xml-secret-field"), "{text}");
+        }
+        for text in [
+            r#"<input type="hidden" name="csrf_token" value="htmlCanary">"#,
+            r#"{"mimeType":"text/html","text":"<input type=\"hidden\" name=\"csrf_token\" value=\"htmlCanary\">"}"#,
+        ] {
+            assert_eq!(contains_secret_leak(text), Some("html-secret-field"), "{text}");
         }
     }
 
     #[test]
     fn detects_underscore_headers_password_variants_and_cookie_path_leaks() {
-        assert_eq!(
-            contains_secret_leak(r#"{"headers":[{"name":"X_API_KEY","value":"sampleApiKey123"}]}"#),
-            Some("secret-header")
-        );
-        assert_eq!(
-            contains_secret_leak("X_API_KEY: sampleApiKey123"),
-            Some("secret-header")
-        );
-        assert_eq!(
-            contains_secret_leak("https://app.example/reset?password_confirmation=exampleOnly123"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak("https://app.example/reset?password1=exampleOnly123&password2=exampleOnly456"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak(
-                r#"{"cookies":[{"name":"session","value":"<redacted>","path":"/oauth/token=samplePath123"}]}"#
-            ),
-            Some("secret-url-param")
-        );
+        for text in [
+            r#"{"headers":[{"name":"X_API_KEY","value":"sampleApiKey123"}]}"#,
+            "X_API_KEY: sampleApiKey123",
+        ] {
+            assert_eq!(contains_secret_leak(text), Some("secret-header"), "{text}");
+        }
+        for text in [
+            "https://app.example/reset?password_confirmation=exampleOnly123",
+            "https://app.example/reset?password1=exampleOnly123&password2=exampleOnly456",
+            r#"{"cookies":[{"name":"session","value":"<redacted>","path":"/oauth/token=samplePath123"}]}"#,
+        ] {
+            assert_eq!(contains_secret_leak(text), Some("secret-url-param"), "{text}");
+        }
     }
 
     #[test]
     fn detects_nested_param_names_and_json_name_value_pair_leaks() {
-        assert_eq!(
-            contains_secret_leak("https://app.example/data?account%5Bsid%5D=syntheticSession123"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak("https://app.example/data?account[sid]=syntheticSession123"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak("account[sid]=syntheticSession123"),
-            Some("secret-url-param")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"{"queryString":[{"name":"account[sid]","value":"syntheticSession123"}]}"#),
-            Some("secret-url-param")
-        );
+        for text in [
+            "https://app.example/data?account%5Bsid%5D=syntheticSession123",
+            "https://app.example/data?account[sid]=syntheticSession123",
+            "account[sid]=syntheticSession123",
+            r#"{"queryString":[{"name":"account[sid]","value":"syntheticSession123"}]}"#,
+        ] {
+            assert_eq!(contains_secret_leak(text), Some("secret-url-param"), "{text}");
+        }
         assert_eq!(
             contains_secret_leak(r#"[{"name":"password","value":"syntheticPassword123"}]"#),
             Some("secret-header")
         );
-        assert_eq!(
-            contains_secret_leak(r#"[{"name":"password","type":"hidden","value":"syntheticPassword123"}]"#),
-            Some("json-secret-field")
-        );
-        assert_eq!(
-            contains_secret_leak(
-                "```json\n{\"items\":[{\"name\":\"password\",\"type\":\"hidden\",\"value\":\"syntheticPassword123\"}]}\n```"
-            ),
-            Some("json-secret-field")
-        );
+        for text in [
+            r#"[{"name":"password","type":"hidden","value":"syntheticPassword123"}]"#,
+            "```json\n{\"items\":[{\"name\":\"password\",\"type\":\"hidden\",\"value\":\"syntheticPassword123\"}]}\n```",
+        ] {
+            assert_eq!(contains_secret_leak(text), Some("json-secret-field"), "{text}");
+        }
         assert_eq!(
             contains_secret_leak(r#"[{"name":"password","value":"<redacted>"},{"name":"username","value":"alice"}]"#),
             None
@@ -1871,38 +1841,30 @@ mod tests {
 
     #[test]
     fn detects_json_object_key_url_and_two_element_tuple_leaks() {
-        assert_eq!(
-            contains_secret_leak(r#"{"headers":[["Authorization","rawTupleAuth444"]]}"#),
-            Some("secret-header")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"{"pairs":[["password","rawTuplePass888"]]}"#),
-            Some("secret-header")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"{"pairs":[["code","rawTupleCode888"]]}"#),
-            Some("json-secret-field")
-        );
-        assert_eq!(
-            contains_secret_leak(r#"{"headers":[["Cookie","sid=rawTupleCookie666"]]}"#),
-            Some("cookie-header")
-        );
-        assert_eq!(
-            contains_secret_leak("```json\n{\"headers\":[[\"Authorization\",\"rawTupleAuth444\"]]}\n```"),
-            Some("secret-header")
-        );
-        assert_eq!(
-            contains_secret_leak(
-                r#"{"response":{"content":{"text":"{\"https://keyUser:keyPass@app.example/items\":\"ok\"}"}}}"#
+        for text in [
+            r#"{"headers":[["Authorization","rawTupleAuth444"]]}"#,
+            r#"{"pairs":[["password","rawTuplePass888"]]}"#,
+            "```json\n{\"headers\":[[\"Authorization\",\"rawTupleAuth444\"]]}\n```",
+        ] {
+            assert_eq!(contains_secret_leak(text), Some("secret-header"), "{text}");
+        }
+        for (text, kind) in [
+            (r#"{"pairs":[["code","rawTupleCode888"]]}"#, Some("json-secret-field")),
+            (
+                r#"{"headers":[["Cookie","sid=rawTupleCookie666"]]}"#,
+                Some("cookie-header"),
             ),
-            Some("url-userinfo")
-        );
-        assert_eq!(
-            contains_secret_leak(
-                r#"{"headers":[["Authorization","<redacted>"],["Cookie","<redacted>"],["X-Request-Id","req-42"]]}"#
+            (
+                r#"{"response":{"content":{"text":"{\"https://keyUser:keyPass@app.example/items\":\"ok\"}"}}}"#,
+                Some("url-userinfo"),
             ),
-            None
-        );
+            (
+                r#"{"headers":[["Authorization","<redacted>"],["Cookie","<redacted>"],["X-Request-Id","req-42"]]}"#,
+                None,
+            ),
+        ] {
+            assert_eq!(contains_secret_leak(text), kind, "{text}");
+        }
     }
 
     #[test]

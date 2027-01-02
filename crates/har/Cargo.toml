@@ -15,5 +15,4 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-drover-laws.workspace = true
 serde_json.workspace = true

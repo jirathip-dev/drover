@@ -11,7 +11,7 @@ may_use = ["laws"]
 [[layer]]
 name = "har"
 paths = ["crates/har/**"]
-may_use = ["laws"]
+may_use = []
 
 [[layer]]
 name = "hosts"

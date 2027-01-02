@@ -472,7 +472,6 @@ name = "drover-har"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "drover-laws",
  "serde_json",
 ]
 

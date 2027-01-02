@@ -153,27 +153,19 @@ mod tests {
     #[test]
     fn bug_197_a_credential_in_the_middle_of_a_sentence_is_found_and_cut_out() {
         let value = "exampleopaquevalue123";
-        for (said, left) in [
-            (
-                "sent Authorization: Bearer {} to it",
-                "sent Authorization: Bearer <redacted> to it",
-            ),
-            (
-                "- **Authorization:** Token {}.",
-                "- **Authorization:** Token <redacted>.",
-            ),
-            ("it sent `Bearer {}`, then", "it sent `Bearer <redacted>`, then"),
-            ("used bearer token {}", "used bearer token <redacted>"),
-            ("with X-Api-Key={} set", "with X-Api-Key=<redacted> set"),
-            ("now set api_key = {}", "now set api_key = <redacted>"),
-            (
-                "a header\nAuthorization:Bearer\n{}",
-                "a header\nAuthorization:Bearer\n<redacted>",
-            ),
+        for said in [
+            "sent Authorization: Bearer {} to it",
+            "- **Authorization:** Token {}.",
+            "it sent `Bearer {}`, then",
+            "used bearer token {}",
+            "with X-Api-Key={} set",
+            "now set api_key = {}",
+            "a header\nAuthorization:Bearer\n{}",
         ] {
-            assert_eq!(without_credentials(&said.replace("{}", value)), left);
-            assert!(prose_secret_leak(&said.replace("{}", value)).is_some(), "{said}");
-            assert!(!redact_lines(&said.replace("{}", value)).contains(value), "{said}");
+            let text = said.replace("{}", value);
+            assert_eq!(without_credentials(&text), said.replace("{}", "<redacted>"));
+            assert!(prose_secret_leak(&text).is_some(), "{said}");
+            assert!(!redact_lines(&text).contains(value), "{said}");
         }
         let login = "it says Basic dXNlcjpwYXNz here";
         assert_eq!(redact_lines(login), "it says Basic <redacted> here");

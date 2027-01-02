@@ -654,6 +654,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Removed
 
+- The rule `public_guard` in `crates/laws`, with its three proofs and its tests. It said which findings stay off a public
+  tracker, but no code had asked it since #472. What holds such texts back today stays as it is: see
+  [held texts](docs/public-contracts.md#held-texts) (#567).
 - Drover no longer reads browser network captures (HAR files); no repo used this. Gone are the command
   `drover ratchet har`, the `[network]` table of a `speed-app` recipe with its `net-requests`, `net-bytes`, `net-dupes`
   and `net-slow` numbers, the variable `$DROVER_HAR_DIR`, the search for captures after a verify or second review, and

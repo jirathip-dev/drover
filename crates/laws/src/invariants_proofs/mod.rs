@@ -3,7 +3,6 @@ mod heavy;
 mod issue_complete;
 mod liveness;
 mod overlap;
-mod public_guard;
 mod queue;
 mod ratchet;
 mod stage;
