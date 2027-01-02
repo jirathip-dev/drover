@@ -1633,17 +1633,15 @@ impl Store {
         }
         let pr_changed =
             entry.pr_number != fresh.pr_number || entry.workflow.pr_head_branch != fresh.workflow.pr_head_branch;
-        let other_owner = if pr_changed {
-            self.find_other_pr_owner(
-                &entry.repo,
-                entry.issue,
-                entry.pr_number,
-                entry.workflow.pr_head_branch.as_deref(),
-            )?
-            .is_some()
-        } else {
-            false
-        };
+        let other_owner = pr_changed
+            && self
+                .find_other_pr_owner(
+                    &entry.repo,
+                    entry.issue,
+                    entry.pr_number,
+                    entry.workflow.pr_head_branch.as_deref(),
+                )?
+                .is_some();
         Ok(!other_owner)
     }
 

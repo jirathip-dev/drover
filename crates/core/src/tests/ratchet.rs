@@ -1227,6 +1227,15 @@ struct GatedRatchetWorktree {
 }
 
 impl GatedRatchetWorktree {
+    fn new(name: &str) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            inner: RatchetWorktree::new(name, &[])?,
+            entered: <_>::default(),
+            release: <_>::default(),
+            finished: <_>::default(),
+        }))
+    }
+
     fn signal(pair: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
         if let Ok(mut g) = pair.0.lock() {
             *g = true;
@@ -1264,14 +1273,7 @@ impl WorktreeManager for GatedRatchetWorktree {
 
 #[test]
 fn run_due_jobs_nonblocking_returns_while_ratchet_runs_in_background() -> Result<()> {
-    use std::sync::{Condvar, Mutex};
-
-    let wt = Arc::new(GatedRatchetWorktree {
-        inner: RatchetWorktree::new("nonblocking", &[])?,
-        entered: (Mutex::new(false), Condvar::new()),
-        release: (Mutex::new(false), Condvar::new()),
-        finished: (Mutex::new(false), Condvar::new()),
-    });
+    let wt = GatedRatchetWorktree::new("nonblocking")?;
     let mut cfg = RepoConfig::default();
     cfg.job.insert("speed-build".into(), job_off());
     let (svc, _host, _lanes) = demo_service_with(cfg, wt.clone())?;
@@ -1430,18 +1432,12 @@ fn shared_ratchet_config(db_path: PathBuf) -> crate::config::Config {
 impl SharedRatchetFixture {
     fn new(name: &str) -> Result<Self> {
         use std::sync::atomic::AtomicUsize;
-        use std::sync::{Condvar, Mutex};
 
         let state_dir = crate::scratch::ScratchDir::new(&format!("ratchet-lock-{name}"))?;
         let db_path = state_dir.join("drover.db");
         let cfg = shared_ratchet_config(db_path.clone());
         let host = crate::host::fake::FakeHost::new();
-        let daemon_wt = Arc::new(GatedRatchetWorktree {
-            inner: RatchetWorktree::new(&format!("{name}-daemon"), &[])?,
-            entered: (Mutex::new(false), Condvar::new()),
-            release: (Mutex::new(false), Condvar::new()),
-            finished: (Mutex::new(false), Condvar::new()),
-        });
+        let daemon_wt = GatedRatchetWorktree::new(&format!("{name}-daemon"))?;
         let cli_calls = Arc::new(AtomicUsize::new(0));
         let cli_wt = Arc::new(CountingRatchetWorktree {
             inner: RatchetWorktree::new(&format!("{name}-cli"), &[])?,
@@ -1554,15 +1550,9 @@ fn write_speed_app_recipe(root: &Path) -> Result<()> {
 
 #[test]
 fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_scopes() -> Result<()> {
-    use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
-    let wt_dup = Arc::new(GatedRatchetWorktree {
-        inner: RatchetWorktree::new("worker-dedupe-active", &[])?,
-        entered: (Mutex::new(false), Condvar::new()),
-        release: (Mutex::new(false), Condvar::new()),
-        finished: (Mutex::new(false), Condvar::new()),
-    });
+    let wt_dup = GatedRatchetWorktree::new("worker-dedupe-active")?;
     write_speed_app_recipe(&wt_dup.inner.root)?;
     let (svc_dup, _host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt_dup.clone())?;
     let svc_dup = Arc::new(svc_dup);
@@ -1587,12 +1577,7 @@ fn ratchet_worker_deduplicates_active_and_pending_requests_across_actors_and_sco
         "duplicate requests while active must not run a second pass"
     );
 
-    let wt = Arc::new(GatedRatchetWorktree {
-        inner: RatchetWorktree::new("worker-dedupe", &[])?,
-        entered: (Mutex::new(false), Condvar::new()),
-        release: (Mutex::new(false), Condvar::new()),
-        finished: (Mutex::new(false), Condvar::new()),
-    });
+    let wt = GatedRatchetWorktree::new("worker-dedupe")?;
     write_speed_app_recipe(&wt.inner.root)?;
     let (svc, _host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt.clone())?;
     let svc = Arc::new(svc);
@@ -1708,9 +1693,24 @@ fn ratchet_worker_records_error_event_when_background_run_fails() -> Result<()> 
     let (svc, _host, _lanes) = demo_service_with(speed_app_only_repo_cfg(), wt.clone())?;
     let svc = Arc::new(svc.with_ratchet_lock_for_test(Some(blocker_file.join("drover.ratchet.lock"))));
 
-    let queued = svc.run_due_jobs_nonblocking(true, Some("demo"), "http")?;
+    let (let_go, may_let_go) = std::sync::mpsc::channel::<()>();
+    let list_due = crate::ops::list_due_ratchet_jobs;
+    let queued = svc.run_due_jobs_nonblocking_with(true, Some("demo"), "http", list_due, |svc, id| {
+        std::thread::Builder::new().spawn(move || {
+            crate::service::run_ratchet_worker_loop(&svc, id);
+            may_let_go.recv().ok();
+        })
+    })?;
     assert!(queued.iter().any(|r| r.job == "speed-app" && r.status == "queued"));
-    assert!(svc.wait_for_ratchet_worker(Duration::from_secs(10)));
+    let (waited, has_waited) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| waited.send(svc.wait_for_ratchet_worker(Duration::from_secs(10))));
+        let early = has_waited.recv_timeout(Duration::from_millis(200));
+        drop(let_go);
+        assert!(early.is_err(), "the wait ended while the worker still held the service");
+    });
+    assert!(has_waited.recv()?);
+    assert_eq!(Arc::strong_count(&svc), 1, "the worker still holds the service");
 
     let err_evs = events(&svc, "job-ratchet")?;
     assert!(
@@ -1834,7 +1834,7 @@ fn run_due_jobs_nonblocking_preserves_non_ratchet_reports_when_listing_ratchet_f
         Some("demo"),
         "http",
         |_, _, _| Err(anyhow!("simulated store error")),
-        |_, _| Ok(()),
+        |_, _| Ok(std::thread::spawn(|| ())),
     )?;
     assert!(
         reports.iter().any(|r| r.job == "ping" && r.status == "pass"),

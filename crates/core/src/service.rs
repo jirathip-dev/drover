@@ -226,6 +226,7 @@ struct RatchetWorker {
     next_worker_id: u64,
     active_request: Option<RatchetRequest>,
     pending: VecDeque<RatchetRequest>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl RatchetWorker {
@@ -2925,7 +2926,7 @@ impl DroverService {
     ) -> Result<Vec<crate::ops::JobRunReport>>
     where
         L: FnOnce(&Self, bool, Option<&str>) -> Result<Vec<(String, String)>>,
-        S: FnOnce(Arc<Self>, u64) -> std::io::Result<()>,
+        S: FnOnce(Arc<Self>, u64) -> std::io::Result<std::thread::JoinHandle<()>>,
     {
         let mut reports = self.run_due_non_ratchet_jobs(force, repo, actor)?;
         let due_ratchet = match list_due(self, force, repo) {
@@ -2972,12 +2973,14 @@ impl DroverService {
 
     fn enqueue_ratchet_with<S>(self: &Arc<Self>, req: RatchetRequest, spawn: S) -> std::io::Result<()>
     where
-        S: FnOnce(Arc<Self>, u64) -> std::io::Result<()>,
+        S: FnOnce(Arc<Self>, u64) -> std::io::Result<std::thread::JoinHandle<()>>,
     {
         let mut w = self.ratchet_worker.lock().unwrap_or_else(PoisonError::into_inner);
         if w.active_worker.is_none() {
             let id = w.next_worker_id;
-            spawn(Arc::clone(self), id)?;
+            let thread = spawn(Arc::clone(self), id)?;
+            w.threads.retain(|t| !t.is_finished());
+            w.threads.push(thread);
             w.next_worker_id = id.wrapping_add(1);
             w.active_worker = Some(id);
         }
@@ -3004,6 +3007,11 @@ impl DroverService {
             if wait_res.timed_out() && w.active_worker.is_some() {
                 return false;
             }
+        }
+        let threads = std::mem::take(&mut w.threads);
+        drop(w);
+        for thread in threads {
+            drop(thread.join());
         }
         true
     }
@@ -3565,11 +3573,10 @@ impl Drop for RatchetWorkerGuard {
     }
 }
 
-fn spawn_ratchet_worker_thread(svc: Arc<DroverService>, id: u64) -> std::io::Result<()> {
+fn spawn_ratchet_worker_thread(svc: Arc<DroverService>, id: u64) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("drover-ratchet-jobs".into())
         .spawn(move || run_ratchet_worker_loop(&svc, id))
-        .map(|_| ())
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -3582,7 +3589,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn run_ratchet_worker_loop(svc: &Arc<DroverService>, id: u64) {
+pub(crate) fn run_ratchet_worker_loop(svc: &Arc<DroverService>, id: u64) {
     let _guard = RatchetWorkerGuard {
         svc: Arc::clone(svc),
         id,
